@@ -1,15 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { Badge, Button, Panel, Section, Select, SidePanel, Status, TextInput, WorkspaceHeader, gap, layout } from '@from-trees/ui';
+import { Badge, Button, MenuButton, Panel, Section, Select, SidePanel, Status, TextInput, WorkspaceHeader, gap, layout } from '@from-trees/ui';
 import { dateTime, InventoryTable, styles, Workspace } from './workspace.jsx';
-import { TaskDialog, ReworkDialog, ForceRunDialog, UnblockWithInstructionsDialog } from './task-dialogs.jsx';
+import { TaskDialog, ReworkDialog, ForceRunDialog, ArchivalDialog, UnblockWithInstructionsDialog } from './task-dialogs.jsx';
 import { AttemptPanel } from './task-attempt.jsx';
 import { TaskBoard } from './task-board.jsx';
 
 const states = ['draft', 'ready', 'queued', 'running', 'retry_wait', 'completed', 'blocked', 'failed', 'cancelled'];
 const stateTone = state => ({ completed: 'success', blocked: 'warning', failed: 'danger' })[state] ?? 'neutral';
 const stateFilter = [{ id: 'state', label: 'Status', options: states.map(value => ({ value, label: value })) }];
-const stateColumn = { id: 'state', label: 'Status', kind: 'status', sortable: true, value: row => ({ label: row.state, tone: stateTone(row.state) }) };
+const stateColumn = { id: 'state', label: 'Status', kind: 'status', sortable: true, filterValue: row => row.state, value: row => ({ label: row.state + (row.archived_at ? ' · Archived' : ''), tone: stateTone(row.state) }) };
 const taskColumns = [
   { id: 'title', label: 'Task', kind: 'text', sortable: true, fillWidth: true, value: row => `#${row.number} ${row.title}` },
   stateColumn,
@@ -40,6 +40,7 @@ export function Tasks({ page = 'tasks' }) {
   const [queueSnapshot, setQueueSnapshot] = useState(null);
   const [search, setSearch] = useState('');
   const [repositoryFilter, setRepositoryFilter] = useState('');
+  const [archivalFilter, setArchivalFilter] = useState('unarchived');
   const [refreshKey, setRefreshKey] = useState(0);
   const [loadError, setLoadError] = useState('');
   const [actionError, setActionError] = useState('');
@@ -64,14 +65,14 @@ export function Tasks({ page = 'tasks' }) {
       try {
         const options = { signal: controller.signal };
         const binding = taskId ? '' : repositoryFilter;
-        const params=new URLSearchParams();
+        const params=new URLSearchParams({archival:archivalFilter});
         if(binding)params.set('repositoryBinding',binding);
         if(!taskId&&search.trim())params.set('q',search.trim());
         const query=params.size?'?'+params.toString():'';
         const [{ tasks, limit, bindings }, detail] = await Promise.all([request(query, options), taskId ? request('/' + taskId, options) : null]);
         if (!controller.signal.aborted) {
           setSnapshot({ tasks, detail });
-          if (!isBoard && (!taskId || (!repositoryFilter && !search))) setQueueSnapshot({ tasks, limit, bindings, binding, search });
+          if (!isBoard && (!taskId || (!repositoryFilter && !search))) setQueueSnapshot({ tasks, limit, bindings, binding, search, archival:archivalFilter });
           setLoadError('');
         }
       } catch (error) {
@@ -81,7 +82,7 @@ export function Tasks({ page = 'tasks' }) {
     void run();
     const timer = setInterval(() => { if (!document.hidden) void run(); }, 5000);
     return () => { clearInterval(timer); controller.abort(); };
-  }, [taskId, repositoryFilter, search, refreshKey, isBoard]);
+  }, [taskId, repositoryFilter, search, archivalFilter, refreshKey, isBoard]);
 
   const detail = (snapshot?.detail?.task.id === taskId || String(snapshot?.detail?.task.number) === taskId) ? snapshot?.detail : null;
   const selectedAttempt = detail?.attempts.find(attempt => attempt.id === attemptId) ?? (!attemptId ? detail?.attempts[0] : null);
@@ -110,24 +111,31 @@ export function Tasks({ page = 'tasks' }) {
   const post = (action, extra = {}) => request(`/${task.id}/${action}`, { body: { version: task.version, ...extra } });
   const act = (action, extra) => mutate(() => post(action, extra)).catch(error => setActionError(error.message));
 
+  const archiveAction = row => ({id:row.archived_at?'restore':'archive',label:row.archived_at?'Restore':'Archive',disabled:busy,
+    onAction:()=>setDialog({kind:'archival',task:row,requestId:crypto.randomUUID()})});
   const createTask = () => setDialog({ kind: 'new' });
   const closeTask = () => navigate(isBoard ? '/' : '/tasks');
   return <Workspace page={page}>
     <WorkspaceHeader title={isBoard ? "Operations" : "Tasks"} label="Task actions" level={1}
       primary={!isBoard && !taskId ? { id: 'new', label: 'New task', onAction: createTask } : undefined} />
-    {isBoard && <TaskBoard onOpenTask={id => navigate('/tasks/' + id)} />}
+    {isBoard && <TaskBoard refreshKey={refreshKey} onOpenTask={id => navigate('/tasks/' + id)} />}
     {!isBoard && <Panel title="Task queue">
       <div {...stylex.props(layout.stack, gap.md)}>
         <TextInput label="Find task by number or title" value={search} onChange={event => setSearch(event.target.value)} />
+        <Select label="Archive filter" value={archivalFilter} onChange={event=>setArchivalFilter(event.target.value)}>
+          <option value="unarchived">Active</option><option value="archived">Archived</option><option value="all">All</option>
+        </Select>
+        <p>Active includes all unarchived tasks, regardless of status.</p>
+        {actionError && <Status tone="danger">{actionError}</Status>}
         <Select label="Filter by repository binding" value={repositoryFilter} onChange={event => setRepositoryFilter(event.target.value)}>
           <option value="">All repository bindings</option>
           <option value="-">Standalone tasks</option>
           {(queueSnapshot?.bindings ?? []).map(binding => <option key={binding} value={binding}>{binding}</option>)}
         </Select>
-        <InventoryTable label="Tasks" columns={taskColumns} rows={queueSnapshot?.binding === repositoryFilter && queueSnapshot.search === search ? queueSnapshot.tasks : null} filters={stateFilter}
+        <InventoryTable label="Tasks" columns={taskColumns} rows={queueSnapshot?.binding === repositoryFilter && queueSnapshot.search === search && queueSnapshot.archival === archivalFilter ? queueSnapshot.tasks : null} filters={stateFilter}
           error={!taskId ? loadError || undefined : undefined} onRetry={refresh} getRowId={row => row.id}
-          getRowLabel={row => `#${row.number} ${row.title}`} onOpenRow={row => navigate('/tasks/' + row.id)} />
-        {queueSnapshot?.binding === repositoryFilter && queueSnapshot.search === search && queueSnapshot.tasks.length >= queueSnapshot.limit && <p>Showing the latest {queueSnapshot.limit} matching tasks.</p>}
+          rowActions={row => [archiveAction(row)]} getRowLabel={row => `#${row.number} ${row.title}`} onOpenRow={row => navigate('/tasks/' + row.id)} />
+        {queueSnapshot?.binding === repositoryFilter && queueSnapshot.search === search && queueSnapshot.archival === archivalFilter && queueSnapshot.tasks.length >= queueSnapshot.limit && <p>Showing the latest {queueSnapshot.limit} matching tasks.</p>}
       </div>
     </Panel>}
     {taskId && <SidePanel title={task ? `#${task.number} ${task.title}` : 'Task'} size="workflow" open
@@ -139,7 +147,7 @@ export function Tasks({ page = 'tasks' }) {
         {loadError && <Status tone="danger">{loadError} <Button onPress={refresh}>Retry</Button></Status>}
         {!detail && !loadError && <Status>Loading task…</Status>}
         {detail && <>
-        <TaskOverview detail={detail} busy={busy} onEdit={() => setDialog({ kind: 'edit', task })}
+        <TaskOverview detail={detail} busy={busy} archiveAction={archiveAction(task)} onEdit={() => setDialog({ kind: 'edit', task })}
           onRevise={() => setDialog({ kind: 'revise-blocked', task, requestId: crypto.randomUUID() })} onForceRun={() => setDialog({kind:'force-run',task,attemptId:crypto.randomUUID()})} act={act} />
         <Dependencies key={task.id + ':' + task.version} detail={detail} tasks={snapshot.tasks} busy={busy} act={act} />
         <Panel title="Execution attempts">
@@ -158,10 +166,14 @@ export function Tasks({ page = 'tasks' }) {
         {attemptId && !selectedAttempt && <Status tone="warning">This execution attempt is unavailable.</Status>}
         {selectedAttempt && <AttemptPanel key={selectedAttempt.id} attempt={selectedAttempt}
           events={detail.events.filter(event => event.task_id === selectedAttempt.id)} latest={selectedAttempt === detail.attempts[0]}
-          busy={busy} post={act} onRework={() => setDialog({ kind: 'rework', task })} />}
+          busy={busy} archived={!!task.archived_at} post={act} onRework={() => setDialog({ kind: 'rework', task })} />}
         </>}
       </div>
     </SidePanel>}
+    {dialog?.kind === 'archival' && <ArchivalDialog task={dialog.task} onClose={()=>setDialog(null)} onConfirm={()=>mutate(async()=>{
+      await request('/'+dialog.task.id+'/'+(dialog.task.archived_at?'restore':'archive'),{body:{version:dialog.task.version,request_id:dialog.requestId}});
+      setDialog(null);
+    })} />}
     {dialog?.kind === 'rework' && <ReworkDialog onClose={() => setDialog(null)} onSave={fields => mutate(async () => {
       await request('/' + dialog.task.id + '/rework', { body: { ...fields, attempt_id: crypto.randomUUID(), version: dialog.task.version } });
       setDialog(null);
@@ -187,7 +199,7 @@ export function Tasks({ page = 'tasks' }) {
   </Workspace>;
 }
 
-function TaskOverview({ detail, busy, onEdit, onRevise, onForceRun, act }) {
+function TaskOverview({ detail, busy, archiveAction, onEdit, onRevise, onForceRun, act }) {
   const { task, attempts, dependencies } = detail;
   const latest = attempts[0];
   const canRetry = ['blocked', 'failed'].includes(latest?.state) && latest?.result?.containerStopped === true;
@@ -195,22 +207,24 @@ function TaskOverview({ detail, busy, onEdit, onRevise, onForceRun, act }) {
     <div {...stylex.props(layout.stack, gap.md)}>
       <div {...stylex.props(layout.row, layout.wrap, layout.alignCenter, gap.md)}>
         <Badge tone={stateTone(task.state)}>{task.state}</Badge>
+        {!!task.archived_at && <Badge>Archived</Badge>}
+        <MenuButton label="Task actions" actions={[archiveAction]} />
         <span>Created by {task.created_by} · {dateTime(task.created_at)}</span>
       </div>
       <div {...stylex.props(layout.row, layout.wrap, gap.sm)}>
-        {task.phase === 'draft' && <>
+        {!task.archived_at && task.phase === 'draft' && <>
           <Button onPress={onEdit} isDisabled={busy}>Edit task</Button>
           <Button onPress={() => act('ready')} isDisabled={busy}>Mark ready</Button>
         </>}
-        {['blocked','failed'].includes(task.state) && <>
+        {!task.archived_at && ['blocked','failed'].includes(task.state) && <>
           <Button onPress={() => act('unblock', {request_id:crypto.randomUUID()})} isDisabled={busy}>Unblock</Button>
           <Button onPress={onRevise} isDisabled={busy}>Unblock with revised instructions</Button>
         </>}
-        {!latest && task.phase !== 'cancelled' && <Button onPress={() => act('cancel')} isDisabled={busy}>Cancel task</Button>}
-        {task.state === 'ready' && <Button onPress={onForceRun} isDisabled={busy}>Force Immediate Run</Button>}
-        {task.state === 'ready' && (!latest || canRetry) && <Button variant="primary"
+        {!task.archived_at && !latest && task.phase !== 'cancelled' && <Button onPress={() => act('cancel')} isDisabled={busy}>Cancel task</Button>}
+        {!task.archived_at && task.state === 'ready' && <Button onPress={onForceRun} isDisabled={busy}>Force Immediate Run</Button>}
+        {!task.archived_at && task.state === 'ready' && (!latest || canRetry) && <Button variant="primary"
           onPress={() => act('start', { attempt_id: crypto.randomUUID() })}
-          isDisabled={busy || dependencies.some(dep => dep.state !== 'completed')}>
+          isDisabled={busy || dependencies.some(dep => dep.satisfied === 0 || dep.state !== 'completed')}>
           {latest ? 'Retry cloud execution' : task.data.repositoryBinding ? 'Run and submit change' : 'Start cloud execution'}
         </Button>}
       </div>
@@ -233,9 +247,9 @@ function Dependencies({ detail, tasks, busy, act }) {
   for (const dependency of dependencies) if (!candidates.has(dependency.id)) candidates.set(dependency.id, dependency);
   return <Panel title="Dependencies">
     {dependencies.length
-      ? <ul>{dependencies.map(dep => <li key={dep.id}><a href={'/tasks/' + dep.id} {...stylex.props(styles.link)}>#{dep.number} {dep.title} · {dep.state}</a></li>)}</ul>
+      ? <ul>{dependencies.map(dep => <li key={dep.id}><a href={'/tasks/' + dep.id} {...stylex.props(styles.link)}>#{dep.number} {dep.title} · {dep.state}{dep.archived_at ? ' · Archived' + ((dep.satisfied === 0 || dep.state !== 'completed') ? ' (unsatisfied prerequisite; restore separately)' : '') : ''}</a></li>)}</ul>
       : <p {...stylex.props(styles.text)}>No dependencies.</p>}
-    {task.phase === 'draft' && <form {...stylex.props(layout.stack, gap.md)} onSubmit={event => {
+    {!task.archived_at && task.phase === 'draft' && <form {...stylex.props(layout.stack, gap.md)} onSubmit={event => {
       event.preventDefault();
       const selection = new FormData(event.currentTarget).getAll('dependencies');
       void act('dependencies', { dependencies: selection });

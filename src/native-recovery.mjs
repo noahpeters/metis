@@ -32,7 +32,7 @@ export async function persistNativeReceipt(env,native,receipt,encoded,error,exec
       rpc_retry_at=NULL,rpc_execution_slice=NULL,rpc_failure_since=NULL,rpc_failures=0,
       recovery_started_at=CASE WHEN ? THEN COALESCE(recovery_started_at,unixepoch()) ELSE recovery_started_at END,
       retry_at=CASE WHEN ? AND COALESCE(recovery_started_at,unixepoch())+?>unixepoch()
-        AND EXISTS (SELECT 1 FROM native_tasks t WHERE t.id=task_id AND t.manual_unblocked_attempt_id IS NOT native_task_attempts.id)
+        AND EXISTS (SELECT 1 FROM native_tasks t WHERE t.id=task_id AND t.archived_at IS NULL AND t.manual_unblocked_attempt_id IS NOT native_task_attempts.id)
         THEN unixepoch()+? ELSE NULL END
       WHERE id=? AND changes()=1`)
       .bind(Number(retry),Number(retry),p.budget,recoveryDelay(env,native.retry_count),native.id),
@@ -45,7 +45,7 @@ export async function persistNativeReceipt(env,native,receipt,encoded,error,exec
         'evidence',json_object('last_error',?,'failure_since',?,'retry_count',?,'budget_seconds',?),
         'required_intervention','Inspect the repeated failure, restore service, then Unblock.'),
         version=version+1,updated_at=unixepoch()
-      WHERE t.id=? AND ? AND t.scheduling_blocker_json IS NULL AND ?=(SELECT a.id FROM native_task_attempts a
+      WHERE t.id=? AND t.archived_at IS NULL AND ? AND t.scheduling_blocker_json IS NULL AND ?=(SELECT a.id FROM native_task_attempts a
         WHERE a.task_id=t.id ORDER BY a.created_at DESC,a.rowid DESC LIMIT 1)
       AND EXISTS (SELECT 1 FROM native_task_attempts a JOIN standalone_tasks s ON s.id=a.id
         WHERE a.id=? AND a.retry_at IS NULL AND a.recovery_started_at+?<=unixepoch()
@@ -59,6 +59,8 @@ export async function persistNativeReceipt(env,native,receipt,encoded,error,exec
 }
 
 export async function planNativeRpcRecovery(env,native,expectedSlice=native.rpc_execution_slice??null) {
+  const task=await env.DB.prepare('SELECT archived_at FROM native_tasks WHERE id=?').bind(native.task_id).first();
+  if(!task || task.archived_at!==null)return;
   const since=native.rpc_failure_since??Math.floor(Date.now()/1000);
   if(Math.floor(Date.now()/1000)-since>=recoveryPolicy(env).budget) {
     await env.DB.prepare("UPDATE standalone_tasks SET state='blocked',error='Dispatch/runtime receipt recovery budget exhausted; restore service, inspect evidence and retire runner, then Unblock',updated_at=unixepoch() WHERE id=? AND state IN ('queued','running') AND EXISTS (SELECT 1 FROM native_task_attempts a WHERE a.id=standalone_tasks.id AND a.rpc_execution_slice IS ?)").bind(native.id,expectedSlice).run();

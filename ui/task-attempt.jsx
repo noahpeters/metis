@@ -4,7 +4,7 @@ import { dateTime, styles } from './workspace.jsx';
 
 const seconds = ms => Math.round(ms / 1000) + 's';
 
-export function AttemptPanel({ attempt, events, latest, busy, post, onRework }) {
+export function AttemptPanel({ attempt, events, latest, busy, archived, post, onRework }) {
   const repository = attempt.result?.repository;
   const publication = repository?.publication;
   const publicationPending = ['queued', 'running'].includes(attempt.publication_job_state);
@@ -26,9 +26,9 @@ export function AttemptPanel({ attempt, events, latest, busy, post, onRework }) 
         <div {...stylex.props(layout.row, layout.wrap, layout.alignCenter, gap.sm)}>
           {hasReview && <a href={reviewUrl} {...stylex.props(styles.link)}>Open submitted change</a>}
           {hasReview && !publicationPending && <Button isDisabled={busy} onPress={() => post('observe', options())}>Refresh review status</Button>}
-          {publication.state === 'blocked' && publication.retryable !== false && !publicationPending &&
+          {!archived && publication.state === 'blocked' && publication.retryable !== false && !publicationPending &&
             <Button isDisabled={busy} onPress={() => post('publish', options())}>Retry publication</Button>}
-          {publication.state === 'published' && repository.canRework && latest &&
+          {!archived && publication.state === 'published' && repository.canRework && latest &&
             <Button isDisabled={busy} onPress={onRework}>Rework change</Button>}
         </div>
       </>}

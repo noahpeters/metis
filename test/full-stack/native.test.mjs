@@ -196,6 +196,47 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   assert.equal(new URL(page.url()).pathname,'/tasks/'+parentId);
   await page.getByRole("dialog",{name:/^#[0-9]+ Prepare task context$/}).waitFor();
   assert.equal(await page.getByRole("heading",{name:"Task queue",includeHidden:true}).isVisible(),true);
+  // Archive from the open panel; refresh both the panel and list without reload.
+  await page.getByRole('button',{name:'Task actions',exact:true}).click();
+  await page.getByRole('menuitem',{name:'Archive',exact:true}).click();
+  await page.getByRole('dialog',{name:'Archive task',exact:true}).getByRole('button',{name:'Archive',exact:true}).click();
+  await page.getByRole('dialog',{name:/^#[0-9]+ Prepare task context$/}).getByText('Archived',{exact:true}).waitFor();
+  assert.equal((await db.prepare('SELECT phase FROM native_tasks WHERE id=?').bind(parentId).first()).phase,'draft');
+  // Archived tasks retain their direct links and dependency relationships.
+  await page.goto(`https://localhost/tasks/${parentId}`);
+  await page.getByRole('dialog',{name:/^#[0-9]+ Prepare task context$/}).getByText('Archived',{exact:true}).waitFor();
+  assert.equal(await page.getByRole('button',{name:'Mark ready',exact:true}).count(),0);
+  await page.getByRole('button',{name:'All tasks',exact:true}).click();
+  await page.getByRole('combobox',{name:'Archive filter',exact:true}).selectOption('archived');
+  const archivedRow=page.getByRole('row',{name:/Prepare task context/});
+  await archivedRow.waitFor();
+  await archivedRow.getByText('draft · Archived',{exact:true}).waitFor();
+  // The archival indicator must not change lifecycle status filtering.
+  await page.getByRole('button',{name:'Status filter',exact:true}).click();
+  await page.getByRole('dialog',{name:'Status filter'}).getByRole('combobox',{name:'Value',exact:true}).selectOption('draft');
+  await page.getByRole('button',{name:'Apply filter',exact:true}).click();
+  await archivedRow.waitFor();
+  await page.getByRole('button',{name:'Clear filters',exact:true}).click();
+  await archivedRow.getByRole('button',{name:/^#[0-9]+ Prepare task context actions$/}).click();
+  await page.getByRole('menuitem',{name:'Restore',exact:true}).click();
+  await page.getByRole('dialog',{name:'Restore task',exact:true}).getByText(/Restoring Ready tasks can make them eligible for automatic dispatch/).waitFor();
+  await page.getByRole('dialog',{name:'Restore task',exact:true}).getByRole('button',{name:'Restore',exact:true}).click();
+  await archivedRow.waitFor({state:'hidden'});
+  await page.getByRole('combobox',{name:'Archive filter',exact:true}).selectOption('unarchived');
+  await page.getByRole('row',{name:/Prepare task context/}).waitFor();
+  assert.equal((await db.prepare('SELECT archived_at FROM native_tasks WHERE id=?').bind(parentId).first()).archived_at,null);
+  assert.equal((await db.prepare('SELECT dependency_id FROM native_task_dependencies WHERE task_id=?').bind(childId).first()).dependency_id,parentId);
+  // Test list Archive, All filtering, then panel Restore as well.
+  await page.getByRole('row',{name:/Prepare task context/}).getByRole('button',{name:/^#[0-9]+ Prepare task context actions$/}).click();
+  await page.getByRole('menuitem',{name:'Archive',exact:true}).click();
+  await page.getByRole('dialog',{name:'Archive task',exact:true}).getByRole('button',{name:'Archive',exact:true}).click();
+  await page.getByRole('row',{name:/Prepare task context/}).waitFor({state:'hidden'});
+  await page.getByRole('combobox',{name:'Archive filter',exact:true}).selectOption('all');
+  await page.getByRole('row',{name:/Prepare task context/}).getByText(/^#[0-9]+ Prepare task context$/).click();
+  await page.getByRole('button',{name:'Task actions',exact:true}).click();
+  await page.getByRole('menuitem',{name:'Restore',exact:true}).click();
+  await page.getByRole('dialog',{name:'Restore task',exact:true}).getByRole('button',{name:'Restore',exact:true}).click();
+  await page.getByRole('button',{name:'Mark ready',exact:true}).waitFor();
   // Seed a provider receipt to verify the actual retained attempt deep link.
   const attemptId=crypto.randomUUID();
   await db.prepare("UPDATE native_tasks SET phase='ready' WHERE id=?").bind(parentId).run();

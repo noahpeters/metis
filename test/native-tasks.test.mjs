@@ -11,7 +11,7 @@ import {scheduleBoardObservations} from '../src/native-task-board.mjs';
 import {planNativeRpcRecovery} from '../src/native-recovery.mjs';
 function fixture(t,{beforeSchedulingMigration}={}){
   const sql=new DatabaseSync(':memory:');t.after(()=>sql.close());
-  for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql']) {
+  for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_archival.sql']) {
     if(file==='0031_native_scheduling.sql')beforeSchedulingMigration?.(sql);
     sql.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
   }
@@ -404,7 +404,7 @@ test('ChatGPT MCP exposes the operator workflows and keeps Ready separate from e
   assert.equal((await (await rpc('initialize',{protocolVersion:'2025-06-18'})).json()).result.protocolVersion,'2025-06-18');
   assert.equal((await (await rpc('server/discover')).json()).result.supportedVersions[0],'2026-07-28');
   const {result:{tools}}=await (await rpc('tools/list')).json();
-  assert.equal(tools.length,19);
+  assert.equal(tools.length,21);
   assert.equal(tools.find(tool=>tool.name==='get_execution_attempt').annotations.readOnlyHint,true);
   assert.equal(tools.find(tool=>tool.name==='start_task_execution').annotations.destructiveHint,true);
   assert.equal((await call('get_status')).result.structuredContent.status,'operational');
@@ -901,4 +901,225 @@ test('task numbers appear in creation, list, detail, dependency and board respon
   assert.equal((await proxyApi(new Request('https://ui/api/tasks?q=%231'),env,{email:'tester@from-trees.com'})).status,200);
   assert.equal(calls[0][5],'#1');
   assert.equal((await proxyApi(new Request('https://ui/api/tasks?q=1&q=2'),env,{email:'tester@from-trees.com'})).status,400);
+});
+
+const archivalBody = version => ({version,request_id:crypto.randomUUID()});
+const archive = (f,id) => f.action(id,'archive',{request_id:crypto.randomUUID()});
+const restore = (f,id) => f.action(id,'restore',{request_id:crypto.randomUUID()});
+const listArchived = async (f,archival='unarchived',binding=null) => (await nativeTasksForIdentity('tester@from-trees.com','GET','/api/tasks',null,f.env,binding,{archival})).json();
+
+test('archival migration defaults old tasks to unarchived without changing existing content',t=>{
+  const sql=new DatabaseSync(':memory:');t.after(()=>sql.close());
+  sql.exec(readFileSync(new URL('../migrations/0023_native_tasks.sql',import.meta.url),'utf8'));
+  sql.prepare("INSERT INTO native_tasks(id,title,instructions,data_json,created_by) VALUES ('old','Original','Keep instructions','{\"history\":true}','original@example.com')").run();
+  const original=sql.prepare('SELECT * FROM native_tasks').get();
+  sql.exec(readFileSync(new URL('../migrations/0033_task_archival.sql',import.meta.url),'utf8'));
+  const {archived_at,archived_by,...preserved}=sql.prepare('SELECT * FROM native_tasks').get();
+  assert.equal(archived_at,null);assert.equal(archived_by,null);assert.deepEqual(preserved,{...original});
+});
+
+test('archive/restore round trips all idle lifecycle states, retaining attempts, dependencies, evidence and audit',async t=>{
+  for(const state of ['draft','ready','cancelled','blocked','failed','completed','retry_wait']) {
+    const f=fixture(t),id=await f.create(state),dep=await f.create('prerequisite');
+    await f.action(id,'dependencies',{dependencies:[dep]});
+    if(state==='cancelled')await f.action(id,'cancel');
+    else if(state!=='draft')await f.action(id,'ready');
+    if(['blocked','failed','completed','retry_wait'].includes(state)) {
+      const run=crypto.randomUUID();
+      f.sql.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor,result_json,error) VALUES (?,'Preserved',?,'codex','{\"containerStopped\":true,\"artifacts\":[\"retained\"]}','original evidence')").run(run,state==='retry_wait'?'failed':state);
+      f.sql.prepare("INSERT INTO native_task_attempts(id,task_id,requested_by,retry_at) VALUES (?,?,'tester@from-trees.com',?)").run(run,id,state==='retry_wait'?1:null);
+    }
+    const before=await f.get(id);
+    assert.equal(before.task.state,state);
+    assert.equal((await archive(f,id)).status,200);
+    const archived=await f.get(id);
+    assert.equal(archived.task.state,state);assert.ok(archived.task.archived_at);assert.equal(archived.task.archived_by,'tester@from-trees.com');
+    assert.deepEqual(archived.attempts,before.attempts);assert.deepEqual(archived.events,before.events);assert.deepEqual(archived.dependencies,before.dependencies);
+    assert.equal((await f.action(id,'start',{attempt_id:crypto.randomUUID()})).status,409);
+    assert.equal((await f.action(id,'force-run',{attempt_id:crypto.randomUUID(),confirmed:true})).status,409);
+    assert.equal((await f.action(id,'rework',{attempt_id:crypto.randomUUID()})).status,409);
+    assert.equal((await f.action(id,'unblock')).status,409);
+    if(state==='retry_wait') {await reconcileNativeTasks(f.env);assert.equal((await f.get(id)).task.state,state);}
+    assert.equal((await restore(f,id)).status,200);
+    const after=await f.get(id);
+    assert.equal(after.task.archived_at,null);assert.equal(after.task.archived_by,null);assert.equal(after.task.state,state);
+    for(const key of ['title','instructions','phase','data','created_by','created_at'])assert.deepEqual(after.task[key],before.task[key]);
+    assert.deepEqual(after.attempts,before.attempts);assert.deepEqual(after.dependencies,before.dependencies);assert.deepEqual(after.events,before.events);
+    assert.deepEqual(after.history.slice(-2).map(e=>[e.kind,e.actor]),[['archived','tester@from-trees.com'],['restored','tester@from-trees.com']]);
+  }
+});
+
+test('archival mutations enforce identity, version, safe retries and transactional history',async t=>{
+  const f=fixture(t),id=await f.create(),body=archivalBody(1);
+  assert.equal((await f.request('POST',`/${id}/archive`,body,'outsider@example.com')).status,403);
+  assert.equal((await f.action(id,'archive',{request_id:'bad'})).status,400);
+  assert.equal((await f.request('POST',`/${id}/archive`,{...body,version:0})).status,409);
+  f.sql.exec("CREATE TRIGGER archive_audit_failure BEFORE INSERT ON native_task_history BEGIN SELECT RAISE(ABORT,'audit unavailable'); END");
+  await assert.rejects(f.request('POST',`/${id}/archive`,body),/audit unavailable/);
+  assert.equal((await f.get(id)).task.archived_at,null);
+  f.sql.exec('DROP TRIGGER archive_audit_failure');
+  assert.equal((await f.request('POST',`/${id}/archive`,body)).status,200);
+  assert.equal((await f.request('POST',`/${id}/archive`,body)).status,200);
+  assert.equal((await f.request('POST',`/${id}/archive`,body,'other@from-trees.com')).status,409);
+  assert.equal((await f.request('POST',`/${id}/restore`,body)).status,409);
+  assert.equal((await f.request('POST',`/${id}/restore`,archivalBody(1))).status,409);
+  assert.equal((await f.action(id,'edit',{title:'changed',instructions:'changed',data:{}})).status,409);
+  assert.equal((await restore(f,id)).status,200);
+  // Replaying a successful old request must not undo a subsequent restore.
+  assert.equal((await f.request('POST',`/${id}/archive`,body)).status,200);
+  assert.equal((await f.get(id)).task.archived_at,null);
+  assert.deepEqual((await f.get(id)).history.map(e=>e.kind),['archived','restored']);
+});
+
+test('archival filtering precedes limits/counts, composes with repository binding and excludes all board lanes',async t=>{
+  const f=fixture(t),id=await f.create('Old active');await f.action(id,'ready');
+  for(let i=0;i<205;i++)f.sql.prepare("INSERT INTO native_tasks(id,title,instructions,created_by,phase,archived_at,archived_by) VALUES (?,'Archived','Retained','tester@from-trees.com','ready',unixepoch(),'tester@from-trees.com')").run(crypto.randomUUID());
+  let rows=await listArchived(f);assert.equal(rows.total,1);assert.deepEqual(rows.tasks.map(t=>t.id),[id]);
+  rows=await listArchived(f,'archived');assert.equal(rows.total,205);assert.equal(rows.tasks.length,200);assert.ok(rows.tasks.every(t=>t.archived));
+  rows=await listArchived(f,'all');assert.equal(rows.total,206);
+  f.sql.prepare("UPDATE native_tasks SET data_json='{\"repositoryBinding\":\"example\"}' WHERE id=?").run(id);
+  assert.equal((await listArchived(f,'unarchived','example')).total,1);assert.equal((await listArchived(f,'archived','example')).total,0);
+  assert.equal((await nativeTasksForIdentity('tester@from-trees.com','GET','/api/tasks',null,f.env,null,{archival:'invalid'})).status,400);
+  let board=await (await f.request('GET','/board')).json();assert.deepEqual(board.cards.map(c=>c.id),[id]);assert.equal(board.counts.ready,1);
+  await archive(f,id);board=await (await f.request('GET','/board')).json();assert.equal(board.cards.length,0);assert.ok(Object.values(board.counts).every(n=>n===0));
+  // Seed each lane using retained historical receipts, then archive all of them.
+  for(const state of ['blocked','completed']) {
+    const task=await f.create(state);await f.action(task,'ready');const run=crypto.randomUUID();
+    const result={containerStopped:true,repository:{publication:{state:'published',receipt:{review:{id:'review'}}}}};
+    f.sql.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor,result_json) VALUES (?,'fixture',?,'codex',?)").run(run,state,JSON.stringify(result));
+    f.sql.prepare("INSERT INTO native_task_attempts(id,task_id,requested_by) VALUES (?,?,'tester@from-trees.com')").run(run,task);
+    assert.ok((await (await f.request('GET','/board')).json()).cards.some(c=>c.id===task));
+    assert.equal((await archive(f,task)).status,200);
+  }
+  // Defensive filtering covers in-progress rows too, even though archive refuses them.
+  const queued=crypto.randomUUID(),queuedRun=crypto.randomUUID();
+  f.sql.prepare("INSERT INTO native_tasks(id,title,instructions,created_by,phase,archived_at) VALUES (?,'Archived queued','Retained','tester@from-trees.com','ready',unixepoch())").run(queued);
+  f.sql.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor) VALUES (?,'fixture','queued','codex')").run(queuedRun);
+  f.sql.prepare("INSERT INTO native_task_attempts(id,task_id,requested_by) VALUES (?,?,'tester@from-trees.com')").run(queuedRun,queued);
+  const finalBoard=await (await f.request('GET','/board')).json();
+  assert.equal(finalBoard.cards.length,0);assert.ok(Object.values(finalBoard.counts).every(n=>n===0));
+});
+
+test('active queued/running attempts, unknown shutdown and queued/in-flight publication prevent archival',async t=>{
+  const f=fixture(t),id=await f.create();await f.action(id,'ready');const run=crypto.randomUUID();await f.action(id,'start',{attempt_id:run});
+  for(const state of ['queued','running','blocked','failed']) {
+    f.sql.prepare('UPDATE standalone_tasks SET state=? WHERE id=?').run(state,run);
+    assert.equal((await archive(f,id)).status,409,state);
+  }
+  f.sql.prepare("UPDATE standalone_tasks SET result_json='{\"runnerRetired\":true}' WHERE id=?").run(run);
+  const job=crypto.randomUUID();f.sql.prepare('INSERT INTO repository_publication_jobs(id,attempt_id,mode) VALUES (?,?,\'publish\')').run(job,run);
+  for(const state of ['queued','running']) {f.sql.prepare('UPDATE repository_publication_jobs SET state=? WHERE id=?').run(state,job);assert.equal((await archive(f,id)).status,409);}
+  f.sql.prepare("UPDATE repository_publication_jobs SET state='blocked' WHERE id=?").run(job);
+  assert.equal((await archive(f,id)).status,200);
+});
+
+test('archived prerequisites retain completion semantics and never auto-restore or persist a dependency blocker',async t=>{
+  const f=fixture(t),complete=await f.create('Complete'),incomplete=await f.create('Incomplete'),child=await f.create('Child');
+  await f.action(complete,'ready');const run=crypto.randomUUID();await f.action(complete,'start',{attempt_id:run});await executeNativeAttempt(f.env,run,1);
+  await archive(f,complete);await archive(f,incomplete);
+  await f.action(child,'dependencies',{dependencies:[complete,incomplete]});await f.action(child,'ready');await reconcileNativeTasks(f.env);
+  let detail=await f.get(child);assert.equal(detail.task.state,'ready');assert.equal(detail.task.waiting_reason,'dependencies');assert.equal(detail.attempts.length,0);
+  assert.equal(detail.dependencies.find(d=>d.id===complete).satisfied,1);assert.equal(detail.dependencies.find(d=>d.id===incomplete).satisfied,0);assert.ok(detail.dependencies.every(d=>d.archived_at));
+  assert.equal((await f.get(incomplete)).task.archived,true);
+  // Only the completed archived prerequisite remains, so normal admission works.
+  const other=await f.create('Other');await f.action(other,'dependencies',{dependencies:[complete]});await f.action(other,'ready');await reconcileNativeTasks(f.env);
+  assert.equal((await f.get(other)).task.state,'queued');assert.equal((await f.get(complete)).task.archived,true);
+});
+
+test('restoring Ready permits normal scheduler admission without starting inside restore',async t=>{
+  const f=fixture(t),id=await f.create();await f.action(id,'ready');await archive(f,id);
+  await reconcileNativeTasks(f.env);assert.equal((await f.get(id)).attempts.length,0);
+  await restore(f,id);assert.equal((await f.get(id)).task.state,'ready');assert.equal((await f.get(id)).attempts.length,0);
+  await reconcileNativeTasks(f.env);assert.equal((await f.get(id)).task.state,'queued');
+});
+
+test('archive and dispatch serialize in either order; queue claim and recovery independently reject archived tasks',async t=>{
+  for(const archiveFirst of [true,false]) {
+    const f=fixture(t),id=await f.create();await f.action(id,'ready');const version=(await f.get(id)).task.version;
+    const batch=f.env.DB.batch.bind(f.env.DB);let pending=Promise.resolve();
+    f.env.DB.batch=statements=>{const next=pending.then(()=>batch(statements));pending=next.catch(()=>{});return next;};
+    const arch=()=>f.request('POST',`/${id}/archive`,archivalBody(version));
+    const start=()=>f.request('POST',`/${id}/start`,{version,attempt_id:crypto.randomUUID()});
+    const results=await Promise.all(archiveFirst?[arch(),start()]:[start(),arch()]);
+    assert.equal(results.filter(r=>r.ok).length,1);
+    const detail=await f.get(id);assert.ok(detail.task.archived ? detail.attempts.length===0 : detail.attempts.length===1);
+    assert.equal((await archive(f,id)).status,409);
+  }
+  const f=fixture(t),id=await f.create();await f.action(id,'ready');const run=crypto.randomUUID();await f.action(id,'start',{attempt_id:run});
+  // Defensive invariant: even an inconsistent archived queued row cannot claim execution.
+  f.sql.prepare('UPDATE native_tasks SET archived_at=unixepoch() WHERE id=?').run(id);
+  let calls=0;f.env.CODEX_RUNTIME.execute=async()=>{calls++;throw Error('must not run');};
+  await executeNativeAttempt(f.env,run,1);
+  const {executeStandaloneCodex}=await import('../src/standalone-codex.mjs');await executeStandaloneCodex(f.env,run,1);
+  await flushNativeOutbox(f.env);assert.equal(calls,0);assert.equal((await f.get(id)).attempts[0].state,'queued');
+  const native=f.sql.prepare('SELECT * FROM native_task_attempts WHERE id=?').get(run);await planNativeRpcRecovery(f.env,native);
+  assert.equal((await f.get(id)).attempts[0].rpc_retry_at,null);
+});
+
+test('MCP and native UI proxy expose authorized archival, filters, stale conflicts and retained direct reads',async t=>{
+  const f=fixture(t),id=await f.create();await f.action(id,'ready');
+  const call=async(name,args,email='tester@from-trees.com')=>(await (await chatgptMcp(email,{jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}},f.env)).json());
+  assert.equal((await call('archive_task',{task_id:id,version:2})).error.code,-32602);
+  const args={task_id:id,version:2,request_id:crypto.randomUUID()};assert.equal((await call('archive_task',args)).result.isError,undefined);
+  assert.equal((await call('list_tasks',{})).result.structuredContent.total,0);
+  assert.equal((await call('list_tasks',{archival:'archived'})).result.structuredContent.tasks[0].archived,true);
+  assert.equal((await call('get_task',{task_id:id})).result.structuredContent.task.archived_by,'tester@from-trees.com');
+  assert.equal((await call('get_operations_board',{})).result.structuredContent.counts.ready,0);
+  assert.equal((await call('restore_task',{...args,request_id:crypto.randomUUID()})).result.isError,true);
+  const env={CONTROL_PLANE:{async nativeTasks(email,method,path,body,binding,query,archival){const r=await nativeTasksForIdentity(email,method,path,body,f.env,binding,{query,archival});return {status:r.status,body:await r.text()};}}};
+  const ui=(path,body,email='tester@from-trees.com')=>proxyApi(new Request('https://ui/api/tasks'+path,body?{method:'POST',headers:{origin:'https://ui','content-type':'application/json'},body:JSON.stringify(body)}:{}),env,{email});
+  assert.equal((await ui('?archival=archived')).status,200);assert.equal((await ui('?archival=invalid')).status,400);assert.equal((await ui('?archival=all&archival=archived')).status,400);
+  assert.equal((await ui('/'+id)).status,200);
+  assert.equal((await ui('/'+id+'/restore',archivalBody(3),'outsider@example.com')).status,403);
+  assert.equal((await ui('/'+id+'/restore',archivalBody(3))).status,200);
+  assert.equal((await f.get(id)).task.state,'ready');
+});
+
+test('archive wins against dispatch suspended at a capability probe; restored Ready is eligible again',async t=>{
+  const f=fixture(t),id=await f.create();f.sql.prepare("UPDATE native_tasks SET data_json='{\"repositoryBinding\":\"example\"}' WHERE id=?").run(id);await f.action(id,'ready');
+  let entered,release;const probed=new Promise(resolve=>entered=resolve),gate=new Promise(resolve=>release=resolve);
+  f.env.CODEX_RUNTIME.repositoryCapabilities=async()=>{entered();await gate;return {configured:true};};
+  const dispatch=reconcileNativeTasks(f.env);await probed;
+  assert.equal((await archive(f,id)).status,200);release();await dispatch;
+  assert.equal((await f.get(id)).attempts.length,0);assert.equal(f.env.DISPATCH_QUEUE.sent.length,0);
+  assert.equal((await restore(f,id)).status,200);await reconcileNativeTasks(f.env);
+  assert.equal((await f.get(id)).attempts.length,1);
+});
+
+test('publication insertion rechecks archival and version atomically after a racing archive; passive observations remain readable',async t=>{
+  const f=fixture(t),id=await f.create();await f.action(id,'ready');const run=crypto.randomUUID();await f.action(id,'start',{attempt_id:run});
+  f.sql.prepare("UPDATE standalone_tasks SET state='completed',result_json=? WHERE id=?").run(JSON.stringify({containerStopped:true,repository:{binding:'example',publication:{state:'blocked',retryable:true}}}),run);
+  const prepare=f.env.DB.prepare.bind(f.env.DB);let entered,release;const reached=new Promise(resolve=>entered=resolve),gate=new Promise(resolve=>release=resolve);
+  f.env.DB.prepare=query=>{const statement=prepare(query);if(query.startsWith('INSERT OR IGNORE INTO repository_publication_jobs')){const execute=statement.run.bind(statement);statement.run=async()=>{entered();await gate;return execute();};}return statement;};
+  const pub=f.action(id,'publish',{attempt_id:run,publication_id:crypto.randomUUID()});await reached;
+  assert.equal((await archive(f,id)).status,200);release();assert.equal((await pub).status,409);
+  assert.equal(f.sql.prepare('SELECT count(*) AS n FROM repository_publication_jobs').get().n,0);
+  assert.equal((await f.action(id,'publish',{attempt_id:run,publication_id:crypto.randomUUID()})).status,409);
+  // Review observations are passive and do not authorize rework/publication.
+  f.sql.prepare('UPDATE standalone_tasks SET result_json=? WHERE id=?').run(JSON.stringify({containerStopped:true,repository:{binding:'example',publication:{state:'published',receipt:{review:{id:'1',revision:'rev'}}}}}),run);
+  f.env.DB.prepare=prepare;
+  const observation=crypto.randomUUID();assert.equal((await f.action(id,'observe',{attempt_id:run,publication_id:observation})).status,202);
+  let calls=0;f.env.CODEX_RUNTIME.execute=async()=>{calls++;return {state:'completed',result:{taskId:run,containerStopped:true,repository:{binding:'example',publication:{state:'published',receipt:{review:{id:'1',revision:'rev'}},observation:{review:{state:'open'},integration:{revision:null}}}}}};};
+  await executeRepositoryPublication(f.env,observation);assert.equal(calls,1);assert.equal((await f.get(id)).task.archived,true);
+});
+
+test('number and title search compose with archival filters and counts across API, MCP and UI proxy',async t=>{
+  const f=fixture(t),id=await f.create('Searchable archive'),other=await f.create('Searchable active');
+  await archive(f,id);
+  const number=(await f.get(id)).task.number;
+  const list=async options=>(await (await nativeTasksForIdentity('tester@from-trees.com','GET','/api/tasks',null,f.env,null,options)).json());
+  assert.equal((await list({query:'#'+number})).total,0);
+  const archived=await list({query:'#'+number,archival:'archived'});
+  assert.equal(archived.total,1);assert.equal(archived.tasks[0].id,id);
+  assert.equal((await list({query:'Searchable',archival:'all'})).total,2);
+  assert.deepEqual((await list({query:'Searchable'})).tasks.map(row=>row.id),[other]);
+  const result=await (await chatgptMcp('tester@from-trees.com',{jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'list_tasks',arguments:{query:'#'+number,archival:'archived'}}},f.env)).json();
+  assert.equal(result.result.structuredContent.tasks[0].id,id);
+  assert.equal(result.result.structuredContent.total,1);
+  const calls=[];
+  const env={CONTROL_PLANE:{async nativeTasks(...args){calls.push(args);return {status:200,body:'{}'};}}};
+  assert.equal((await proxyApi(new Request('https://ui/api/tasks?q=%23'+number+'&archival=archived'),env,{email:'tester@from-trees.com'})).status,200);
+  assert.equal(calls[0][5],'#'+number);assert.equal(calls[0][6],'archived');
+  assert.equal((await f.action(id,'unblock',{instructions:'Must not revise archived tasks',request_id:crypto.randomUUID()})).status,409);
+  assert.equal((await f.get(id)).task.instructions,'Write and execute code');
 });

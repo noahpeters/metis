@@ -114,3 +114,10 @@ function TaskForm({ title, submitLabel, onClose, onSubmit, children }) {
     </form>
   </Dialog>;
 }
+
+export function ArchivalDialog({task,onClose,onConfirm}) {
+  const restoring=!!task.archived_at;
+  return <TaskForm title={restoring?'Restore task':'Archive task'} submitLabel={restoring?'Restore':'Archive'} onClose={onClose} onSubmit={onConfirm}>
+    {()=> <p>{restoring?'Restore this task with its original status? Restoring Ready tasks can make them eligible for automatic dispatch.':'Archive this task? It will leave Tasks (Active) and Operations, retaining its status, history and dependencies. You can restore it later. Active execution or publication must finish first.'}</p>}
+  </TaskForm>;
+}

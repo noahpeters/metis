@@ -42,7 +42,7 @@ const taskRead = (ctx, id) => nativeTasksForIdentity(ctx.email, 'GET', id ? task
 
 function summarizeTask(row) {
   return {
-    id: row.id, number: row.number, title: row.title, phase: row.phase, state: row.state, version: row.version,
+    id: row.id, number: row.number, title: row.title, phase: row.phase, state: row.state, version: row.version, archived: row.archived, archived_at: row.archived_at, archived_by: row.archived_by,
     waitingReason: row.waiting_reason, blocker: row.blocker, retryAt: row.scheduling_retry_at,
     repositoryBinding: row.data.repositoryBinding ?? null, url: taskUrl(row.id),
   };
@@ -78,10 +78,10 @@ async function changeTask(ctx, { task_id, ...fields }, action) {
 
 define('get_status', 'Check whether the Métis operator API is available.', {}, [],
   () => Response.json({ service: 'metis', status: 'operational' }));
-define('list_tasks', 'List recent Métis tasks with IDs, status, versions and links. Search globally by task number (#123 or 123) or title using query. Optionally filter by repository binding or use "-" for standalone work.',
-  { repository_binding: { type: 'string', pattern: '^(?:-|[a-z][a-z0-9_-]{0,63})$' }, limit: integer(1, 100), query: text(200) }, [],
-  async (ctx, args) => mapResponse(await nativeTasksForIdentity(ctx.email, 'GET', tasks, null, ctx.env, args.repository_binding ?? null, {query:args.query ?? null}),
-    ({ tasks, limit, bindings }) => ({ tasks: tasks.slice(0, args.limit ?? 25).map(summarizeTask), bindings, searchLimit: limit, hasMore: tasks.length > (args.limit ?? 25) })));
+define('list_tasks', 'List recent Métis tasks with IDs, status, versions and links. Search by task number or title using query. Defaults to unarchived tasks, regardless of lifecycle status. Filter archival with unarchived, archived or all. Optionally filter by repository binding or use "-" for standalone work.',
+  { query: text(200), archival: choice('unarchived','archived','all'), repository_binding: { type: 'string', pattern: '^(?:-|[a-z][a-z0-9_-]{0,63})$' }, limit: integer(1, 100) }, [],
+  async (ctx, args) => mapResponse(await nativeTasksForIdentity(ctx.email, 'GET', tasks, null, ctx.env, args.repository_binding ?? null, {query:args.query ?? null,archival:args.archival}),
+    ({ tasks, limit, bindings, total }) => ({ tasks: tasks.slice(0, args.limit ?? 25).map(summarizeTask), bindings, total, searchLimit: limit, hasMore: total > (args.limit ?? 25) })));
 define('get_task', 'Read a task’s instructions, data, dependencies and attempt summaries. Use a UUID or decimal task number. Fetch this before changing an existing task.', {task_id:{type:'string',pattern:'^(?:[1-9][0-9]*|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$'}}, ['task_id'],
   async (ctx, { task_id }) => mapResponse(await taskRead(ctx, task_id), ({ task, dependencies, attempts, history }) => ({
     history,
@@ -105,11 +105,11 @@ define('get_execution_attempt', 'Read one attempt’s latest progress, blockers,
   });
 define('get_operations_board', 'Read the current Operations board, including Ready, in progress, needs attention and completed lanes.',
   { limit_per_lane: integer(1, 50) }, [], async (ctx, args) => mapResponse(
-    await nativeTasksForIdentity(ctx.email, 'GET', '/api/tasks/board', null, ctx.env), ({ cards }) => {
+    await nativeTasksForIdentity(ctx.email, 'GET', '/api/tasks/board', null, ctx.env), ({ cards, counts }) => {
       const lanes = { ready: [], in_progress: [], attention: [], completed: [] };
-      const counts = { ready: 0, in_progress: 0, attention: 0, completed: 0 };
+      const seen = { ready: 0, in_progress: 0, attention: 0, completed: 0 };
       for (const { lane, ...card } of cards) {
-        if (++counts[lane] <= (args.limit_per_lane ?? 20)) lanes[lane].push({ ...card, url: taskUrl(card.id) });
+        if (++seen[lane] <= (args.limit_per_lane ?? 20)) lanes[lane].push({ ...card, url: taskUrl(card.id) });
       }
       return { lanes, counts, link: metisOrigin };
     }));
@@ -138,6 +138,10 @@ define('mark_task_ready', 'Mark a draft Ready at its observed version. This free
   edit, ['task_id', 'version'], (ctx, args) => changeTask(ctx, args, 'ready'), { ...write, destructiveHint: true });
 define('cancel_unexecuted_task', 'Cancel a task before its first execution at its observed version. Use only when explicitly requested.',
   edit, ['task_id', 'version'], (ctx, args) => changeTask(ctx, args, 'cancel'), { ...write, destructiveHint: true });
+define('archive_task', 'Archive a task without changing lifecycle state, history or dependencies. Active execution and publication must finish first. Reuse request_id for safe retries.',
+  {...edit,request_id:uuid}, ['task_id','version','request_id'], (ctx,args)=>changeTask(ctx,args,'archive'), {...write,idempotentHint:true});
+define('restore_task', 'Restore an archived task preserving its lifecycle state. Restoring Ready tasks permits automatic dispatch; restore does not explicitly start execution. Reuse request_id for safe retries.',
+  {...edit,request_id:uuid}, ['task_id','version','request_id'], (ctx,args)=>changeTask(ctx,args,'restore'), {...write,idempotentHint:true});
 define('unblock_task', 'Resolve a persistent blocker and return the task to the automatic queue. Supply the observed version and a stable request_id for safe retries. Authorized automation may use this after resolving the recorded condition.', {...edit,request_id:uuid,instructions:text(10_000)}, ['task_id'],
   (ctx,args)=>changeTask(ctx,args,'unblock'), write);
 define('start_task_execution', 'Request immediate admission of Ready work. Persistent blockers require Unblock first. Use only when explicitly requested. Repository work may submit a review. Generate a unique request_id once per attempt and reuse it on retry.',
