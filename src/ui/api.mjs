@@ -1,5 +1,5 @@
 const repositoryRoutes=new Set(["/api/repository-registrations","/api/task-repositories","/api/repository-options"]);
-export const allowedApiRequest = (method, pathname) => (method==="GET"&&repositoryRoutes.has(pathname)&&pathname!=="/api/repository-options")||(method==="POST"&&["/api/repository-registrations","/api/repository-options"].includes(pathname))|| ((method === "GET" && (/^\/api\/tasks(?:\/[0-9a-f-]+)?$/.test(pathname) || pathname === "/api/tasks/board")) || (method === "POST" && /^\/api\/tasks(?:\/[0-9a-f-]+\/(?:edit|dependencies|ready|cancel|start|force-run|unblock|rework|publish|observe))?$/.test(pathname))) || (method === "GET" && pathname === "/api/status");
+export const allowedApiRequest = (method, pathname) => (method==="GET"&&repositoryRoutes.has(pathname)&&pathname!=="/api/repository-options")||(method==="POST"&&["/api/repository-registrations","/api/repository-options"].includes(pathname))|| ((method === "GET" && (/^\/api\/tasks(?:\/[0-9a-f-]+)?$/.test(pathname) || pathname === "/api/tasks/board")) || (method === "POST" && /^\/api\/tasks(?:\/[0-9a-f-]+\/(?:move|edit|dependencies|ready|cancel|start|force-run|unblock|rework|publish|observe))?$/.test(pathname))) || (method === "GET" && pathname === "/api/status");
 
 export async function proxyApi(request, env, identity) {
   const url = new URL(request.url);
@@ -42,7 +42,7 @@ export async function proxyApi(request, env, identity) {
     const filters = url.searchParams.getAll('repositoryBinding');
     if (filters.length > 1 || (filters.length && !(request.method === 'GET' && url.pathname === '/api/tasks')))
       return response({ error: { message: 'Invalid repository binding filter' } }, 400);
-    try { upstream=await env.CONTROL_PLANE.nativeTasks(identity.email,request.method,url.pathname,body,filters[0] ?? null); }
+    try { upstream=await env.CONTROL_PLANE.nativeTasks(identity.email,request.method,url.pathname,body,{ repositoryBinding: filters[0] ?? null, search: url.searchParams.get('search') ?? '', status: url.searchParams.get('status') ?? '', limit: url.searchParams.get('limit') ?? 200, offset: url.searchParams.get('offset') ?? 0 }); }
     catch { return response({error:{message:"Task service is temporarily unavailable"}},503); }
     return new Response(upstream.body,{status:upstream.status,headers:{"content-type":"application/json","cache-control":"no-store"}});
   }

@@ -1,3 +1,4 @@
+import {priorityFilter,matchingQueueSQL,movePriority} from './native-task-priority.mjs';
 import {codexCapacity,codexCapacityAvailableSQL,FORCE_RUNNER_LIMIT,forceCapacityAvailableSQL} from './codex-capacity.mjs';
 import { latestAttemptSQL as latestSQL, repositoryBindingSQL as bindingSQL, taskBoard, taskStateSQL, dependenciesCompleteSQL, eligibilitySQL } from './native-task-board.mjs';
 import { emailAllowed } from './ui/auth.mjs';
@@ -33,15 +34,18 @@ export async function nativeTasksForIdentity(email,method,path,body,env,reposito
   if(id&&!uuid.test(id)) return fail('Invalid task ID',400);
   if(method==='GET'&&!action) {
     if(!id) {
-      if (repositoryBinding !== null && repositoryBinding !== '-' && (typeof repositoryBinding !== 'string' || !bindingPattern.test(repositoryBinding)))
-        return fail('Invalid repository binding filter');
-      const where = repositoryBinding === null ? '' : repositoryBinding === '-' ? ` WHERE ${bindingSQL} IS NULL` : ` WHERE ${bindingSQL}=?`;
-      const args = repositoryBinding !== null && repositoryBinding !== '-' ? [repositoryBinding] : [];
-      const [rows, bindings] = await env.DB.batch([
-        env.DB.prepare(tasksSQL + where + ' ORDER BY t.created_at DESC,t.rowid DESC LIMIT ?').bind(...args, taskLimit),
+      const options=repositoryBinding && typeof repositoryBinding==='object'?repositoryBinding:{repositoryBinding};
+      let filter;
+      try{filter=priorityFilter(options);}catch(error){return fail(error.message);}
+      const limit=Number(options.limit??taskLimit),offset=Number(options.offset??0);
+      if(!Number.isSafeInteger(limit)||limit<1||limit>taskLimit||!Number.isSafeInteger(offset)||offset<0)return fail('Invalid pagination');
+      const [rows,bindings,order,count]=await env.DB.batch([
+        env.DB.prepare(`SELECT tasks.*,q.previous_id,q.next_id FROM (${tasksSQL}) tasks JOIN (${matchingQueueSQL(filter)}) q ON q.id=tasks.id ORDER BY tasks.priority_rank LIMIT ? OFFSET ?`).bind(...filter.args,limit,offset),
         env.DB.prepare(`SELECT DISTINCT ${bindingSQL} AS binding FROM native_tasks t WHERE ${bindingSQL} IS NOT NULL ORDER BY binding`),
+        env.DB.prepare('SELECT version FROM native_task_order WHERE id=1'),
+        env.DB.prepare(`SELECT count(*) AS total FROM (${matchingQueueSQL(filter)})`).bind(...filter.args)
       ]);
-      return json({ tasks: rows.results.map(taskView), limit: taskLimit, bindings: bindings.results.map(row => row.binding).filter(binding => bindingPattern.test(binding)) });
+      return json({tasks:rows.results.map(taskView),limit,offset,total:count.results[0].total,order_version:order.results[0].version,bindings:bindings.results.map(row=>row.binding).filter(binding=>bindingPattern.test(binding))});
     }
     const row=await env.DB.prepare(tasksSQL+' WHERE t.id=?').bind(id).first();
     if(!row)return fail('Task not found',404);
@@ -52,6 +56,12 @@ export async function nativeTasksForIdentity(email,method,path,body,env,reposito
     return json({task:taskView(row),dependencies:dependencies.results,attempts:attempts.results.map(attemptView),events:events.results,history:history.results});
   }
   if(method!=='POST'||!body||typeof body!=='object'||Array.isArray(body))return fail('Invalid request');
+  if(action==='move') {
+    try {
+      const changed=await movePriority(env.DB,id,body);
+      return changed?json({id}):fail('Queue changed or matching neighbor changed; refresh before moving',409);
+    }catch(error){return fail(error.message);}
+  }
   if(!id||action==='edit') {
     if(!uuid.test(body.id??id??'')) return fail('A UUID is required');
     const title=typeof body.title==='string'?body.title.trim():'';
@@ -156,7 +166,7 @@ export async function nativeTasksForIdentity(email,method,path,body,env,reposito
       : `(prior.id=t.manual_unblocked_attempt_id OR EXISTS (SELECT 1 FROM native_task_attempts a WHERE a.id=prior.id AND a.retry_at<=unixepoch())) AND (json_extract(prior.result_json,'$.containerStopped')=1 OR json_extract(prior.result_json,'$.runnerRetired')=1)`;
     const state=force?'running':'queued';
     const result=await env.DB.batch([
-      env.DB.prepare(`INSERT OR IGNORE INTO standalone_tasks(id,instructions,state,executor) SELECT ?,${action==='rework'||prior?.rework_reason?'?':'instructions'},'${state}','codex' FROM native_tasks t WHERE t.id=? AND t.version=? AND t.phase='ready' AND t.scheduling_blocker_json IS NULL AND (NOT EXISTS (SELECT 1 FROM native_task_attempts WHERE task_id=t.id) OR ${action==='rework'?"EXISTS (SELECT 1 FROM standalone_tasks prior WHERE prior.id="+latestSQL+" AND prior.state='completed')":'0'} OR EXISTS (SELECT 1 FROM standalone_tasks prior WHERE prior.id=${latestSQL} AND prior.state IN ('blocked','failed') AND prior.error IS NOT 'Cloud runtime: credential_return_unconfirmed' AND ${eligiblePrior})) AND ${capacity} AND ${dependenciesCompleteSQL}`).bind(body.attempt_id,...(action==='rework'||prior?.rework_reason?[body.instructions]:[]),id,body.version,force?FORCE_RUNNER_LIMIT:codexCapacity(env)),
+      env.DB.prepare(`INSERT OR IGNORE INTO standalone_tasks(id,instructions,state,executor) SELECT ?,${action==='rework'||prior?.rework_reason?'?':'instructions'},'${state}','codex' FROM native_tasks t WHERE t.id=? AND t.version=? AND t.phase='ready' AND (? IS NULL OR (SELECT version FROM native_task_order WHERE id=1)=?) AND t.scheduling_blocker_json IS NULL AND (NOT EXISTS (SELECT 1 FROM native_task_attempts WHERE task_id=t.id) OR ${action==='rework'?"EXISTS (SELECT 1 FROM standalone_tasks prior WHERE prior.id="+latestSQL+" AND prior.state='completed')":'0'} OR EXISTS (SELECT 1 FROM standalone_tasks prior WHERE prior.id=${latestSQL} AND prior.state IN ('blocked','failed') AND prior.error IS NOT 'Cloud runtime: credential_return_unconfirmed' AND ${eligiblePrior})) AND ${capacity} AND ${dependenciesCompleteSQL}`).bind(body.attempt_id,...(action==='rework'||prior?.rework_reason?[body.instructions]:[]),id,body.version,body.order_version??null,body.order_version??null,force?FORCE_RUNNER_LIMIT:codexCapacity(env)),
       env.DB.prepare('INSERT OR IGNORE INTO native_task_attempts(id,task_id,requested_by,rework_reason,repository_authority_json,force_immediate) SELECT id,?,?,?,?,? FROM standalone_tasks WHERE id=? AND changes()=1').bind(id,email,action==='rework'?body.reason:prior?.rework_reason??null,repositoryAuthority?JSON.stringify(repositoryAuthority):null,Number(force),body.attempt_id),
       env.DB.prepare(`UPDATE native_task_attempts SET retry_count=COALESCE((SELECT retry_count+1 FROM native_task_attempts WHERE id=?),0),recovery_started_at=(SELECT recovery_started_at FROM native_task_attempts WHERE id=?) WHERE id=?`).bind((prior?.retry_at&&task.manual_unblocked_attempt_id!==prior.id?prior.id:null),(prior?.retry_at&&task.manual_unblocked_attempt_id!==prior.id?prior.id:null),body.attempt_id),
       // Consume the old retry intent only after admission and lineage copy.
@@ -293,7 +303,7 @@ export async function reconcileNativeTasks(env) {
       .bind(recoveryPolicy(env).budget,recoveryPolicy(env).budget),
     env.DB.prepare(`UPDATE native_task_attempts SET retry_at=NULL WHERE retry_at IS NOT NULL AND recovery_started_at+?<=unixepoch()`).bind(recoveryPolicy(env).budget)
   ]);
-  const {results}=await env.DB.prepare(`SELECT t.*,s.id AS prior_id,
+  const {results}=await env.DB.prepare(`SELECT t.*,(SELECT version FROM native_task_order WHERE id=1) AS order_version,s.id AS prior_id,
     (SELECT retry_at FROM native_task_attempts WHERE id=s.id) AS retry_at,
     ${dependenciesCompleteSQL} AS dependencies_complete
     FROM native_tasks t LEFT JOIN standalone_tasks s ON s.id=${latestSQL}
@@ -302,13 +312,13 @@ export async function reconcileNativeTasks(env) {
       AND (s.id IS NULL OR (s.state IN ('blocked','failed') AND
         (json_extract(s.result_json,'$.containerStopped')=1 OR json_extract(s.result_json,'$.runnerRetired')=1) AND
         (s.id=t.manual_unblocked_attempt_id OR EXISTS (SELECT 1 FROM native_task_attempts a WHERE a.id=s.id AND a.retry_at<=unixepoch()))))
-    ORDER BY (${dependenciesCompleteSQL}) DESC,t.updated_at,t.rowid LIMIT 100`).all();
+    ORDER BY (${dependenciesCompleteSQL}) DESC,t.priority_rank`).all();
   for(const task of results) {
     if(!task.dependencies_complete){await schedulingWait(env,task,'dependencies');continue;}
     const {available}=await env.DB.prepare(`SELECT ${codexCapacityAvailableSQL} AS available`).bind(codexCapacity(env)).first();
     if(!available){await schedulingWait(env,task,'capacity');continue;}
     const response=await nativeTasksForIdentity('scheduler@from-trees.com','POST',`/api/tasks/${task.id}/start`,
-      {version:task.version,attempt_id:crypto.randomUUID()},env);
+      {version:task.version,order_version:task.order_version,attempt_id:crypto.randomUUID()},env);
     if(response.ok)continue;
     const error=(await response.json()).error?.message??'Scheduling unavailable';
     if(response.status===409){await schedulingWait(env,task,'runner_or_concurrent_admission');continue;}

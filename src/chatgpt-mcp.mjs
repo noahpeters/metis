@@ -12,6 +12,9 @@ const text = maxLength => ({ type: 'string', minLength: 1, maxLength });
 const integer = (minimum, maximum = Number.MAX_SAFE_INTEGER) => ({ type: 'integer', minimum, maximum });
 const choice = (...values) => ({ type: 'string', enum: values });
 const strings = { type: 'array', maxItems: 20, items: text(128) };
+// Empty queue filters mean all tasks, matching the native API and browser.
+const queueSearch = { type: 'string', maxLength: 200 };
+const queueStatus = choice('', 'draft', 'ready', 'queued', 'running', 'retry_wait', 'completed', 'blocked', 'failed', 'cancelled');
 const binding = { type: 'string', pattern: bindingPattern.source };
 const task = { task_id: uuid };
 const edit = { ...task, version: integer(1) };
@@ -42,7 +45,7 @@ const taskRead = (ctx, id) => nativeTasksForIdentity(ctx.email, 'GET', id ? task
 
 function summarizeTask(row) {
   return {
-    id: row.id, title: row.title, phase: row.phase, state: row.state, version: row.version,
+    id: row.id, title: row.title, phase: row.phase, state: row.state, version: row.version, priority_rank: row.priority_rank, previous_id: row.previous_id, next_id: row.next_id,
     waitingReason: row.waiting_reason, blocker: row.blocker, retryAt: row.scheduling_retry_at,
     repositoryBinding: row.data.repositoryBinding ?? null, url: taskUrl(row.id),
   };
@@ -78,10 +81,14 @@ async function changeTask(ctx, { task_id, ...fields }, action) {
 
 define('get_status', 'Check whether the Métis operator API is available.', {}, [],
   () => Response.json({ service: 'metis', status: 'operational' }));
-define('list_tasks', 'List recent Métis tasks with IDs, status, versions and links. Optionally filter by repository binding or use "-" for standalone work.',
-  { repository_binding: { type: 'string', pattern: '^(?:-|[a-z][a-z0-9_-]{0,63})$' }, limit: integer(1, 100) }, [],
-  async (ctx, args) => mapResponse(await nativeTasksForIdentity(ctx.email, 'GET', tasks, null, ctx.env, args.repository_binding ?? null),
-    ({ tasks, limit, bindings }) => ({ tasks: tasks.slice(0, args.limit ?? 25).map(summarizeTask), bindings, searchLimit: limit, hasMore: tasks.length > (args.limit ?? 25) })));
+define('list_tasks', 'List tasks in canonical priority order, with matching neighbors across pages. Use these filters and order_version when moving a task.',
+  { repository_binding: { type: 'string', pattern: '^(?:-|[a-z][a-z0-9_-]{0,63})$' }, search:queueSearch, status:queueStatus, limit: integer(1, 100), offset:integer(0) }, [],
+  async (ctx, args) => mapResponse(await nativeTasksForIdentity(ctx.email, 'GET', tasks, null, ctx.env,
+    {repositoryBinding:args.repository_binding??null,search:args.search??'',status:args.status??'',limit:args.limit??25,offset:args.offset??0}),
+    ({tasks,...page})=>({...page,tasks:tasks.map(summarizeTask),hasMore:page.offset+tasks.length<page.total})));
+define('move_task', 'Insert a task immediately before or after its adjacent matching task in canonical priority order. Supply the list ordering version and identical filters; stale moves conflict.',
+  {...task,direction:{type:'string',enum:['up','down']},neighbor_id:uuid,order_version:integer(1),filters:{type:'object',properties:{repositoryBinding:{type:['string','null']},search:queueSearch,status:queueStatus},additionalProperties:false}},
+  ['task_id','direction','neighbor_id','order_version'],(ctx,args)=>changeTask(ctx,args,'move'),write);
 define('get_task', 'Read a task’s instructions, data, dependencies and attempt summaries. Fetch this before changing an existing task.', task, ['task_id'],
   async (ctx, { task_id }) => mapResponse(await taskRead(ctx, task_id), ({ task, dependencies, attempts, history }) => ({
     history,

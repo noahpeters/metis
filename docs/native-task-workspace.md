@@ -219,3 +219,36 @@ repeating a recorded request by the same actor is a no-op success. Audit history
 records the attempt, actor, time, previous version and request ID. Concurrent
 unblock, scheduler and manual admission requests cannot create active overlaps.
 The response says Ready, and no additional start confirmation is needed.
+
+Task queue priority is a single durable order shared by the Tasks list, native
+API, MCP, and automatic Ready dispatch. Migration 0032 preserves the previous
+newest-first display order (including ties); subsequent captures append to the
+bottom. UUIDs, task versions, and task numbers are independent of priority.
+There is currently no task archival operation.
+
+`GET /api/tasks` accepts `repositoryBinding` (`-` means standalone), `search`
+(case-insensitive title, repository, or status substring), `status`, `limit`
+(1–200), and `offset`. Filtering runs before pagination. The response includes
+`total`, `offset`, `limit`, `order_version`, and each task’s `priority_rank`,
+`previous_id`, and `next_id`. Neighbors refer to the complete matching queue,
+including tasks on adjacent pages. The Tasks list always uses priority sort.
+
+`POST /api/tasks/:id/move` takes `direction` (`up` or `down`), `neighbor_id`,
+`order_version`, and `filters` with the same `repositoryBinding`, `search`, and
+`status` as the list. Use the returned preceding/following matching ID. The
+server validates this neighbor and the queue version inside the write
+transaction. Moves insert immediately before/after that matching neighbor and
+shift all intervening ranks, preserving every other task’s relative position.
+Hidden leading/trailing rows remain in place. Invalid/stale neighbors or queue
+versions return 409; refresh the list before trying again. Creation and deletion
+also invalidate ordering snapshots. Rank changes leave execution state and task
+versions intact. The UI optimistically moves the row and recovers on errors.
+
+Authorized MCP clients use `list_tasks` with `repository_binding`, `search`,
+`status`, `offset`, and `limit`, then `move_task` with `task_id`, `direction`,
+`neighbor_id`, `order_version`, and API-shaped `filters`. Both interfaces use the
+existing organization identity authorization. Ready reconciliation considers
+eligible tasks by rank, skips unmet dependencies and other ineligible states,
+and retains transactional capacity/admission checks. A changed ordering snapshot
+cannot admit a task using the scheduler’s old rank snapshot; it is reconsidered
+on reconciliation. Moving queued/running tasks never interrupts an attempt.
