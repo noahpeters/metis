@@ -11,7 +11,7 @@ import {scheduleBoardObservations} from '../src/native-task-board.mjs';
 import {planNativeRpcRecovery} from '../src/native-recovery.mjs';
 function fixture(t,{beforeSchedulingMigration}={}){
   const sql=new DatabaseSync(':memory:');t.after(()=>sql.close());
-  for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql']) {
+  for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql']) {
     if(file==='0031_native_scheduling.sql')beforeSchedulingMigration?.(sql);
     sql.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
   }
@@ -411,10 +411,10 @@ test('ChatGPT MCP exposes the operator workflows and keeps Ready separate from e
   assert.equal((await call('create_task',{title:'Missing fields'})).error.code,-32602);
   assert.equal((await call('merge_pull_request',{})).error.code,-32601);
   const args={request_id:crypto.randomUUID(),title:'Chat capture',instructions:'Keep this Ready for later.',initial_state:'ready'};
-  const {id,phase,version,url}=(await call('create_task',args)).result.structuredContent;
+  const {id,number,phase,version,url}=(await call('create_task',args)).result.structuredContent;
   assert.equal(phase,'ready');
   assert.equal(url,'https://metis.from-trees.com/tasks/'+id);
-  assert.deepEqual((await call('create_task',args)).result.structuredContent,{id,phase,version,url});
+  assert.deepEqual((await call('create_task',args)).result.structuredContent,{id,number,phase,version,url});
   assert.equal((await call('create_task',{...args,instructions:'Conflict'})).result.isError,true);
   assert.equal((await f.get(id)).attempts.length,0);
   assert.equal(f.env.DISPATCH_QUEUE.sent.length,0);
@@ -853,4 +853,34 @@ test('publication receipt outages recover running jobs after restart with durabl
   assert.equal(f.sql.prepare('SELECT count(*) AS n FROM repository_publication_jobs WHERE attempt_id=?').get(run).n,2);
   assert.equal((await (await f.request('GET','/board')).json()).cards.find(card=>card.id===id).lane,'attention');
   assert.equal((await f.action(id,'observe',{attempt_id:run,publication_id:crypto.randomUUID()})).status,202);
+});
+
+test('task numbers appear in creation, list, detail, dependency and board responses and support API/MCP search',async t=>{
+  const f=fixture(t),id=await f.create('Numbered parent'),child=await f.create('Numbered child');
+  const original=(await f.get(id)).task;
+  assert.equal(original.number,1);
+  const creation={id,title:original.title,instructions:original.instructions,data:original.data};
+  assert.equal((await (await f.request('POST','',creation)).json()).number,1);
+  await f.action(child,'dependencies',{dependencies:[id]});
+  assert.equal((await f.get(child)).dependencies[0].number,1);
+  await f.action(id,'ready');
+  assert.equal((await (await f.request('GET','/board')).json()).cards.find(card=>card.id===id).number,1);
+  assert.equal((await f.get('1')).task.id,id);
+  assert.equal((await f.request('GET','/99999')).status,404);
+  // Number lookup is applied before the bounded inventory limit.
+  for(let i=0;i<205;i++)f.sql.prepare("INSERT INTO native_tasks(id,title,instructions,created_by) VALUES (?,'Later','Brief','tester')").run(crypto.randomUUID());
+  const search=async query=>(await (await nativeTasksForIdentity('tester@from-trees.com','GET','/api/tasks',null,f.env,null,{query})).json()).tasks;
+  assert.deepEqual((await search('#1')).map(row=>row.id),[id]);
+  assert.deepEqual((await search('1')).map(row=>row.id),[id]);
+  assert.equal((await search('Numbered')).length,2);
+  const call=async(name,args)=>(await (await chatgptMcp('tester@from-trees.com',{jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}},f.env)).json()).result.structuredContent;
+  assert.equal((await call('get_task',{task_id:'1'})).task.number,1);
+  assert.equal((await call('list_tasks',{query:'#1'})).tasks[0].number,1);
+  const created=await call('create_task',{request_id:crypto.randomUUID(),title:'MCP number',instructions:'Brief',initial_state:'draft'});
+  assert.ok(created.number>original.number);
+  const calls=[];
+  const env={CONTROL_PLANE:{async nativeTasks(...args){calls.push(args);return {status:200,body:'{}'};}}};
+  assert.equal((await proxyApi(new Request('https://ui/api/tasks?q=%231'),env,{email:'tester@from-trees.com'})).status,200);
+  assert.equal(calls[0][5],'#1');
+  assert.equal((await proxyApi(new Request('https://ui/api/tasks?q=1&q=2'),env,{email:'tester@from-trees.com'})).status,400);
 });

@@ -49,16 +49,16 @@ END`;
 
 export async function taskBoard(db, limit) {
   const { results } = await db.prepare(`WITH cards AS (
-    SELECT t.id,t.title,t.version,${taskStateSQL} AS state,${eligibilitySQL} AS waiting_reason,
+    SELECT t.id,t.number,t.title,t.version,${taskStateSQL} AS state,${eligibilitySQL} AS waiting_reason,
       COALESCE(t.scheduling_blocker_json,CASE WHEN (${taskStateSQL}) IN ('blocked','failed') THEN json_object('reason',s.error,'attempt_id',s.id,'required_intervention','Resolve the condition, then Unblock; runner retirement is required before dispatch.') END) AS blocker_json,${repositoryBindingSQL} AS repositoryBinding,${laneSQL} AS lane,
       COALESCE(s.execution_started_at,s.created_at,t.updated_at) AS updated_at,t.rowid AS ordinal
     FROM native_tasks t LEFT JOIN standalone_tasks s ON s.id=${latestAttemptSQL}
   ), ranked AS (
-    SELECT id,title,version,state,waiting_reason,blocker_json,repositoryBinding,lane,
+    SELECT id,number,title,version,state,waiting_reason,blocker_json,repositoryBinding,lane,
       ROW_NUMBER() OVER (PARTITION BY lane ORDER BY updated_at DESC,ordinal DESC) AS position
     FROM cards WHERE lane IS NOT NULL
   )
-  SELECT id,title,version,state,waiting_reason,blocker_json,repositoryBinding,lane FROM ranked WHERE position<=? ORDER BY lane,position`).bind(limit).all();
+  SELECT id,number,title,version,state,waiting_reason,blocker_json,repositoryBinding,lane FROM ranked WHERE position<=? ORDER BY lane,position`).bind(limit).all();
   return { cards: results.map(({blocker_json,...card})=>({...card,blocker:blocker_json?JSON.parse(blocker_json):null})) };
 }
 

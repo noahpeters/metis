@@ -4,6 +4,20 @@ Métis owns and runs tasks through the Cloudflare Access-protected **Tasks** pag
 Use **Filter by repository binding** to see the latest tasks for a repository
 alias or standalone work. Historical task bindings remain available.
 
+Each task has an immutable numeric `number`, displayed as **#123**, alongside
+its existing UUID. Use **Find task by number or title** for a global search;
+the table's Search control filters the loaded snapshot. API clients can use
+`GET /api/tasks/123` or `GET /api/tasks?q=%23123`; MCP supports
+`get_task(task_id: "123")` and `list_tasks(query: "#123")`. Numbers are included
+in creation, list, detail, board and dependency responses. Writes and generated
+links continue using UUIDs.
+
+Migration 0032 backfills tasks in ascending `(created_at, id)` order and assigns
+future numbers atomically in the insert transaction, including legacy inserts.
+The number ledger retains reservations after deletion; restoring the same UUID
+keeps its original number. Cancelling or restoring tasks never renumbers them.
+Apply the migration before deploying code that reads numbers.
+
 ## Available workflow
 
 1. Create a draft with a title, instructions, and a JSON data object.

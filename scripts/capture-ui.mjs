@@ -10,7 +10,7 @@ const screenshot = join(root, "output/playwright/metis-operations.png");
 const mobileScreenshot = join(root, "output/playwright/metis-operations-mobile.png");
 const taskId='11111111-1111-4111-8111-111111111111',attemptId='22222222-2222-4222-8222-222222222222';
 let progressRevision=1;
-const taskFixture=()=>({task:{id:taskId,title:'Sequential verification smoke test',state:'running',phase:'ready',created_by:'fixture@from-trees.com',created_at:1,instructions:'README-only fixture',data:{}},dependencies:[],events:[],attempts:[{id:attemptId,state:'running',url:`/tasks/${taskId}/attempts/${attemptId}`,queued_at:1,execution_started_at:1,result:null,thread_id:'33333333-3333-4333-8333-333333333333',observed_progress:{running:true,updated_at:Math.floor(Date.now()/1000)-30,executionProgress:{elapsedMs:progressRevision*10000,idleMs:1000,lastEvent:'item.completed:command_execution',commandsTruncated:0,commands:[{hint:'pnpm_test',status:'running',startedMs:1000,elapsedMs:progressRevision*9000,outputTail:'Test suite progress '+progressRevision+' <script>window.injected=true</script>'}]}}}]});
+const taskFixture=()=>({task:{id:taskId,number:123,title:'Sequential verification smoke test',state:'running',phase:'ready',created_by:'fixture@from-trees.com',created_at:1,instructions:'README-only fixture',data:{}},dependencies:[],events:[],attempts:[{id:attemptId,state:'running',url:`/tasks/${taskId}/attempts/${attemptId}`,queued_at:1,execution_started_at:1,result:null,thread_id:'33333333-3333-4333-8333-333333333333',observed_progress:{running:true,updated_at:Math.floor(Date.now()/1000)-30,executionProgress:{elapsedMs:progressRevision*10000,idleMs:1000,lastEvent:'item.completed:command_execution',commandsTruncated:0,commands:[{hint:'pnpm_test',status:'running',startedMs:1000,elapsedMs:progressRevision*9000,outputTail:'Test suite progress '+progressRevision+' <script>window.injected=true</script>'}]}}}]});
 
 const contentTypes = { ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8" };
 const env = {
@@ -28,10 +28,10 @@ const env = {
   },
   CONTROL_PLANE: {
     async nativeTasks(email,method,path){return {status:200,body:JSON.stringify(path==='/api/tasks/board'?{cards:[
-      {id:taskId,title:'Review board layout',lane:'ready',repositoryBinding:'metis'},
-      {id:attemptId,title:'Verify the runner receipt',lane:'in_progress',repositoryBinding:'metis-sandbox'},
-      {id:'attention-fixture',title:'Resolve branch feedback',lane:'attention',repositoryBinding:'cabinitron'},
-      {id:'completed-fixture',title:'Review the submitted update',lane:'completed',repositoryBinding:'metis'},
+      {id:taskId,number:123,title:'Review board layout',lane:'ready',repositoryBinding:'metis'},
+      {id:attemptId,number:124,title:'Verify the runner receipt',lane:'in_progress',repositoryBinding:'metis-sandbox'},
+      {id:'attention-fixture',number:125,title:'Resolve branch feedback',lane:'attention',repositoryBinding:'cabinitron'},
+      {id:'completed-fixture',number:126,title:'Review the submitted update',lane:'completed',repositoryBinding:'metis'},
     ]}:path==='/api/tasks'?{tasks:[taskFixture().task],bindings:[]}:taskFixture())};},
   },
 };

@@ -42,7 +42,10 @@ export async function proxyApi(request, env, identity) {
     const filters = url.searchParams.getAll('repositoryBinding');
     if (filters.length > 1 || (filters.length && !(request.method === 'GET' && url.pathname === '/api/tasks')))
       return response({ error: { message: 'Invalid repository binding filter' } }, 400);
-    try { upstream=await env.CONTROL_PLANE.nativeTasks(identity.email,request.method,url.pathname,body,filters[0] ?? null); }
+    const queries=url.searchParams.getAll('q');
+    if(queries.length>1||(queries.length&&!(request.method==='GET'&&url.pathname==='/api/tasks'))||queries.some(q=>q.length>200))
+      return response({error:{message:'Invalid task search'}},400);
+    try { upstream=await env.CONTROL_PLANE.nativeTasks(identity.email,request.method,url.pathname,body,filters[0] ?? null,queries[0] ?? null); }
     catch { return response({error:{message:"Task service is temporarily unavailable"}},503); }
     return new Response(upstream.body,{status:upstream.status,headers:{"content-type":"application/json","cache-control":"no-store"}});
   }

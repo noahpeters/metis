@@ -23,29 +23,45 @@ function attemptView(row) {
   const observed_progress=progress?{...progress,updated_at:progress_updated_at,running:row.state==='running'}:null;
   return {...attempt,result,observed_progress,thread_id:result?.threadId??observed_progress?.threadId??null,url:`/tasks/${row.task_id}/attempts/${row.id}`};
 }
-export async function nativeTasksForIdentity(email,method,path,body,env,repositoryBinding=null,{initialPhase='draft',includeCreationState=false}={}) {
+export async function nativeTasksForIdentity(email,method,path,body,env,repositoryBinding=null,{initialPhase='draft',includeCreationState=false,query=null}={}) {
   if (!emailAllowed(email)) return fail('A verified from-trees.com identity is required',403);
   email=email.trim().toLowerCase();
   const parts=path.split('/').filter(Boolean);
   if (parts[0]!=='api'||parts[1]!=='tasks'||parts.length>4) return fail('Not found',404);
-  const id=parts[2],action=parts[3];
+  let id=parts[2];
+  const action=parts[3];
   if (method === 'GET' && id === 'board' && !action) return json(await taskBoard(env.DB, taskLimit));
+  if(method==='GET'&&id&&/^[1-9][0-9]*$/.test(id)&&Number.isSafeInteger(Number(id))) {
+    const found=await env.DB.prepare('SELECT id FROM native_tasks WHERE number=?').bind(Number(id)).first();
+    if(!found)return fail('Task not found',404);
+    id=found.id;
+  }
   if(id&&!uuid.test(id)) return fail('Invalid task ID',400);
   if(method==='GET'&&!action) {
     if(!id) {
       if (repositoryBinding !== null && repositoryBinding !== '-' && (typeof repositoryBinding !== 'string' || !bindingPattern.test(repositoryBinding)))
         return fail('Invalid repository binding filter');
+      if(query!==null&&(typeof query!=='string'||query.length>200))return fail('Invalid task search');
+      const needle=query?.trim()??'';
+      const number=/^#?[1-9][0-9]*$/.test(needle)?Number(needle.replace('#','')):null;
+      const clauses=[];
       const where = repositoryBinding === null ? '' : repositoryBinding === '-' ? ` WHERE ${bindingSQL} IS NULL` : ` WHERE ${bindingSQL}=?`;
       const args = repositoryBinding !== null && repositoryBinding !== '-' ? [repositoryBinding] : [];
+      if(where)clauses.push(where.slice(7));
+      if(needle) {
+        clauses.push(Number.isSafeInteger(number)?'t.number=?':"instr(lower(t.title),lower(?))>0");
+        args.push(Number.isSafeInteger(number)?number:needle);
+      }
+      const searchWhere=clauses.length?' WHERE '+clauses.join(' AND '):'';
       const [rows, bindings] = await env.DB.batch([
-        env.DB.prepare(tasksSQL + where + ' ORDER BY t.created_at DESC,t.rowid DESC LIMIT ?').bind(...args, taskLimit),
+        env.DB.prepare(tasksSQL + searchWhere + ' ORDER BY t.created_at DESC,t.rowid DESC LIMIT ?').bind(...args, taskLimit),
         env.DB.prepare(`SELECT DISTINCT ${bindingSQL} AS binding FROM native_tasks t WHERE ${bindingSQL} IS NOT NULL ORDER BY binding`),
       ]);
       return json({ tasks: rows.results.map(taskView), limit: taskLimit, bindings: bindings.results.map(row => row.binding).filter(binding => bindingPattern.test(binding)) });
     }
     const row=await env.DB.prepare(tasksSQL+' WHERE t.id=?').bind(id).first();
     if(!row)return fail('Task not found',404);
-    const dependencies=await env.DB.prepare(`SELECT t.id,t.title,${taskStateSQL} AS state FROM native_task_dependencies d JOIN native_tasks t ON t.id=d.dependency_id LEFT JOIN standalone_tasks s ON s.id=${latestSQL} WHERE d.task_id=? ORDER BY t.title`).bind(id).all();
+    const dependencies=await env.DB.prepare(`SELECT t.id,t.number,t.title,${taskStateSQL} AS state FROM native_task_dependencies d JOIN native_tasks t ON t.id=d.dependency_id LEFT JOIN standalone_tasks s ON s.id=${latestSQL} WHERE d.task_id=? ORDER BY t.title`).bind(id).all();
     const attempts=await env.DB.prepare(attemptsSQL+' WHERE a.task_id=? ORDER BY a.created_at DESC,a.rowid DESC').bind(id).all();
     const history=await env.DB.prepare('SELECT * FROM native_task_history WHERE task_id=? ORDER BY sequence').bind(id).all();
     const events=await env.DB.prepare('SELECT e.* FROM standalone_task_events e JOIN native_task_attempts a ON a.id=e.task_id WHERE a.task_id=? ORDER BY e.sequence').bind(id).all();
@@ -64,7 +80,7 @@ export async function nativeTasksForIdentity(email,method,path,body,env,reposito
       await env.DB.prepare('INSERT OR IGNORE INTO native_tasks(id,title,instructions,data_json,created_by,phase) VALUES (?,?,?,?,?,?)').bind(body.id,title,body.instructions,data,email,initialPhase).run();
       const existing=await env.DB.prepare('SELECT * FROM native_tasks WHERE id=?').bind(body.id).first();
       if(existing.title!==title||existing.instructions!==body.instructions||existing.data_json!==data||existing.created_by!==email)return fail('Task ID already exists with different content',409);
-      return json({id:body.id,...(includeCreationState&&{phase:existing.phase,version:existing.version})},201);
+      return json({id:body.id,number:existing.number,...(includeCreationState&&{phase:existing.phase,version:existing.version})},201);
     }
     const changed=await env.DB.prepare("UPDATE native_tasks SET title=?,instructions=?,data_json=?,version=version+1,updated_at=unixepoch() WHERE id=? AND version=? AND phase='draft'").bind(title,body.instructions,data,id,body.version??0).run();
     return changed.meta.changes?json({id}):fail('Task changed or is no longer a draft',409);
