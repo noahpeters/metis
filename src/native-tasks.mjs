@@ -1,3 +1,4 @@
+import {taskNotes,recoveryBudgetNote} from './task-notes.mjs';
 import {codexCapacity,codexCapacityAvailableSQL,FORCE_RUNNER_LIMIT,forceCapacityAvailableSQL} from './codex-capacity.mjs';
 import { latestAttemptSQL as latestSQL, repositoryBindingSQL as bindingSQL, taskBoard, taskStateSQL, dependenciesCompleteSQL, eligibilitySQL, legacyUiEvidenceDetail, legacyUiEvidenceSQL, reviewAttentionDetail } from './native-task-board.mjs';
 import { emailAllowed } from './ui/auth.mjs';
@@ -44,6 +45,7 @@ export async function nativeTasksForIdentity(email,method,path,body,env,reposito
     id=found.id;
   }
   if(id&&!uuid.test(id)) return fail('Invalid task ID',400);
+  if(action==='notes')return taskNotes(email,method,id,body,env);
   if(method==='GET'&&!action) {
     if(!id) {
       if (repositoryBinding !== null && repositoryBinding !== '-' && (typeof repositoryBinding !== 'string' || !bindingPattern.test(repositoryBinding)))
@@ -72,7 +74,7 @@ export async function nativeTasksForIdentity(email,method,path,body,env,reposito
     const attempts=await env.DB.prepare(attemptsSQL+' WHERE a.task_id=? ORDER BY a.created_at DESC,a.rowid DESC').bind(id).all();
     const history=await env.DB.prepare('SELECT * FROM native_task_history WHERE task_id=? ORDER BY sequence').bind(id).all();
     const events=await env.DB.prepare('SELECT e.* FROM standalone_task_events e JOIN native_task_attempts a ON a.id=e.task_id WHERE a.task_id=? ORDER BY e.sequence').bind(id).all();
-    return json({task:taskView(row),dependencies:dependencies.results,attempts:attempts.results.map(attemptView),events:events.results,history:history.results});
+    return json({task:taskView(row),dependencies:dependencies.results,attempts:attempts.results.map(attemptView),events:events.results,history:history.results,notes:{url:'/api/tasks/'+id+'/notes'}});
   }
   if(method!=='POST'||!body||typeof body!=='object'||Array.isArray(body))return fail('Invalid request');
   if(!id||action==='edit') {
@@ -355,7 +357,8 @@ export async function reconcileNativeTasks(env) {
       WHERE t.scheduling_blocker_json IS NULL AND EXISTS (SELECT 1 FROM native_task_attempts a
         WHERE a.id=${latestSQL} AND a.retry_at IS NOT NULL AND a.recovery_started_at+?<=unixepoch())`)
       .bind(recoveryPolicy(env).budget,recoveryPolicy(env).budget),
-    env.DB.prepare(`UPDATE native_task_attempts SET retry_at=NULL WHERE retry_at IS NOT NULL AND recovery_started_at+?<=unixepoch()`).bind(recoveryPolicy(env).budget)
+    env.DB.prepare(`UPDATE native_task_attempts SET retry_at=NULL WHERE retry_at IS NOT NULL AND recovery_started_at+?<=unixepoch()`).bind(recoveryPolicy(env).budget),
+    recoveryBudgetNote(env.DB)
   ]);
   const {results}=await env.DB.prepare(`SELECT t.*,s.id AS prior_id,
     (SELECT retry_at FROM native_task_attempts WHERE id=s.id) AS retry_at,

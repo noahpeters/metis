@@ -141,6 +141,7 @@ export function Tasks({ page = 'tasks' }) {
         {detail && <>
         <TaskOverview detail={detail} busy={busy} onEdit={() => setDialog({ kind: 'edit', task })}
           onRevise={() => setDialog({ kind: 'revise-blocked', task, requestId: crypto.randomUUID() })} onForceRun={() => setDialog({kind:'force-run',task,attemptId:crypto.randomUUID()})} act={act} />
+        <TaskNotes key={task.id} taskId={task.id} />
         <Dependencies key={task.id + ':' + task.version} detail={detail} tasks={snapshot.tasks} busy={busy} act={act} />
         <Panel title="Execution attempts">
           {detail.attempts.length ? <InventoryTable label="Execution attempts" columns={attemptColumns} rows={detail.attempts}
@@ -246,5 +247,53 @@ function Dependencies({ detail, tasks, busy, act }) {
       </Select>
       <div><Button type="submit" isDisabled={busy}>Save dependencies</Button></div>
     </form>}
+  </Panel>;
+}
+
+
+function TaskNotes({taskId}) {
+  const [notes,setNotes]=useState([]);
+  const [text,setText]=useState('');
+  const [error,setError]=useState('');
+  const [saving,setSaving]=useState(false);
+  const pending=useRef(null);
+  async function load(signal) {
+    const rows=[];let after=0;
+    do {
+      const page=await request(`/${taskId}/notes?after=${after}`,{signal});
+      rows.push(...page.notes);
+      if(page.next===null)break;
+      after=page.next;
+    }while(true);
+    if(!signal?.aborted)setNotes(rows);
+  }
+  useEffect(()=>{
+    const controller=new AbortController();
+    const refresh=()=>load(controller.signal).catch(e=>{if(!controller.signal.aborted)setError(e.message);});
+    void refresh();const timer=setInterval(()=>{if(!document.hidden)void refresh();},5000);
+    return ()=>{controller.abort();clearInterval(timer);};
+  },[taskId]);
+  return <Panel title="Task notes">
+    <div {...stylex.props(layout.stack,gap.md)}>
+      {error&&<Status tone="danger">{error}</Status>}
+      <ol aria-label="Task notes" {...stylex.props(layout.stack,gap.md)}>
+        {notes.map(note=><li key={note.sequence}>
+          <p>{note.author_id} · {note.author_type} · {dateTime(note.created_at)}{note.attempt_id&&` · Attempt ${note.attempt_id}`}</p>
+          <pre {...stylex.props(styles.code)}>{note.body}</pre>
+        </li>)}
+      </ol>
+      <p>Comments persist across attempts. Posting a resolution does not Unblock the task. Plain text and Markdown are displayed as text.</p>
+      <form {...stylex.props(layout.stack,gap.sm)} onSubmit={async event=>{
+        event.preventDefault();if(saving||!text.trim())return;
+        setSaving(true);setError('');
+        // Preserve the request identity on ambiguous delivery; edits start a new comment.
+        if(!pending.current||pending.current.body!==text)pending.current={body:text,request_id:crypto.randomUUID()};
+        try{await request(`/${taskId}/notes`,{body:pending.current});pending.current=null;setText('');await load();}
+        catch(e){setError(e.message);}finally{setSaving(false);}
+      }}>
+        <label>Comment<textarea aria-label="Comment" value={text} maxLength={10000} disabled={saving} onChange={event=>setText(event.target.value)} /></label>
+        <div><Button type="submit" isDisabled={saving||!text.trim()}>Post comment</Button></div>
+      </form>
+    </div>
   </Panel>;
 }

@@ -85,6 +85,23 @@ test('a polled run uses the final credential receipt and confirms shutdown',asyn
   assert.equal(receipt.result.credentialCheckin,'confirmed');
   assert.equal(receipt.result.containerStopped,true);
 });
+test('cloud delivery preserves note grants and safely retries pre-launch note-service failures',async()=>{
+  const {transientReceipt}=await import('../src/native-recovery.mjs');
+  const notes={url:'https://control.example/v1/task-notes/mcp',token:'private-note-grant',taskId:'logical-task',attemptId:'t'};
+  const receipt=await executeContainerTask(controller({
+    async containerFetch(request){
+      assert.deepEqual((await request.json()).notes,notes);
+      return Response.json({receipt:{state:'failed',reason:'task_notes_unavailable'},credential:{auth:'original',sequence:0}});
+    },
+  }),{...task,notes},'original',undefined,{
+    broker:{async checkin(id,slot,lease,auth){assert.equal(auth,'original');return true;}},
+    grant:{slot:1,leaseId:'lease'},
+  });
+  assert.equal(receipt.result.containerStopped,true);
+  assert.equal(receipt.result.credentialCheckin,'confirmed');
+  assert.equal(transientReceipt(receipt),true);
+  assert.doesNotMatch(JSON.stringify(receipt),/private-note-grant|original/);
+});
 test('a rejected launch returns the original credential only after the runner fences it',async()=>{
   const requests=[];
   const checkins=[];

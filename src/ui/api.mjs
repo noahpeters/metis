@@ -1,5 +1,5 @@
 const repositoryRoutes=new Set(["/api/repository-registrations","/api/task-repositories","/api/repository-options"]);
-export const allowedApiRequest = (method, pathname) => (method==="GET"&&repositoryRoutes.has(pathname)&&pathname!=="/api/repository-options")||(method==="POST"&&["/api/repository-registrations","/api/repository-options"].includes(pathname))|| ((method === "GET" && (/^\/api\/tasks(?:\/[0-9a-f-]+)?$/.test(pathname) || pathname === "/api/tasks/board")) || (method === "POST" && /^\/api\/tasks(?:\/[0-9a-f-]+\/(?:edit|dependencies|ready|cancel|start|force-run|unblock|rework|publish|observe|recover-evidence|reconcile-review))?$/.test(pathname))) || (method === "GET" && pathname === "/api/status");
+export const allowedApiRequest = (method, pathname) => (method==="GET"&&repositoryRoutes.has(pathname)&&pathname!=="/api/repository-options")||(method==="POST"&&["/api/repository-registrations","/api/repository-options"].includes(pathname))|| ((method === "GET" && (/^\/api\/tasks(?:\/[0-9a-f-]+(?:\/notes)?)?$/.test(pathname) || pathname === "/api/tasks/board")) || (method === "POST" && /^\/api\/tasks(?:\/[0-9a-f-]+\/(?:notes|edit|dependencies|ready|cancel|start|force-run|unblock|rework|publish|observe|recover-evidence|reconcile-review))?$/.test(pathname))) || (method === "GET" && pathname === "/api/status");
 
 export async function proxyApi(request, env, identity) {
   const url = new URL(request.url);
@@ -39,6 +39,7 @@ export async function proxyApi(request, env, identity) {
       if(new TextEncoder().encode(raw).length>40000) return response({error:{message:"Request too large"}},413);
       try { body=JSON.parse(raw); } catch { return response({error:{message:"Invalid JSON"}},400); }
     }
+    if(request.method==='GET'&&url.pathname.endsWith('/notes')){body={};for(const k of ['after','limit'])if(url.searchParams.has(k))body[k]=Number(url.searchParams.get(k));}
     const filters = url.searchParams.getAll('repositoryBinding');
     if (filters.length > 1 || (filters.length && !(request.method === 'GET' && url.pathname === '/api/tasks')))
       return response({ error: { message: 'Invalid repository binding filter' } }, 400);

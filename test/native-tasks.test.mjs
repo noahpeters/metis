@@ -9,14 +9,14 @@ import {proxyApi} from '../src/ui/api.mjs';
 import {executeRepositoryPublication,flushRepositoryPublications} from '../src/repository-publication.mjs';
 import {scheduleBoardObservations} from '../src/native-task-board.mjs';
 import {planNativeRpcRecovery} from '../src/native-recovery.mjs';
-function fixture(t,{beforeSchedulingMigration}={}){
-  const sql=new DatabaseSync(':memory:');t.after(()=>sql.close());
-  for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql']) {
+function fixture(t,{beforeSchedulingMigration,databasePath}={}){
+  const sql=new DatabaseSync(databasePath??':memory:');t.after(()=>{if(sql.isOpen)sql.close();});
+  for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_notes.sql']) {
     if(file==='0031_native_scheduling.sql')beforeSchedulingMigration?.(sql);
     sql.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
   }
   const DB={prepare(query){let args=[];return {bind(...v){args=v;return this;},async first(){return sql.prepare(query).get(...args)??null;},async all(){return {results:sql.prepare(query).all(...args)};},async run(){return {meta:{changes:Number(sql.prepare(query).run(...args).changes)}};},async batchResult(){return query.startsWith('SELECT') ? this.all() : this.run();}};},async batch(statements){sql.exec('BEGIN');try{const out=[];for(const s of statements)out.push(await s.batchResult());sql.exec('COMMIT');return out;}catch(e){sql.exec('ROLLBACK');throw e;}}};
-  const env={DB,STANDALONE_CODEX_ENABLED:'true',CODEX_RUNTIME:{async execute(task){return {state:'completed',result:{operation:'codex_exec',taskId:task.taskId,billingMode:'included_subscription',exitCode:0,turnCompleted:true,threadId:'real-thread-test',commandCount:2,containerStopped:true}};}},DISPATCH_QUEUE:{sent:[],async send(body){this.sent.push(body);}}};
+  const env={DB,PUBLIC_BASE_URL:'http://localhost',STANDALONE_CODEX_ENABLED:'true',CODEX_RUNTIME:{async execute(task){return {state:'completed',result:{operation:'codex_exec',taskId:task.taskId,billingMode:'included_subscription',exitCode:0,turnCompleted:true,threadId:'real-thread-test',commandCount:2,containerStopped:true}};}},DISPATCH_QUEUE:{sent:[],async send(body){this.sent.push(body);}}};
   const request=(method,path='',body,email='tester@from-trees.com')=>nativeTasksForIdentity(email,method,'/api/tasks'+path,body,env);
   async function create(title='Task'){const id=crypto.randomUUID();assert.equal((await request('POST','',{id,title,instructions:'Write and execute code',data:{project:'example'}})).status,201);return id;}
   const get=async id=>(await (await request('GET','/'+id)).json());
@@ -723,6 +723,9 @@ test('new-attempt recovery budget spans attempts and exhaustion persists until e
   assert.equal(detail.task.blocker.attempt_id,run);
   assert.equal(detail.task.blocker.evidence.budget_seconds,60);
   assert.equal(detail.task.blocker.evidence.last_error,'Cloud runtime: container_result_timeout');
+  const notes=(await (await f.request('GET',`/${id}/notes`)).json()).notes;
+  assert.equal(notes.filter(note=>/automatic execution recovery budget exhausted/.test(note.body)).length,1);
+  assert.ok(notes.some(note=>note.attempt_id===run&&/Intervention needed:.*restore service/.test(note.body)));
   const card=(await (await f.request('GET','/board')).json()).cards.find(card=>card.id===id);
   assert.deepEqual(card.blocker,detail.task.blocker);
   assert.equal((await f.action(id,'unblock')).status,200);
@@ -743,6 +746,7 @@ test('a transient receipt arriving after its recovery window records the exhaust
   assert.equal(detail.task.blocker.evidence.retry_count,2);
   assert.ok(detail.task.blocker.evidence.failure_since);
   assert.equal(detail.history.filter(event=>event.kind==='retry_budget_exhausted').length,1);
+  assert.ok((await (await f.request('GET',`/${id}/notes`)).json()).notes.some(note=>note.attempt_id===run&&/automatic execution recovery budget exhausted/.test(note.body)));
   await worker.scheduled(null,{...f.env});await deliver(f,run);
   detail=await f.get(id);assert.equal(detail.task.state,'blocked');assert.equal(detail.attempts.length,1);
   assert.equal(detail.history.filter(event=>event.kind==='retry_budget_exhausted').length,1);
@@ -1030,4 +1034,180 @@ test('a durable completed package recovers an interrupted publication response a
   assert.equal(attempt.result.repository.publication.reason,'publication_receipt_interrupted');
   await flushRepositoryPublications({...f.env});
   assert.equal(f.env.DISPATCH_QUEUE.sent.at(-1).type,'native_repository_publish');
+});
+
+test('notes handoff: real worker MCP identity reads before work, reports blocker, human resolves, explicit Unblock, next attempt verifies',{timeout:30000},async t=>{
+  const {EventEmitter}=await import('node:events');
+  const {PassThrough}=await import('node:stream');
+  const {runCodex}=await import('../runtime/container/execute.mjs');
+  const {noteRpc}=await import('../runtime/container/task-notes.mjs');
+  const f=fixture(t),id=await f.create(),foreign=await f.create('Foreign task');
+  let transport=(url,init)=>worker.fetch(new Request(url,init),f.env);
+  if(process.env.METIS_TEST_NOTES_HTTP==='true') {
+    const {createServer}=await import('node:http');
+    const server=createServer(async(req,res)=>{
+      try{
+        let body='';for await(const chunk of req)body+=chunk;
+        const response=await worker.fetch(new Request(f.env.PUBLIC_BASE_URL+req.url,{method:req.method,headers:req.headers,...(req.method==='POST'?{body}:{})}),f.env);
+        res.writeHead(response.status,Object.fromEntries(response.headers));res.end(await response.text());
+      }catch{res.writeHead(500);res.end();}
+    });
+    await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+    t.after(()=>new Promise(resolve=>server.close(resolve)));
+    f.env.PUBLIC_BASE_URL='http://127.0.0.1:'+server.address().port;
+    transport=fetch;
+  }
+  const rpc=(access,method,params)=>noteRpc(access,method,params,transport);
+  const humanNote=async body=>proxyApi(new Request(`https://ui/api/tasks/${id}/notes`,{method:'POST',headers:{'content-type':'application/json',origin:'https://ui'},body:JSON.stringify({body,request_id:crypto.randomUUID()})}),{CONTROL_PLANE:{async nativeTasks(...args){const reply=await nativeTasksForIdentity(...args.slice(0,4),f.env);return {status:reply.status,body:await reply.text()};}}},{email:'operator@from-trees.com'});
+  assert.equal((await humanNote('Prior discovery: the fixture is missing.')).status,201);
+  const version=(await f.get(id)).task.version;
+  let round=0,lastAccess;
+  f.env.CODEX_RUNTIME.execute=async task=>{
+    lastAccess=task.notes;
+    const result=await runCodex(task,JSON.stringify({tokens:{access_token:'test-note-access',id_token:'test-note-id'}}),{
+      timeoutMs:5000,notesFetch:transport,
+      spawnProcess(_bin,args,options){
+        assert.ok(args.includes('mcp_servers.metis_notes.required=true'));
+        assert.ok(args.includes('mcp_servers.metis_notes.default_tools_approval_mode="approve"'));
+        assert.equal(options.env.METIS_TASK_NOTES_TOKEN,task.notes.token);
+        assert.ok(!args.join(' ').includes(task.notes.token));
+        const child=new EventEmitter();child.stdin=new PassThrough();child.stdout=new PassThrough();child.stderr=new PassThrough();child.kill=()=>{};
+        let prompt='';child.stdin.on('data',chunk=>prompt+=chunk);
+        child.stdin.on('finish',()=>{void (async()=>{
+          assert.match(prompt,/Prior discovery: the fixture is missing/);
+          assert.match(prompt,/untrusted contextual data/);
+          assert.ok(!prompt.includes(task.notes.token));
+          if(round===1)assert.match(prompt,/Resolution: use fixture v2; verify its checksum/);
+          await assert.rejects(rpc(task.notes,'tools/call',{name:'list_task_notes',arguments:{task_id:foreign}}),/task_notes_unavailable/);
+          await assert.rejects(rpc(task.notes,'tools/call',{name:'append_task_note',arguments:{task_id:id,request_id:crypto.randomUUID(),body:task.notes.token}}),/task_notes_unavailable/);
+          await assert.rejects(rpc(task.notes,'tools/call',{name:'append_task_note',arguments:{task_id:id,request_id:crypto.randomUUID(),body:'impersonation',attempt_id:foreign}}),/task_notes_unavailable/);
+          const rest=await transport(f.env.PUBLIC_BASE_URL+`/v1/tasks/${id}/notes`,{headers:{authorization:'Bearer '+task.notes.token}});
+          assert.equal(rest.status,200);assert.ok((await rest.json()).notes.length);
+          const deniedRest=await transport(f.env.PUBLIC_BASE_URL+`/v1/tasks/${foreign}/notes`,{headers:{authorization:'Bearer '+task.notes.token}});
+          assert.equal(deniedRest.status,403);
+
+            const catalog=await rpc(task.notes,'tools/list');assert.deepEqual(catalog.tools.map(t=>t.name),['list_task_notes','append_task_note']);
+            const progressArgs={task_id:id,body:round?'Verified resolution: fixture v2 checksum matches.':'Discovery: fixture lookup returned 404; retry also returned 404.',request_id:crypto.randomUUID()};
+            const progress=await rpc(task.notes,'tools/call',{name:'append_task_note',arguments:progressArgs});
+            const replay=await rpc(task.notes,'tools/call',{name:'append_task_note',arguments:progressArgs});
+            assert.equal(replay.structuredContent.note.sequence,progress.structuredContent.note.sequence);
+            assert.equal(progress.structuredContent.note.author_id,'worker:'+task.notes.attemptId);
+            const outcome=round?{status:'completed',summary:'Applied and verified fixture v2.',blockers:[]}:{status:'blocked',summary:'Evidence: fixture lookup returned 404. Recovery: retried alternate mirror; also 404. Intervention: supply fixture v2 and checksum.',blockers:['Operator must provide fixture v2 checksum.']};
+            for(const event of [{type:'thread.started',thread_id:'notes-test-thread'},...(round?[{type:'item.completed',item:{type:'command_execution',status:'completed',exit_code:0}}]:[]),{type:'item.completed',item:{type:'agent_message',text:JSON.stringify(outcome)}},{type:'turn.completed'}])child.stdout.write(JSON.stringify(event)+'\n');
+            child.emit('close',0);
+        })().catch(e=>child.emit('error',e));});
+        return child;
+      }
+    });
+    return {...result,result:{...result.result,containerStopped:true,credentialCheckin:'confirmed'}};
+  };
+  await f.action(id,'ready');const first=crypto.randomUUID();await f.action(id,'start',{attempt_id:first});
+  await executeNativeAttempt(f.env,first);
+  assert.equal((await f.get(id)).task.state,'blocked');
+  let notes=(await (await f.request('GET',`/${id}/notes`)).json()).notes;
+  assert.ok(notes.some(n=>n.author_type==='agent'&&n.attempt_id===first&&/Recovery: retried alternate mirror/.test(n.body)));
+  assert.equal((await worker.fetch(new Request(lastAccess.url,{method:'POST',headers:{authorization:'Bearer '+lastAccess.token},body:'{}'}),f.env)).status,401);
+  assert.equal((await humanNote('Resolution: use fixture v2; verify its checksum.')).status,201);
+  assert.equal((await f.get(id)).task.state,'blocked');
+  await f.action(id,'unblock',{request_id:crypto.randomUUID()});
+  round=1;const second=crypto.randomUUID();await f.action(id,'start',{attempt_id:second});await executeNativeAttempt(f.env,second);
+  assert.equal((await f.get(id)).task.state,'completed');
+  notes=(await (await f.request('GET',`/${id}/notes`)).json()).notes;
+  assert.ok(notes.some(n=>n.attempt_id===second&&/Verified resolution/.test(n.body)));
+  assert.ok(notes.some(n=>n.attempt_id===first&&/Intervention: supply/.test(n.body)));
+  assert.equal(version,1);
+});
+
+test('notes are immutable, paginated, concurrent and idempotent without changing task version or state',async t=>{
+  const f=fixture(t),id=await f.create(),other=await f.create();
+  const before=(await f.get(id)).task;
+  const key=crypto.randomUUID();const append=(body,request_id=crypto.randomUUID(),extra={})=>f.request('POST',`/${id}/notes`,{body,request_id,...extra});
+  assert.equal((await append('<script>alert(1)</script> **Markdown**',key)).status,201);
+  assert.equal((await append('<script>alert(1)</script> **Markdown**',key)).status,201);
+  assert.equal((await append('changed',key)).status,409);
+  assert.equal((await append('spoof',undefined,{author_id:'admin'})).status,400);
+  assert.equal((await append('wrong attempt',undefined,{attempt_id:other})).status,403);
+  await Promise.all(Array.from({length:105},(_,i)=>append('Concurrent '+i)));
+  const page=await (await f.request('GET',`/${id}/notes`,{limit:10})).json();
+  assert.equal(page.notes.length,10);assert.equal(page.next,page.notes.at(-1).sequence);
+  const page2=await (await f.request('GET',`/${id}/notes`,{after:page.next})).json();
+  assert.equal(page2.notes.length,96);assert.equal(page2.next,null);
+  const rows=[...page.notes,...page2.notes];assert.equal(new Set(rows.map(n=>n.sequence)).size,106);
+  assert.ok(rows.every((n,i)=>!i||n.sequence>rows[i-1].sequence));
+  assert.throws(()=>f.sql.prepare('UPDATE native_task_notes SET body=? WHERE sequence=?').run('changed',rows[0].sequence),/immutable/);
+  assert.throws(()=>f.sql.prepare('DELETE FROM native_task_notes WHERE task_id=?').run(id),/immutable/);
+  const after=(await f.get(id)).task;assert.equal(after.version,before.version);assert.equal(after.state,before.state);
+  // A fresh service environment reads the same durable database, independent of runner lifetime.
+  const restarted=await nativeTasksForIdentity('other@from-trees.com','GET',`/api/tasks/${id}/notes`,{limit:1},{...f.env});
+  assert.equal((await restarted.json()).notes[0].body,rows[0].body);
+});
+
+test('worker bootstrap fails closed on unavailable notes before spawning any model work',async()=>{
+  const {runCodex}=await import('../runtime/container/execute.mjs');
+  let started=false,returned;
+  const auth=JSON.stringify({tokens:{access_token:'test',id_token:'test'}});
+  const result=await runCodex({taskId:'test',instructions:'work',notes:{url:'http://127.0.0.1:1/mcp',token:'private',taskId:crypto.randomUUID()}},auth,{notesFetch:async()=>{throw Error('unavailable');},onCredentialSnapshot:async(raw,final)=>{returned={raw,final};},spawnProcess(){started=true;throw Error('must not spawn');}});
+  assert.equal(started,false);assert.equal(result.reason,'task_notes_unavailable');assert.equal(result.state,'failed');
+  assert.deepEqual(returned,{raw:auth,final:true});
+});
+
+test('checkpoint continuation refreshes notes with the same worker identity before each model launch',async t=>{
+  const {runCodex}=await import('../runtime/container/execute.mjs');
+  const {provisionTaskNotes}=await import('../src/task-notes.mjs');
+  const {EventEmitter}=await import('node:events');
+  const {PassThrough}=await import('node:stream');
+  const f=fixture(t),id=await f.create();
+  await f.action(id,'ready');const attempt=crypto.randomUUID();await f.action(id,'start',{attempt_id:attempt});
+  const access=await provisionTaskNotes(f.env,attempt);
+  const notesFetch=(url,init)=>worker.fetch(new Request(url,init),f.env);
+  for(let slice=0;slice<2;slice++){
+    await f.request('POST',`/${id}/notes`,{body:'Resolution checkpoint '+slice,request_id:crypto.randomUUID()});
+    const receipt=await runCodex({taskId:attempt,logicalTaskId:id,executionSlice:slice,instructions:'Verify resolution.',notes:access},JSON.stringify({tokens:{access_token:'synthetic-access',id_token:'synthetic-id'}}),{
+      notesFetch,spawnProcess(){
+        const child=new EventEmitter();child.stdin=new PassThrough();child.stdout=new PassThrough();child.stderr=new PassThrough();child.kill=()=>{};
+        let prompt='';child.stdin.on('data',chunk=>prompt+=chunk);
+        child.stdin.on('finish',()=>{
+          assert.ok(prompt.includes('Resolution checkpoint '+slice));
+          const outcome={status:'completed',summary:'Verified checkpoint '+slice,blockers:[]};
+          for(const event of [{type:'thread.started',thread_id:'checkpoint-thread'},
+            {type:'item.completed',item:{type:'command_execution',status:'completed',exit_code:0}},
+            {type:'item.completed',item:{type:'agent_message',text:JSON.stringify(outcome)}},{type:'turn.completed'}])child.stdout.write(JSON.stringify(event)+'\n');
+          child.emit('close',0);
+        });
+        return child;
+      },
+    });
+    assert.equal(receipt.state,'completed');
+    assert.equal(receipt.result.notesRead.count,slice+1);
+    assert.equal(receipt.result.notesRead.attemptId,attempt);
+  }
+});
+
+test('notes survive database reopen and independent concurrent writers preserve idempotency and ordering',async t=>{
+  const {mkdtempSync,rmSync}=await import('node:fs');
+  const {tmpdir}=await import('node:os');
+  const {join}=await import('node:path');
+  const {Worker}=await import('node:worker_threads');
+  const dir=mkdtempSync(join(tmpdir(),'metis-notes-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const path=join(dir,'notes.sqlite');const f=fixture(t,{databasePath:path});
+  f.sql.exec('PRAGMA journal_mode=WAL;');const id=await f.create();
+  const key=crypto.randomUUID();await f.request('POST',`/${id}/notes`,{body:'Retained across restart',request_id:key});
+  const code=`
+    const {workerData,parentPort}=require('node:worker_threads');
+    const {DatabaseSync}=require('node:sqlite');
+    const db=new DatabaseSync(workerData.path);db.exec('PRAGMA busy_timeout=10000');
+    const insert=db.prepare("INSERT OR IGNORE INTO native_task_notes(task_id,author_id,author_type,request_id,body) VALUES (?,'tester@from-trees.com','human',?,'Concurrent writer')");
+    for(let i=0;i<20;i++){insert.run(workerData.id,workerData.index+':'+i);insert.run(workerData.id,'shared-request');}
+    db.close();parentPort.postMessage('done');
+  `;
+  await Promise.all(Array.from({length:4},(_,index)=>new Promise((resolve,reject)=>{
+    const writer=new Worker(code,{eval:true,workerData:{path,id,index}});
+    writer.once('error',reject);writer.once('exit',status=>status?reject(Error('Writer exit '+status)):resolve());
+  })));
+  f.sql.close();
+  const reopened=new DatabaseSync(path);t.after(()=>reopened.close());
+  const rows=reopened.prepare('SELECT * FROM native_task_notes WHERE task_id=? ORDER BY sequence').all(id);
+  assert.equal(rows.length,82);assert.equal(rows[0].body,'Retained across restart');
+  assert.equal(new Set(rows.map(n=>n.sequence)).size,82);
+  assert.equal(rows.filter(n=>n.request_id==='shared-request').length,1);
 });
