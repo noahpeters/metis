@@ -1500,11 +1500,18 @@ test('notes handoff: real worker MCP identity reads before work, reports blocker
           assert.equal(deniedRest.status,403);
 
             const catalog=await rpc(task.notes,'tools/list');assert.deepEqual(catalog.tools.map(t=>t.name),['list_task_notes','append_task_note']);
+            assert.match(catalog.tools.find(tool=>tool.name==='append_task_note').description,/Best-effort writes/);
+            assert.match(prompt,/Before reporting completion/);
+            const lifecycle=async body=>rpc(task.notes,'tools/call',{name:'append_task_note',arguments:{task_id:id,request_id:crypto.randomUUID(),body}});
+            await lifecycle(round?'Plan: apply fixture v2 and verify checksum.':'Plan: inspect fixture and alternate mirror.');
+            await lifecycle('Decision: reuse existing fixture loader; preserve checksum verification.');
             const progressArgs={task_id:id,body:round?'Verified resolution: fixture v2 checksum matches.':'Discovery: fixture lookup returned 404; retry also returned 404.',request_id:crypto.randomUUID()};
             const progress=await rpc(task.notes,'tools/call',{name:'append_task_note',arguments:progressArgs});
             const replay=await rpc(task.notes,'tools/call',{name:'append_task_note',arguments:progressArgs});
             assert.equal(replay.structuredContent.note.sequence,progress.structuredContent.note.sequence);
             assert.equal(progress.structuredContent.note.author_id,'worker:'+task.notes.attemptId);
+            await lifecycle('Handoff: fixture investigation recorded; next verify supplied checksum or request fixture.');
+            if(round)await lifecycle('Final: applied fixture v2; fixture checksum verification passed in this deterministic fixture.');
             const outcome=round?{status:'completed',summary:'Applied and verified fixture v2.',blockers:[]}:{status:'blocked',summary:'Evidence: fixture lookup returned 404. Recovery: retried alternate mirror; also 404. Intervention: supply fixture v2 and checksum.',blockers:['Operator must provide fixture v2 checksum.']};
             for(const event of [{type:'thread.started',thread_id:'notes-test-thread'},...(round?[{type:'item.completed',item:{type:'command_execution',status:'completed',exit_code:0}}]:[]),{type:'item.completed',item:{type:'agent_message',text:JSON.stringify(outcome)}},{type:'turn.completed'}])child.stdout.write(JSON.stringify(event)+'\n');
             child.emit('close',0);
@@ -1528,6 +1535,7 @@ test('notes handoff: real worker MCP identity reads before work, reports blocker
   notes=(await (await f.request('GET',`/${id}/notes`)).json()).notes;
   assert.ok(notes.some(n=>n.attempt_id===second&&/Verified resolution/.test(n.body)));
   assert.ok(notes.some(n=>n.attempt_id===first&&/Intervention: supply/.test(n.body)));
+  for(const prefix of ['Plan:', 'Decision:', 'Handoff:', 'Final:'])assert.ok(notes.some(n=>n.attempt_id===second&&n.body.startsWith(prefix)),prefix);
   assert.equal(version,1);
 });
 
@@ -1623,4 +1631,25 @@ test('notes survive database reopen and independent concurrent writers preserve 
   assert.equal(rows.length,82);assert.equal(rows[0].body,'Retained across restart');
   assert.equal(new Set(rows.map(n=>n.sequence)).size,82);
   assert.equal(rows.filter(n=>n.request_id==='shared-request').length,1);
+});
+
+test('failed runtime diagnostic append cannot prevent durable genuine blocker receipt',async t=>{
+  const f=fixture(t),id=await f.create(),attempt=crypto.randomUUID();
+  await f.action(id,'ready');await f.action(id,'start',{attempt_id:attempt});
+  f.env.CODEX_RUNTIME.execute=async()=>({state:'blocked',reason:'task_agent_blocked',result:{containerStopped:true,blockers:['Supply fixture checksum.']}});
+  const prepare=f.env.DB.prepare.bind(f.env.DB);let writes=0;
+  f.env.DB.prepare=query=>{
+    if(query.includes("VALUES (?,?,'runtime','automation',?,?)")){
+      writes++;throw Error('permission denied: private database diagnostics');
+    }
+    return prepare(query);
+  };
+  await executeNativeAttempt(f.env,attempt);
+  const detail=await f.get(id);
+  assert.equal(detail.task.state,'blocked');assert.equal(detail.attempts[0].state,'blocked');
+  assert.equal(writes,2);
+  assert.deepEqual(detail.attempts[0].result.blockers,['Supply fixture checksum.']);
+  assert.equal(detail.attempts[0].result.runtimeNoteWriteFallback.posted,false);
+  assert.match(detail.attempts[0].result.runtimeNoteWriteFallback.intendedNote,/task_agent_blocked/);
+  assert.doesNotMatch(JSON.stringify(detail),/private database diagnostics/);
 });

@@ -56,11 +56,15 @@ export async function executeStandaloneCodex(env,id,attempts=1,repositoryTask=nu
     if(native&&repositoryTask&&['blocked','failed'].includes(receipt.state))receipt=await recoverCompletedPackage(env.DB,id,repositoryTask,receipt);
     // Includes a cached legacy receipt if a delivery straddled deployment.
     const state=repositoryTask&&receipt.reason==='execution_timeout'&&receipt.result?.containerStopped===true?'failed':receipt.state;
-    const result=receipt.result;
+    let result=receipt.result;
     if (receipt.state==='completed' && (result?.operation!=='codex_exec' || result.taskId!==id || result.billingMode!=='included_subscription' || result.exitCode!==0 || result.turnCompleted!==true || typeof result.threadId!=='string' || !result.threadId || !Number.isInteger(result.commandCount) || result.commandCount<1)) throw new Error('Cloud runtime did not supply command execution evidence');
     if (receipt.state==='completed' && row.verification && (result.verification?.kind!==row.verification || result.verification.passed!==true)) throw new Error('Cloud runtime independent verification missing');
     if (receipt.state==='completed' && result.containerStopped!==true) throw new Error('Cloud runtime shutdown was not confirmed');
-    if(native&&receipt.state!=='completed')await recordRuntimeNote(env,native,receipt,repositoryTask?.executionSlice??null,transientReceipt(receipt));
+    if(native&&receipt.state!=='completed') {
+      const note=await recordRuntimeNote(env,native,receipt,repositoryTask?.executionSlice??null,transientReceipt(receipt));
+      if(!note.posted)receipt={...receipt,result:{...receipt.result,runtimeNoteWriteFallback:note}};
+    }
+    result=receipt.result;
     const encoded=JSON.stringify(result??null);
     if (new TextEncoder().encode(encoded).length>48000) throw new Error('Cloud runtime result exceeded limit');
     const error=state==='completed'?null:('Cloud runtime: '+String(receipt.reason??'execution_incomplete').replace(/[^a-z0-9_]/gi,'').slice(0,100));
