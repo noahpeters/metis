@@ -1,3 +1,4 @@
+import {observeCredentials} from './credential-observation.mjs';
 import {priorityFilter,matchingQueueSQL,movePriority} from './native-task-priority.mjs';
 
 import {taskNotes,recoveryBudgetNote} from './task-notes.mjs';
@@ -53,7 +54,7 @@ export async function nativeTasksForIdentity(email,method,path,body,env,reposito
   if (parts[0]!=='api'||parts[1]!=='tasks'||parts.length>4) return fail('Not found',404);
   let id=parts[2];
   const action=parts[3];
-  if (method === 'GET' && id === 'board' && !action) return json(await taskBoard(env.DB, taskLimit));
+  if (method === 'GET' && id === 'board' && !action) return json(await taskBoard(env.DB, taskLimit, env));
   if(method==='GET'&&id&&/^[1-9][0-9]*$/.test(id)&&Number.isSafeInteger(Number(id))) {
     const found=await env.DB.prepare('SELECT id FROM native_tasks WHERE number=?').bind(Number(id)).first();
     if(!found)return fail('Task not found',404);
@@ -80,7 +81,7 @@ export async function nativeTasksForIdentity(email,method,path,body,env,reposito
     const attempts=await env.DB.prepare(attemptsSQL+' WHERE a.task_id=? ORDER BY a.created_at DESC,a.rowid DESC').bind(id).all();
     const history=await env.DB.prepare('SELECT * FROM native_task_history WHERE task_id=? ORDER BY sequence').bind(id).all();
     const events=await env.DB.prepare('SELECT e.* FROM standalone_task_events e JOIN native_task_attempts a ON a.id=e.task_id WHERE a.task_id=? ORDER BY e.sequence').bind(id).all();
-    return json({task:taskView(row),dependencies:dependencies.results,attempts:attempts.results.map(attemptView),events:events.results,history:history.results,notes:{url:'/api/tasks/'+id+'/notes'}});
+    return json({task:taskView(row),dependencies:dependencies.results,attempts:await Promise.all(attempts.results.map(async row=>({...attemptView(row),credential_observation:await observeCredentials(env,row)}))),events:events.results,history:history.results,notes:{url:'/api/tasks/'+id+'/notes'}});
   }
   if(method!=='POST'||!body||typeof body!=='object'||Array.isArray(body))return fail('Invalid request');
   if(action==='move'&&id) {

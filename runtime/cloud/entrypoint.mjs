@@ -1,3 +1,5 @@
+import {checkoutCredential,credentialObservationKey} from './credential-checkout.mjs';
+import {safeCredentialObservation} from '../../src/credential-observation.mjs';
 import {WorkerEntrypoint} from 'cloudflare:workers';
 import {Container} from '@cloudflare/containers';
 import {executeOnce, retireStoppedRunner, runnerRetirement} from './execution-ledger.mjs';
@@ -25,6 +27,9 @@ export class CodexContainer extends Container {
     this.inFlightIdentity=identity;
     this.inFlight=this.#runTask(task).finally(()=>{this.inFlight=null;this.inFlightIdentity=null;});
     return this.inFlight;
+  }
+  async credentialObservation() {
+    return safeCredentialObservation(await this.ctx.storage.get(credentialObservationKey));
   }
   async reconcileStoppedRunner(id,reason) {
     return this.ctx.blockConcurrencyWhile(()=>retireStoppedRunner(this.ctx.storage,id,reason,
@@ -77,19 +82,8 @@ export class CodexContainer extends Container {
       }:undefined;
       if(task.executionId)return this.#runContainer(task,'',repositoryConfig,{artifacts});
       const requestId=await credentialRequestId(task);
-      const checkoutStartedAt = Date.now();
-      let grant;
-      // Replay an interrupted grant reply with the original request identity.
-      for(let transportAttempt=0;transportAttempt<3;transportAttempt++){
-        try {grant=await broker.waitForCredential(requestId, 30_000);break;}catch{}
-      }
-      if(!grant)return {state:'blocked',reason:'credential_broker_unavailable',result:{containerStopped:true}};
-      const waitMs = Date.now() - checkoutStartedAt;
-      if (grant.kind !== 'granted') {
-        const reasons = {busy:'credential_pool_busy', validation_failed:'credential_validation_failed', reauthorize:'credential_reauthorization_required'};
-        const reason = Object.hasOwn(reasons,grant.kind) ? reasons[grant.kind] : 'credential_broker_unexpected_response';
-        return {state:'blocked',reason,result:{containerStopped:true,credentialWait:{outcome:reason,waitMs}}};
-      }
+      const {grant,reason,waitMs}=await checkoutCredential(broker,requestId,this.ctx.storage);
+      if(reason)return {state:'blocked',reason,result:{containerStopped:true,credentialWait:{outcome:reason,waitMs}}};
       const receipt = await this.#runContainer(task,grant.auth,repositoryConfig,{broker,grant:{...grant,requestId},artifacts});
       return {...receipt,result:{...receipt.result,credentialWait:{outcome:'granted',waitMs}}};
     },fn=>this.ctx.blockConcurrencyWhile(fn));
@@ -102,6 +96,10 @@ export default class CodexRuntime extends WorkerEntrypoint {
   discoverRepositoryTrackingOptions(input){return this.env.REPOSITORY_SERVICE.discoverRepositoryTrackingOptions(input);}
   repositoryCatalog(){return this.env.REPOSITORY_SERVICE.repositoryCatalog();}
   validateRepositoryRegistration(settings){return this.env.REPOSITORY_SERVICE.validateRepositoryRegistration(settings);}
+  async credentialObservation(id) {
+    if(typeof id!=='string'||!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id))return null;
+    return this.env.CODEX_CONTAINER.getByName(id).credentialObservation();
+  }
   async reconcileStoppedRunner(id,reason) {
     if(typeof id!=='string'||!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id))return false;
     return this.env.CODEX_CONTAINER.getByName(id).reconcileStoppedRunner(id,reason);

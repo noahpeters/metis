@@ -1,3 +1,4 @@
+import {credentialLabel} from './credential-label.mjs';
 import * as stylex from '@stylexjs/stylex';
 import { Button, Panel, Section, Status, gap, layout } from '@from-trees/ui';
 import { uiEvidenceRequired } from '../src/repository-adapters/ui-evidence.mjs';
@@ -18,7 +19,7 @@ export function AttemptPanel({ attempt, events, latest, busy, archived, post, on
   return <Panel title="Attempt details">
     <div id={'attempt-' + attempt.id} {...stylex.props(layout.stack, gap.md)}>
       <p {...stylex.props(styles.text)}><a href={attempt.url} {...stylex.props(styles.link)}>Attempt {attempt.id}</a></p>
-      <p {...stylex.props(styles.text)}>{attempt.state} · queued {dateTime(attempt.queued_at)} · started {dateTime(attempt.execution_started_at)}</p>
+      <p {...stylex.props(styles.text)}>{attempt.state} · queued {dateTime(attempt.queued_at)} · admitted {dateTime(attempt.execution_started_at)}</p>
       {attempt.error && <Status tone="warning">{attempt.error}</Status>}
       {!!attempt.result?.blockers?.length && <Status tone="warning">{attempt.result.blockers.join(' · ')}</Status>}
       {publication && <>
@@ -41,6 +42,14 @@ export function AttemptPanel({ attempt, events, latest, busy, archived, post, on
             <Button isDisabled={busy} onPress={onRework}>Rework change</Button>}
         </div>
       </>}
+      {attempt.credential_observation && <Section title="Credential checkout">
+        <p {...stylex.props(styles.text)}>{credentialLabel(attempt.credential_observation)}</p>
+        {attempt.credential_observation.waitMs != null && <>
+          <p {...stylex.props(styles.text)}>Credential wait {seconds(attempt.credential_observation.waitMs)} · transport attempt {attempt.credential_observation.transportAttempt}/3 · phase recorded {Math.max(0, Math.round((Date.now() - attempt.credential_observation.updatedAt) / 1000))}s ago</p>
+          {!attempt.credential_observation.endedAt && <p {...stylex.props(styles.text)}>{attempt.credential_observation.active ? 'Last known phase only; an old observation may be stale.' : 'Retained observation; checkout completion was not observed.'}</p>}
+        </>}
+      </Section>}
+      {attempt.result?.credentialWait && <p {...stylex.props(styles.text)}>Recorded credential checkout: {attempt.result.credentialWait.outcome} · {seconds(attempt.result.credentialWait.waitMs)}</p>}
       <AttemptProgress attempt={attempt} />
       <p {...stylex.props(styles.text)}>{attempt.thread_id ? 'Codex thread: ' + attempt.thread_id : 'No Codex thread observed yet.'}</p>
       <p {...stylex.props(styles.text)}>This execution record is retained after the runner removes its workspace.</p>
@@ -63,7 +72,7 @@ function AttemptProgress({ attempt }) {
   return <Section title={observation?.running ? 'Execution progress' : 'Retained execution progress'}>
     <div {...stylex.props(layout.stack, gap.sm)}>
       {observation && <p {...stylex.props(styles.text)}>Last observation {age}s ago{age > 15 && observation.running && ' · updates may be stale'}</p>}
-      <p {...stylex.props(styles.text)}>{seconds(progress.elapsedMs)} elapsed · {progress.idleMs == null ? 'unknown time' : seconds(progress.idleMs)} since last CLI event</p>
+      <p {...stylex.props(styles.text)}>{seconds(progress.elapsedMs)} CLI execution elapsed · {progress.idleMs == null ? 'unknown time' : seconds(progress.idleMs)} since last CLI event</p>
       <p {...stylex.props(styles.text)}>{active.length
         ? 'Reported running: ' + active.map(command => `${command.hint} (${seconds(command.elapsedMs)})`).join(', ')
         : 'Last CLI event: ' + (progress.lastEvent ?? 'not yet observed')}</p>
