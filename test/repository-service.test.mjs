@@ -116,3 +116,50 @@ test('Artifacts authority comes from the enrolled remote and the legacy Git prox
   await assert.rejects(verifyRepositoryCapability(f.env,token));
  }
 });
+
+test('Cabinitron enrollment admits machine publication and only the isolated publisher can submit its review branch',async t=>{
+ const {reviewBranchFor}=await import('../src/repository-adapters/branch.mjs');
+ const {cabinitronReviewPurpose,cabinitronReviewTransport}=await import('../runtime/repositories/cabinitron-review.mjs');
+ const f=fixture(t),source={adapter:'artifacts',repository:'from-trees/cabinitron',ref:'main'};
+ const remote='https://'+'f'.repeat(32)+'.artifacts.cloudflare.net/git/from-trees/cabinitron.git';
+ const branch=await reviewBranchFor(claims.logicalTaskId),reviewId='a'.repeat(32);
+ const calls=[],revision={id:reviewId,branch,head:'b'.repeat(40),base:'c'.repeat(40),description:'Fixture native review'};
+ f.env.CABINITRON_ARTIFACTS_REMOTE=remote;
+ f.env.CABINITRON_REVIEWS={async fetch(request){
+  const url=new URL(request.url);
+  const body=request.method==='POST'?await request.json():null;
+  calls.push([request.method,url.pathname]);
+  assert.equal(request.headers.get('X-Review-Actor'),'service:metis');
+  if(request.method==='POST'){
+   assert.equal(url.pathname,'/reviews');
+   assert.equal(body.branch,branch);
+   assert.equal(body.approvedBy,undefined);
+   assert.equal(body.parentId,undefined);
+   return Response.json(revision,{status:201});
+  }
+  if(url.pathname==='/reviews/list'){
+   assert.equal(url.searchParams.get('q'),branch);
+   return Response.json({total:1,items:[revision]});
+  }
+  return Response.json({revision:url.pathname.endsWith(reviewId)?revision:{...revision,branch:'codex/another-task'}});
+ }};
+ assert.equal(repositoryCapabilities(f.env,'cabinitron').configured,true);
+ const authority={source,remote},assignment={...claims,binding:'cabinitron',source,repositoryAuthority:authority};
+ const execution=await prepareRepositoryExecution(f.env,'cabinitron',assignment);
+ assert.equal(execution.reviewOrigin,'https://cabinitron.com');
+ assert.equal(execution.reviewTransport,undefined);
+ const origin='https://broker.example/v1/repositories/cabinitron/native-review';
+ const call=(token,path,method='GET',body)=>cabinitronReviewTransport({origin,token},(url,options)=>
+  repositoryServiceFetch(new Request(url,options),f.env))('https://cabinitron.com'+path,{method,body:body&&JSON.stringify(body)});
+ const root='/api/operator/reviews',token=await issueRepositoryCapability(f.env,{...assignment,purpose:cabinitronReviewPurpose,reviewBranch:branch});
+ assert.equal((await call(execution.broker.token,root)).status,403);
+ assert.equal((await call(token,root+'/deploy-now','POST',{})).status,403);
+ assert.equal((await call(token,root+'/'+reviewId+'/approve','POST',{})).status,403);
+ assert.equal((await call(token,root,'POST',{...revision,branch:'main'})).status,403);
+ assert.equal((await call(token,root+'/'+'d'.repeat(32))).status,403);
+ const approvals=repositoryServiceFetch(new Request(origin.replace('native-review','commands'),{method:'POST',headers:{authorization:'Bearer '+token},body:'{}'}),f.env);
+ assert.equal((await approvals).status,403);
+ assert.deepEqual(await (await call(token,root)).json(),[revision]);
+ assert.equal((await call(token,root,'POST',{...revision,title:'Fixture',approvedBy:'forged',parentId:'untrusted'})).status,201);
+ assert.deepEqual(calls.filter(([method])=>method==='POST'),[['POST','/reviews']]);
+});
