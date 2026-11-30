@@ -6,9 +6,9 @@ import {GitRepository} from './git.mjs';
 import {GitHubReviews,ArtifactsReviews} from './providers.mjs';
 import {check,AdapterError} from './store.mjs';
 const originsFor=provider=>[provider.origin];
-export function createRepositoryAdapter({source,remote,store,authorization,provider,mediaPublisher,mediaOrigins=[],allowPublicMediaBranch=false,allowFileRemote=false}) {
+export function createRepositoryAdapter({source,remote,store,authorization,retainedRoot,refreshAuthorization,provider,mediaPublisher,mediaOrigins=[],allowPublicMediaBranch=false,allowFileRemote=false}) {
   validateSource(source);check(['github','artifacts'].includes(source.adapter),'unsupported_repository_adapter');
-  const git=new GitRepository({source,remote,store,authorization,allowFileRemote}),origins=originsFor(provider);
+  const git=new GitRepository({source,remote,store,authorization,retainedRoot,refreshAuthorization,allowFileRemote}),origins=originsFor(provider);
   if(!mediaPublisher&&source.adapter==='github'&&allowPublicMediaBranch){mediaOrigins=['https://raw.githubusercontent.com'];mediaPublisher=async({intent})=>{await provider.assertPublic();return git.publishMedia(intent);};}
   const conflictPaths=new Map();
   const bound=s=>check(s.source.adapter===source.adapter&&s.source.repository===source.repository&&s.source.ref===source.ref,'repository_not_configured');

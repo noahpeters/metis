@@ -3,39 +3,51 @@ import {repositoryLeaseSeconds,repositoryCapabilitySeconds} from '../runtime/rep
 const uuid=/^[a-f0-9-]{36}$/;
 const json=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'content-type':'application/json','cache-control':'no-store'}});
 function requireValue(condition){if(!condition)throw Error('repository_service_rejected');}
+function matchesAuthority(pin,config){
+  return pin?.remote===config.remote&&pin.source?.adapter===config.source.adapter&&
+    pin.source?.repository===config.source.repository&&pin.source?.ref===config.source.ref;
+}
+function requireAuthority(pin,config){
+  if((config.source.adapter==='artifacts'||pin)&&!matchesAuthority(pin,config)){
+    throw Error(pin?'artifacts_task_authority_changed':'artifacts_task_authority_missing');
+  }
+}
 function base64(bytes){return btoa(String.fromCharCode(...bytes)).replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'');}
 function decode(text){return Uint8Array.from(atob(text.replaceAll('-','+').replaceAll('_','/')),c=>c.charCodeAt(0));}
 async function key(secret){requireValue(typeof secret==='string'&&secret.length>=32);return crypto.subtle.importKey('raw',new TextEncoder().encode(secret),{name:'HMAC',hash:'SHA-256'},false,['sign','verify']);}
 export async function issueRepositoryCapability(env,claims,now=Math.floor(Date.now()/1000)){
   const config=repositoryBinding(env,claims.binding);
+  requireAuthority(claims.repositoryAuthority,config);
   const body=base64(new TextEncoder().encode(JSON.stringify({...claims,readOnlyDiagnostic:config.readOnlyDiagnostic===true,expires:now+repositoryCapabilitySeconds(config)}))),signature=await crypto.subtle.sign('HMAC',await key(env.REPOSITORY_CAPABILITY_KEY),new TextEncoder().encode(body));return body+'.'+base64(new Uint8Array(signature));
 }
 export async function verifyRepositoryCapability(env,token,now=Math.floor(Date.now()/1000)){
   const parts=String(token).split('.');requireValue(parts.length===2&&await crypto.subtle.verify('HMAC',await key(env.REPOSITORY_CAPABILITY_KEY),decode(parts[1]),new TextEncoder().encode(parts[0])));
-  const claims=JSON.parse(new TextDecoder().decode(decode(parts[0]))),config=repositoryBinding(env,claims.binding);requireValue((claims.readOnlyDiagnostic===true)===(config.readOnlyDiagnostic===true)&&Number.isInteger(claims.expires)&&claims.expires>now&&claims.expires<=now+repositoryCapabilitySeconds(config)&&/^[a-z][a-z0-9_-]{0,63}$/.test(claims.binding)&&uuid.test(claims.taskId)&&uuid.test(claims.logicalTaskId)&&uuid.test(claims.executionId));return claims;
+  const claims=JSON.parse(new TextDecoder().decode(decode(parts[0]))),config=repositoryBinding(env,claims.binding);requireAuthority(claims.repositoryAuthority,config);requireValue((claims.readOnlyDiagnostic===true)===(config.readOnlyDiagnostic===true)&&Number.isInteger(claims.expires)&&claims.expires>now&&claims.expires<=now+repositoryCapabilitySeconds(config)&&/^[a-z][a-z0-9_-]{0,63}$/.test(claims.binding)&&uuid.test(claims.taskId)&&uuid.test(claims.logicalTaskId)&&uuid.test(claims.executionId));return claims;
 }
 export function repositoryBinding(env,binding){
   const bindings=JSON.parse(env.REPOSITORY_PROVIDERS_JSON??'{}');requireValue(Object.hasOwn(bindings,binding));const config=bindings[binding],url=new URL(config.remote);
   requireValue(['github','artifacts'].includes(config.source?.adapter)&&url.protocol==='https:'&&!url.username&&!url.password&&!url.search&&!url.hash&&config.store?.origin&&config.store?.token);
   if(config.source.adapter==='github')requireValue(url.origin==='https://github.com'&&url.pathname==='/'+config.source.repository+'.git');
-  else requireValue(url.hostname.endsWith('.artifacts.cloudflare.net')&&url.pathname==='/git/'+config.source.repository+'.git');
+  else requireValue(/^[a-f0-9]{32}\.artifacts\.cloudflare\.net$/.test(url.hostname)&&url.href==='https://'+url.hostname+'/git/'+config.source.repository+'.git');
   requireValue(config.source.ref&&config.source.ref!=='HEAD');return {...config,binding};
 }
 export async function prepareRepositoryExecution(env,binding,task){
   const config=repositoryBinding(env,binding);requireValue(uuid.test(task.taskId)&&uuid.test(task.logicalTaskId)&&uuid.test(task.executionId??task.taskId));
+  requireAuthority(task.repositoryAuthority,config);
   // Queue task payloads never carry this private diagnostic marker. Recheck at
   // execution time as well as admission, including after binding reconfiguration.
   requireValue(config.readOnlyDiagnostic!==true||task.readOnlyDiagnostic===true);
   const origin=new URL(env.REPOSITORY_PUBLIC_ORIGIN);requireValue(origin.protocol==='https:'&&origin.origin===env.REPOSITORY_PUBLIC_ORIGIN);
-  const token=await issueRepositoryCapability(env,{binding,taskId:task.taskId,logicalTaskId:task.logicalTaskId,executionId:task.executionId??task.taskId,source:config.source});const prefix=origin.origin+'/v1/repositories/'+binding;
-  return {source:config.source,remote:prefix+'/git',authorization:'Bearer '+token,broker:{origin:prefix+'/commands',token},store:{origin:prefix+'/store',token},reviewOrigin:config.origin,executionTimeoutMs:config.executionTimeoutMs,readOnlyDiagnostic:config.readOnlyDiagnostic===true,setupCommands:config.setupCommands,capture:config.capture,captureCommandOutput:config.captureCommandOutput===true,taskUiOrigin:config.taskUiOrigin};
+  const token=await issueRepositoryCapability(env,{binding,taskId:task.taskId,logicalTaskId:task.logicalTaskId,executionId:task.executionId??task.taskId,source:config.source,repositoryAuthority:task.repositoryAuthority});const prefix=origin.origin+'/v1/repositories/'+binding;
+  const artifacts=config.source.adapter==='artifacts';
+  return {source:config.source,remote:artifacts?config.remote:prefix+'/git',...(artifacts?{artifactsCredential:true}:{authorization:'Bearer '+token}),broker:{origin:prefix+'/commands',token},store:{origin:prefix+'/store',token},reviewOrigin:config.origin,executionTimeoutMs:config.executionTimeoutMs,readOnlyDiagnostic:config.readOnlyDiagnostic===true,setupCommands:config.setupCommands,capture:config.capture,captureCommandOutput:config.captureCommandOutput===true,taskUiOrigin:config.taskUiOrigin};
 }
 export function repositoryCapabilities(env,binding){
-  try{const c=repositoryBinding(env,binding);const app=!!(env.GITHUB_APP_PRIVATE_KEY&&env.GITHUB_APP_ID&&env.GITHUB_APP_INSTALLATION_ID);const read=c.source.adapter==='github'?(app||c.readToken):c.readAuthorization;const write=c.source.adapter==='github'?(app||c.token):(c.authorization&&c.session);return {configured:c.readOnlyDiagnostic!==true&&!!(read&&write&&env.REPOSITORY_CAPABILITY_KEY&&env.REPOSITORY_PUBLIC_ORIGIN),canRework:c.source.adapter==='github',hasCapture:!!c.capture,hasMedia:!!(c.media||c.artifactsMedia||c.allowPublicMediaBranch)};}catch{return {configured:false};}
+  try{const c=repositoryBinding(env,binding);const app=!!(env.GITHUB_APP_PRIVATE_KEY&&env.GITHUB_APP_ID&&env.GITHUB_APP_INSTALLATION_ID);const read=c.source.adapter==='github'?(app||c.readToken):true;const write=c.source.adapter==='github'?(app||c.token):c.session;return {configured:c.readOnlyDiagnostic!==true&&!!(read&&write&&env.REPOSITORY_CAPABILITY_KEY&&env.REPOSITORY_PUBLIC_ORIGIN),canRework:c.source.adapter==='github',hasCapture:!!c.capture,hasMedia:!!(c.media||c.artifactsMedia||c.allowPublicMediaBranch),...(c.source.adapter==='artifacts'?{repositoryAuthority:{source:c.source,remote:c.remote}}:{})};}catch{return {configured:false};}
 }
 export async function providerAuthorization(env,config,write=false,fetchImpl=fetch){
   requireValue(!write||config.readOnlyDiagnostic!==true);
-  if(config.source.adapter!=='github') {const authorization=write?config.authorization:config.readAuthorization;requireValue(authorization);return {authorization};}
+  requireValue(config.source.adapter==='github');
   if(env.GITHUB_APP_ID&&env.GITHUB_APP_INSTALLATION_ID&&env.GITHUB_APP_PRIVATE_KEY){
     const jwt=await createGithubAppJwt(env.GITHUB_APP_ID,env.GITHUB_APP_PRIVATE_KEY),r=await fetchImpl('https://api.github.com/app/installations/'+env.GITHUB_APP_INSTALLATION_ID+'/access_tokens',{method:'POST',redirect:'manual',headers:{authorization:'Bearer '+jwt,'content-type':'application/json','user-agent':'metis-repository-service','x-github-api-version':'2022-11-28'},body:JSON.stringify({repositories:[config.source.repository.split('/')[1]],permissions:write?{contents:'write',pull_requests:'write',issues:'write'}:{contents:'read'}}),signal:AbortSignal.timeout(30000)});requireValue(r.ok);const d=await r.json();requireValue(d.token);return {token:d.token,authorization:'Basic '+btoa('x-access-token:'+d.token)};
   }
@@ -55,7 +67,8 @@ export async function repositoryServiceFetch(request,env,{fetchImpl=fetch,publis
   try{
     const url=new URL(request.url),match=/^\/v1\/repositories\/([a-z][a-z0-9_-]{0,63})\/(git(?:\/.*)?|store|commands)$/.exec(url.pathname);if(!match)return json({error:'not_found'},404);
     const claims=await verifyRepositoryCapability(env,(request.headers.get('authorization')??'').replace(/^Bearer /,''));requireValue(claims.binding===match[1]);const config=repositoryBinding(env,claims.binding),route=match[2];requireValue(claims.source?.adapter===config.source.adapter&&claims.source?.repository===config.source.repository&&claims.source?.ref===config.source.ref);
-    if(route.startsWith('git/')){
+    if(route==='git'||route.startsWith('git/')){
+      requireValue(route.startsWith('git/')&&config.source.adapter==='github');
       const suffix=route.slice(3),query=[...url.searchParams.entries()];
       requireValue((request.method==='GET'&&suffix==='/info/refs'&&query.length===1&&query[0][0]==='service'&&query[0][1]==='git-upload-pack')||(request.method==='POST'&&suffix==='/git-upload-pack'&&query.length===0&&request.headers.get('content-type')==='application/x-git-upload-pack-request'));
       const auth=await providerAuthorization(env,config,false,fetchImpl),headers={authorization:auth.authorization};const protocol=request.headers.get('git-protocol');if(protocol){requireValue(protocol==='version=2'||protocol==='version=1');headers['git-protocol']=protocol;}if(request.method==='POST')headers['content-type']='application/x-git-upload-pack-request';

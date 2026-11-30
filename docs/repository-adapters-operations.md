@@ -4,9 +4,10 @@
 
 Metis never stores a Git repository, packfile, full source tree, or full source
 snapshot in D1. A task pins its enrolled repository and immutable commit. The
-execution container fetches that commit through a read-only smart-HTTP proxy,
-and exports the files into its temporary workspace without exposing its Git
-object database or upstream credentials to Codex.
+execution container fetches that commit and exports the files into its
+temporary workspace. GitHub sources use the existing read-only smart-HTTP
+proxy. Artifacts sources use the authoritative remote directly with a
+repository-scoped token from the credential broker.
 
 D1 holds task/attempt state, instruction-file hashes, a small Git-reference
 metadata descriptor, execution evidence, changed-file blobs, review images,
@@ -23,8 +24,12 @@ Existing rows are not deleted or converted by this release.
    the selected source, trusted setup/capture instructions and a 30-minute
    task/binding-scoped capability. Provider write credentials and the upstream
    D1 bridge secret never enter the execution container.
-3. The public repository-service endpoint validates the capability, then
-   forwards only smart Git `info/refs?service=git-upload-pack` and
+3. For Artifacts, the private execution supervisor supplies a short-lived
+   read grant to the container's trusted checkout process. Git accesses the
+   enrolled remote directly with redirects disabled. The supervisor closes
+   the grant before setup or Codex starts. Capture uses the already fetched
+   revision. For GitHub, the public repository-service endpoint validates
+   the capability and forwards only smart Git `info/refs?service=git-upload-pack` and
    `git-upload-pack` requests to the enrolled upstream. It streams pack
    responses and strips client credentials/cookies. Push/receive-pack,
    arbitrary paths, redirects and other query parameters are rejected.
@@ -37,8 +42,9 @@ Existing rows are not deleted or converted by this release.
    durable completed attempt and configured source, checks actual base-file
    hashes and expected review head, applies it to a dedicated change branch,
    and opens/updates the native review. It never invokes Codex and receives no
-   subscription credential. Provider credentials are confined to this trusted
-   publishing side and the read proxy.
+   subscription credential. For Artifacts it uses its own broker identity
+   with explicit write policy for the native review's change branch. Its
+   review API session remains separate from Git authentication.
 6. Publication intent, operation key, expected previous revision and receipt
    provide idempotency and reconciliation. A failed publication can reuse the
    saved package without another model invocation. Observe/read-change calls
@@ -57,6 +63,11 @@ or deploys a project. Existing human approval and automatic release flows
 remain authoritative. Existing GitHub issue dispatch is unchanged.
 
 ## Enrollment and deployment
+
+Migration 0026 pins the Artifacts remote and ref at native attempt admission.
+Drain or restart queued Artifacts attempts created before the migration. Legacy
+Artifacts publication packages need their original authority verified before
+retrying under a new, pinned attempt.
 
 Migration 0025 adds `repository_object_grants(binding, ref)`, which scopes
 content reads to an enrolled binding. It uses the existing Metis D1 database.
@@ -114,9 +125,7 @@ Example repository-service secret (placeholders only):
   },
   "artifacts-example": {
     "source":{"adapter":"artifacts","repository":"namespace/project","ref":"main"},
-    "remote":"https://account.artifacts.cloudflare.net/git/namespace/project.git",
-    "readAuthorization":"Bearer <short-lived repository read token>",
-    "authorization":"Bearer <repository publishing token>",
+    "remote":"https://ffffffffffffffffffffffffffffffff.artifacts.cloudflare.net/git/namespace/project.git",
     "origin":"https://project.example",
     "session":"<authenticated operator review cookie>",
     "store":{
@@ -130,10 +139,22 @@ Example repository-service secret (placeholders only):
 Without App authentication, GitHub bindings may explicitly enroll distinct
 `readToken` and `token` credentials. The proxy never falls back to a write token
 when its read credential is missing. Do not use a broad personal credential as
-an implicit fallback. Artifacts requires the inspected project's Git transport
-and authenticated review API; this is not a universal Cloudflare reviews API.
-Its repository tokens/operator sessions need renewal by their enrolled owner.
-There is no automatic long-lived Artifacts credential refresh in this release.
+an implicit fallback. Artifacts enrollment requires the canonical remote and
+an operator session for the project's existing review API. The runtime and
+publisher bind separately to the credential broker. Deploy the broker first and
+enroll both application policies for each publishing repository. The execution
+policy uses read scope. The publisher policy requires explicit write scope.
+Remove legacy Git headers from the private enrollment during the authorized
+rollout. The publisher still requires its project review API session.
+
+The supervisor replaces a grant near expiry or once after a Git authorization
+rejection. It closes the grant after checkout or publisher shutdown, including
+failed requests, and the broker retries unconfirmed revocation. Codex receives
+the staged source and uses the existing subscription lease. A long-running
+working session uses the staged snapshot offline. A separate publishing
+operation gets its own grant. A broker or Git authorization failure blocks the
+affected operation without switching remotes. If publication fails after
+capture, retry publication from the saved change package.
 
 Interrupted Codex runs remain blocked. Their receipts retain a validated thread
 UUID when available, a successful-command count, elapsed time, and the last
@@ -305,11 +326,10 @@ the CLI emits it; a silent child process does not itself generate live output.
 After human merge and exact-commit deployment, use a temporary **read-only**
 Cabinitron binding for this diagnostic. Set `readOnlyDiagnostic:true`,
 `executionTimeoutMs:2100000` (35 minutes), and `captureCommandOutput:true` in its
-trusted configuration. Enroll only a repository-scoped read credential with at
-least a one-hour lifetime; do not enroll an operator session or publishing
-credential. Use the existing authenticated private runtime RPC client with
-`readOnlyDiagnostic:true` in the task payload, **not native API submission or
-Queues**. Diagnostic bindings report `configured:false` for queued admission,
+trusted configuration. Enroll the diagnostic repository only in the broker's
+execution read policy. Use the authenticated private runtime RPC client with
+`readOnlyDiagnostic:true` and `repositoryAuthority:{source,remote}` matching the
+reviewed binding. This diagnostic uses neither native API submission nor Queues. Diagnostic bindings report `configured:false` for queued admission,
 and execution config rejects payloads without the private marker. The longer
 mode cannot mint write credentials or publish/update reviews; unexpected source
 changes prevent publication.

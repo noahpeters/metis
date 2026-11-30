@@ -29,8 +29,8 @@ async function setup(config,workspace){
     }
   }finally{await rm(home,{recursive:true,force:true});}
 }
-export async function runRepositoryTask(task,auth,config,{store:providedStore,execute=runCodex,adapter:providedAdapter}={}) {
-  let store,adapter,completedExecution,blockedExecution;const executionId=task.executionId??task.taskId;
+export async function runRepositoryTask(task,auth,config,{store:providedStore,execute=runCodex,adapter:providedAdapter,artifactsInbox,fetchImpl}={}) {
+  let store,adapter,completedExecution,blockedExecution,retainedRoot;const executionId=task.executionId??task.taskId;
   try {
     check(config&&['github','artifacts'].includes(config.source?.adapter),'repository_binding_not_configured');
     const secrets=[config.broker?.token,config.token,config.session,config.authorization,config.store?.token,config.media?.token,config.artifactsMedia?.apiToken];try{secrets.push(...Object.values(JSON.parse(auth).tokens??{}));}catch{}
@@ -40,7 +40,11 @@ export async function runRepositoryTask(task,auth,config,{store:providedStore,ex
       async put(bytes){check(!containsSecret(bytes),'credential_output_rejected');return backend.put(bytes);},
       async save(k,v){check(!containsSecret(JSON.stringify(v)),'credential_output_rejected');return backend.save(k,v);}};
     check(providedAdapter||config.broker,'repository_broker_not_configured');
-    adapter=providedAdapter??createExecutionAdapter(config,store);
+    if(config.artifactsCredential&&!task.executionId&&!providedAdapter){
+      check(artifactsInbox,'artifacts_credential_delivery_missing');
+      retainedRoot=await mkdtemp(join(tmpdir(),'metis-source-'));
+    }
+    adapter=providedAdapter??createExecutionAdapter(config,store,{artifactsInbox,retainedRoot,fetchImpl});
     const identity=sha256(JSON.stringify({executionId,taskId:task.logicalTaskId,instructions:task.instructions,binding:task.repositoryBinding,reworkReason:task.reworkReason??null}));
     let execution=await store.lock('execution:'+executionId,async()=>{
       const key='execution:'+executionId,existing=await store.read(key);
@@ -51,6 +55,7 @@ export async function runRepositoryTask(task,auth,config,{store:providedStore,ex
         let rework=null;
         if(task.reworkReason) {const previousPublication=await store.read('change:'+task.logicalTaskId);check(previousPublication,'previous_publication_not_recorded');const submittedChange=await adapter.readChange({publication:previousPublication});await adapter.prepareRework({snapshot,submittedChange,reason:task.reworkReason,workspaceHandle:workspace});rework={reason:task.reworkReason,previousPublication,submittedChange};}
         else await adapter.prepare({snapshot,workspaceHandle:workspace});
+        await artifactsInbox?.close();
         if(config.capture){try{await lstat(join(workspace,config.capture.output));throw new AdapterError('capture_output_must_be_untracked');}catch(e){if(e.code!=='ENOENT')throw e;}}
         await setup(config,workspace);
         let before=null;
@@ -70,7 +75,7 @@ export async function runRepositoryTask(task,auth,config,{store:providedStore,ex
         if(config.taskUiOrigin){const origin=new URL(config.taskUiOrigin);check(origin.protocol==='https:'&&!origin.username&&!origin.password&&!origin.search&&!origin.hash,'invalid_task_ui_origin');description+='\n\n[Metis execution record]('+origin.origin+'/tasks/'+encodeURIComponent(task.logicalTaskId)+'/attempts/'+encodeURIComponent(executionId)+')';}
         check(description.length<=60000,'review_description_too_large');
         let intent=null;
-        if(changeSet)intent=await publicationIntent({taskId:task.logicalTaskId,attemptId:executionId,changeId:task.logicalTaskId,snapshot,changeSet,title:task.review.title,description,evidence,rework,comparisons:await comparisonsFor({config:config.capture,before,workspace,store,snapshot,changeSet})},[config.source.adapter==='github'?'https://github.com':new URL(config.origin).origin]);
+        if(changeSet)intent=await publicationIntent({taskId:task.logicalTaskId,attemptId:executionId,changeId:task.logicalTaskId,snapshot,changeSet,title:task.review.title,description,evidence,rework,comparisons:await comparisonsFor({config:config.capture,before,workspace,store,snapshot,changeSet})},[config.source.adapter==='github'?'https://github.com':new URL(config.reviewOrigin??config.origin).origin]);
         const completed={identity,state:'completed',result:receipt.result,intent};await store.save(key,completed);return completed;
       }finally{await rm(workspace,{recursive:true,force:true});}
     });
@@ -81,4 +86,5 @@ export async function runRepositoryTask(task,auth,config,{store:providedStore,ex
     }
     return {state:'completed',result:{...publicResult(execution.result),repository:{binding:task.repositoryBinding,executionId,reworkReason:task.reworkReason??null,canRework:config.source.adapter==='github'&&!['closed','integrated'].includes(publication.observation?.review.state),publication}}};
   }catch(e){const reason=e instanceof AdapterError?e.code:'repository_execution_failed';if(completedExecution){try{await store.lock('execution:'+executionId,()=>store.save('execution:'+executionId,{...completedExecution,state:'completed',intent:null,captureFailure:reason}));}catch{}return {state:'completed',result:{...publicResult(completedExecution.result),repository:{binding:task.repositoryBinding,executionId,captureFailure:reason,canRework:false,publication:{state:'blocked',reason,retryable:false}}}};}return {state:'blocked',reason,...(blockedExecution?.result?{result:blockedExecution.result}:{})};}
+  finally{if(retainedRoot)await rm(retainedRoot,{recursive:true,force:true});}
 }

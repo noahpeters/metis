@@ -1,3 +1,4 @@
+import {startArtifactsDelivery} from './artifacts-delivery.mjs';
 import {repositoryRequestTimeoutMs} from '../repositories/deadline.mjs';
 // Never persist an exception's text: startup errors may include credentials.
 function category(error) {
@@ -26,9 +27,9 @@ export async function stopContainerAndConfirm(container,{delay=ms=>new Promise(r
   if(!await wait(forceMs))throw new Error('container_shutdown_not_confirmed');
   return {forced:true};
 }
-export async function executeContainerTask(container,task,auth,repositoryConfig,{broker,grant}={}) {
+export async function executeContainerTask(container,task,auth,repositoryConfig,{broker,grant,artifacts}={}) {
   let phase='startup';let receipt;let finalCredential;let lastSequence=0;
-  let pollTimer,pendingUpdate;
+  let pollTimer,pendingUpdate,delivery;
   const sendCheckpoint=async()=>{
     const reply=await container.containerFetch(new Request('http://container/credential-update',{signal:AbortSignal.timeout(5000)}));
     if(reply.status!==200)return;
@@ -41,10 +42,11 @@ export async function executeContainerTask(container,task,auth,repositoryConfig,
     // Give cold placement time to finish before the port-readiness window.
     await container.startAndWaitForPorts({ports:8080,startOptions:{envVars:{METIS_CREDENTIAL_JSON:auth,...(repositoryConfig?{METIS_REPOSITORY_CONFIG:JSON.stringify(repositoryConfig)}:{})}},cancellationOptions:{instanceGetTimeoutMS:60000,portReadyTimeoutMS:30000}});
     phase='request';
+    if(artifacts)delivery=startArtifactsDelivery(container,artifacts);
     if(broker)pollTimer=setInterval(()=>{
       if(!pendingUpdate)pendingUpdate=sendCheckpoint().catch(()=>{}).finally(()=>{pendingUpdate=null;});
     },1000);
-    const response=await container.containerFetch(new Request('http://container/execute',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(task),signal:AbortSignal.timeout(repositoryConfig?repositoryRequestTimeoutMs(repositoryConfig):120000)}));
+    const response=await container.containerFetch(new Request('http://container/execute',{method:'POST',headers:{'content-type':'application/json',...delivery?.headers},body:JSON.stringify(task),signal:AbortSignal.timeout(repositoryConfig?repositoryRequestTimeoutMs(repositoryConfig):120000)}));
     phase='response';
     if(response.ok){
       const value=await response.json();
@@ -57,6 +59,7 @@ export async function executeContainerTask(container,task,auth,repositoryConfig,
   finally {
     if(pollTimer)clearInterval(pollTimer);
     await pendingUpdate;
+    if(delivery)await delivery.finish();
   }
   receipt??={state:'blocked',reason:'container_receipt_missing'};
   try {
