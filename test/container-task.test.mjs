@@ -40,3 +40,30 @@ test('long repository execution extends the request deadline while standalone pr
   await executeContainerTask(controller(),task,'auth');
   assert.deepEqual(values,[780000,2280000,120000]);
 });
+
+test('broker receives a private in-flight credential event and final check-in after shutdown',async()=>{
+  const updated='synthetic-refreshed-file';
+  const grant={slot:2,leaseId:'lease'};
+  const calls=[];
+  let finish;
+  const broker={
+    async checkpoint(...args){calls.push(['checkpoint',...args]);finish();return true;},
+    async checkin(...args){calls.push(['checkin',...args]);return true;},
+  };
+  const instance=controller({
+    containerFetch:async request=>{
+      if(new URL(request.url).pathname==='/credential-update')return Response.json({sequence:1,auth:updated});
+      await new Promise(resolve=>{finish=resolve;});
+      return Response.json({receipt:{state:'completed',result:{operation:'codex_exec'}},credential:{sequence:1,auth:updated}});
+    },
+    stop:async()=>calls.push(['stop']),
+  });
+  const receipt=await executeContainerTask(instance,task,'synthetic-initial-file',undefined,{broker,grant});
+  assert.deepEqual(calls,[
+    ['checkpoint','t',2,'lease',1,updated],
+    ['stop'],
+    ['checkin','t',2,'lease',updated,1],
+  ]);
+  assert.equal(receipt.result.authSource,'credential_broker');
+  assert.doesNotMatch(JSON.stringify(receipt),/synthetic|lease/);
+});

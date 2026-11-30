@@ -2,18 +2,35 @@ import {createServer} from 'node:http';
 import {runRepositoryTask} from '../repositories/run.mjs';
 import {runPublisherCommand} from '../repositories/publisher.mjs';
 import {runCodex} from './execute.mjs';
-let auth=process.env.CODEX_SUBSCRIPTION_AUTH_JSON??'';
-delete process.env.CODEX_SUBSCRIPTION_AUTH_JSON;
+let auth=process.env.METIS_CREDENTIAL_JSON??'';
+delete process.env.METIS_CREDENTIAL_JSON;
 let repositoryConfig;try {repositoryConfig=JSON.parse(process.env.METIS_REPOSITORY_CONFIG??'null');} catch {}
 delete process.env.METIS_REPOSITORY_CONFIG;
 let publisherConfig;try{publisherConfig=JSON.parse(process.env.METIS_PUBLISHER_CONFIG??'null');}catch{}
 delete process.env.METIS_PUBLISHER_CONFIG;
 let used=false;
+let checkpoint;
+let finalCredential;
+let sequence=0;
+const observeCredential=(raw,final)=>{
+  if(raw!==null&&raw!==(checkpoint?.auth??auth))checkpoint={sequence:++sequence,auth:raw};
+  if(final)finalCredential=raw===null?null:{sequence,auth:raw};
+};
+let invokedCodex=false;
+const execute=(task,auth,options)=>{
+  invokedCodex=true;
+  return runCodex(task,auth,{...options,onCredentialSnapshot:observeCredential});
+};
 // No logs of request bodies, credentials or raw Codex output. Only the private
 // Container DO can route to this port; the runtime Worker has no public route.
 const server=createServer(async(req,res)=>{
   const send=(body,status=200)=>{res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify(body));};
   if(req.url==='/health')return send({ok:true});
+  if(req.method==='GET'&&req.url==='/credential-update'&&!publisherConfig){
+    if(!checkpoint){res.writeHead(204,{'cache-control':'no-store'});return res.end();}
+    res.setHeader('cache-control','no-store');
+    return send(checkpoint);
+  }
   if(req.method!=='POST'||req.url!==(publisherConfig?'/publish':'/execute'))return send({error:'not found'},404);
   if(used)return send({state:'blocked',reason:'container_already_used'},409);
   let buffer='';
@@ -23,7 +40,11 @@ const server=createServer(async(req,res)=>{
     if(publisherConfig){used=true;return send(await runPublisherCommand(task,publisherConfig));}
     if(typeof task.taskId!=='string'||typeof task.instructions!=='string'||!task.instructions.trim()||task.instructions.length>10000)return send({error:'invalid task'},400);
     used=true;
-    const result=task.repositoryBinding?await runRepositoryTask(task,auth,repositoryConfig):await runCodex(task,auth);auth='';send(result);
+    const result=task.repositoryBinding?await runRepositoryTask(task,auth,repositoryConfig,{execute}):await execute(task,auth);
+    const credential=finalCredential??(!invokedCodex&&auth?{sequence:0,auth}:null);
+    auth='';
+    res.setHeader('cache-control','no-store');
+    send({receipt:result,credential});
   }catch {auth='';send({state:'blocked',reason:'runtime_request_error'},500);}
 });
 // Explicit handlers are required when Node is the container's PID 1.

@@ -113,14 +113,33 @@ async function verifySolution(workspace) {
   return {kind:'numeric_summary_v1',passed,cases};
 }
 
-export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=90000,workspacePath,onProgress,captureCommandOutput=false}={}) {
+export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=90000,workspacePath,onProgress,onCredentialSnapshot,captureCommandOutput=false}={}) {
   let auth;
   try {auth=validateSubscriptionAuth(rawAuth);} catch {return {state:'blocked',reason:'subscription_auth_required'};}
   const root=await mkdtemp('/tmp/metis-codex-');
   const workspace=workspacePath??join(root,'workspace');const authDir=join(root,'auth');
   try {
     if(!workspacePath)await mkdir(workspace,{mode:0o700});await mkdir(authDir,{mode:0o700});
-    await writeFile(join(authDir,'auth.json'),JSON.stringify(auth),{mode:0o600});
+    const authFile=join(authDir,'auth.json');
+    await writeFile(authFile,rawAuth,{mode:0o600});
+    const captureCredential=async(final=false)=>{
+      if(!onCredentialSnapshot)return;
+      let handle;
+      try {
+        handle=await open(authFile,constants.O_RDONLY|constants.O_NOFOLLOW);
+        const stat=await handle.stat();
+        if(!stat.isFile()||stat.size>65536)throw Error('invalid_auth_file');
+        const raw=await handle.readFile('utf8');
+        if(Buffer.byteLength(raw)>65536)throw Error('invalid_auth_file');
+        const snapshot=validateSubscriptionAuth(raw);
+        for(const value of Object.values(snapshot.tokens)){
+          if(typeof value==='string'&&value.length>=8&&!credentialValues.includes(value))credentialValues.push(value);
+        }
+        await onCredentialSnapshot(raw,final);
+      } catch {
+        if(final)await onCredentialSnapshot(null,true);
+      } finally {await handle?.close();}
+    };
     const startedAt=new Date().toISOString();
     const args=['exec','--json','--ephemeral','--ignore-user-config','--skip-git-repo-check','--sandbox','workspace-write','-c','approval_policy="never"','-c','forced_login_method="chatgpt"','-C',workspace];
     if(task.repositoryBinding){const schema=join(root,'outcome.schema.json');await writeFile(schema,JSON.stringify({type:'object',properties:{status:{type:'string',enum:['completed','blocked'],description:'Choose blocked if work is incomplete or project instructions require unresolved human input or approval.'},summary:{type:'string'},blockers:{type:'array',items:{type:'string'}}},required:['status','summary','blockers'],additionalProperties:false}),{mode:0o600});args.push('--output-schema',schema);}
@@ -139,10 +158,21 @@ export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=90000,
     let pendingProgress=null;
     const report=()=>{if(typeof onProgress!=='function'||pendingProgress)return;pendingProgress=Promise.resolve().then(async()=>{await refreshCredentials();await onProgress(progress.snapshot());}).catch(()=>{}).finally(()=>{pendingProgress=null;});};
     const progressTimer=typeof onProgress==='function'?setInterval(report,5000):null;report();
+    let pendingSnapshot;
+    const credentialTimer=onCredentialSnapshot?setInterval(()=>{
+      if(!pendingSnapshot)pendingSnapshot=captureCredential().finally(()=>{pendingSnapshot=null;});
+    },500):null;
     child.stdin.on('error',()=>{});
     child.stdin.end('Execute the task below in this isolated workspace. Do not use GitHub, merge, deploy, or request API keys. Use shell commands to verify your work. If blocked, explain why.\n\n'+task.instructions);
     let exitCode;
-    try {exitCode=await exited;} finally {clearTimeout(timer);if(progressTimer)clearInterval(progressTimer);await pendingProgress;}
+    try {exitCode=await exited;} finally {
+      clearTimeout(timer);
+      if(progressTimer)clearInterval(progressTimer);
+      if(credentialTimer)clearInterval(credentialTimer);
+      await pendingProgress;
+      await pendingSnapshot;
+      await captureCredential(true);
+    }
     if(terminationReason){
       try{credentialValues.push(...Object.values(validateSubscriptionAuth(await readFile(join(authDir,'auth.json'),'utf8')).tokens));}catch{}
       return {state:'blocked',reason:terminationReason,result:progress.snapshot()};
