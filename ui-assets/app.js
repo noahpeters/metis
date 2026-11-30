@@ -73,7 +73,7 @@ function render(overview, stale = false, error = "") {
   const details = document.createElement("div");
   details.className = "status-details";
   text(details, "p", "CODEX CAPACITY").className = "eyebrow";
-  text(details, "h1", view.label);
+  text(details, "h2", view.label);
   text(details, "p", view.reason).className = view.warning ? "reason warning" : "reason";
   if (view.expectedAvailableAt) {
     const expected = document.createElement("p"); expected.className = "reset-time";

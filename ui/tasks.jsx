@@ -1,0 +1,194 @@
+import { useEffect, useRef, useState } from 'react';
+import * as stylex from '@stylexjs/stylex';
+import { Badge, Button, Panel, Section, Select, Status, WorkspaceHeader, gap, layout } from '@from-trees/ui';
+import { dateTime, InventoryTable, styles, Workspace } from './workspace.jsx';
+import { TaskDialog, ReworkDialog } from './task-dialogs.jsx';
+import { AttemptPanel } from './task-attempt.jsx';
+
+const states = ['draft', 'ready', 'queued', 'running', 'completed', 'blocked', 'failed', 'cancelled'];
+const stateTone = state => ({ completed: 'success', blocked: 'warning', failed: 'danger' })[state] ?? 'neutral';
+const stateFilter = [{ id: 'state', label: 'Status', options: states.map(value => ({ value, label: value })) }];
+const stateColumn = { id: 'state', label: 'Status', kind: 'status', sortable: true, value: row => ({ label: row.state, tone: stateTone(row.state) }) };
+const taskColumns = [
+  { id: 'title', label: 'Task', kind: 'text', sortable: true, fillWidth: true, value: row => row.title },
+  stateColumn,
+  { id: 'repository', label: 'Repository binding', kind: 'text', sortable: true, value: row => row.data.repositoryBinding ?? 'Standalone' },
+  { id: 'created', label: 'Created', kind: 'date', sortable: true, value: row => row.created_at ? row.created_at * 1000 : null },
+];
+const attemptColumns = [
+  { id: 'attempt', label: 'Attempt', kind: 'text', fillWidth: true, value: row => row.id },
+  stateColumn,
+  { id: 'queued', label: 'Queued', kind: 'date', sortable: true, value: row => row.queued_at ? row.queued_at * 1000 : null },
+  { id: 'started', label: 'Started', kind: 'date', sortable: true, value: row => row.execution_started_at ? row.execution_started_at * 1000 : null },
+];
+
+async function request(path = '', { body, signal } = {}) {
+  const options = body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal } : { signal };
+  const response = await fetch('/api/tasks' + path, options);
+  const data = await response.json();
+  if (!response.ok) throw Error(data.error?.message ?? 'Task request failed.');
+  return data;
+}
+
+export function Tasks() {
+  const [path, setPath] = useState(location.pathname);
+  const [, , taskId, , attemptId] = path.split('/');
+  const [snapshot, setSnapshot] = useState(null);
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [loadError, setLoadError] = useState('');
+  const [actionError, setActionError] = useState('');
+  const [dialog, setDialog] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const mutating = useRef(false);
+  const refresh = () => setRefreshKey(value => value + 1);
+
+  useEffect(() => {
+    const onPop = () => { setPath(location.pathname); setActionError(''); setDialog(null); };
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let loading = false;
+    const run = async () => {
+      if (loading || mutating.current) return;
+      loading = true;
+      try {
+        const options = { signal: controller.signal };
+        const [{ tasks, limit }, detail] = await Promise.all([request('', options), taskId ? request('/' + taskId, options) : null]);
+        if (!controller.signal.aborted) {
+          setSnapshot({ tasks, limit, detail });
+          setLoadError('');
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) setLoadError(error.message);
+      } finally { loading = false; }
+    };
+    void run();
+    const timer = setInterval(() => { if (!document.hidden) void run(); }, 5000);
+    return () => { clearInterval(timer); controller.abort(); };
+  }, [taskId, refreshKey]);
+
+  const detail = snapshot?.detail?.task.id === taskId ? snapshot?.detail : null;
+  const selectedAttempt = detail?.attempts.find(attempt => attempt.id === attemptId) ?? (!attemptId ? detail?.attempts[0] : null);
+
+  useEffect(() => {
+    if (attemptId && selectedAttempt?.id === attemptId) document.getElementById('attempt-' + attemptId)?.scrollIntoView({ block: 'start' });
+  }, [attemptId, selectedAttempt?.id]);
+
+  function navigate(next) {
+    if (location.pathname !== next) history.pushState({}, '', next);
+    setPath(next);
+    setLoadError('');
+    setActionError('');
+  }
+
+  async function mutate(callback) {
+    if (mutating.current) return;
+    mutating.current = true;
+    setBusy(true);
+    setActionError('');
+    try { return await callback(); }
+    finally { mutating.current = false; setBusy(false); refresh(); }
+  }
+
+  const task = detail?.task;
+  const post = (action, extra = {}) => request(`/${task.id}/${action}`, { body: { version: task.version, ...extra } });
+  const act = (action, extra) => mutate(() => post(action, extra)).catch(error => setActionError(error.message));
+
+  return <Workspace page="tasks">
+    <WorkspaceHeader title={task?.title ?? 'Tasks'} label="Task actions" level={1}
+      primary={{ id: 'new', label: 'New task', onAction: () => setDialog({ kind: 'new' }) }}>
+      {taskId && <a href="/tasks" {...stylex.props(styles.link)} onClick={event => {
+        if (!event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+          event.preventDefault();
+          navigate('/tasks');
+        }
+      }}>All tasks</a>}
+    </WorkspaceHeader>
+    {actionError && <Status tone="danger">{actionError}</Status>}
+    {taskId && loadError && <Status tone="danger">{loadError} <Button onPress={refresh}>Retry</Button></Status>}
+    <div hidden={!!taskId}><Panel title="Task queue">
+      <InventoryTable label="Tasks" columns={taskColumns} rows={snapshot?.tasks} filters={stateFilter}
+        error={loadError || undefined} onRetry={refresh} getRowId={row => row.id}
+        getRowLabel={row => row.title} onOpenRow={row => navigate('/tasks/' + row.id)} />
+      {snapshot?.tasks.length >= snapshot?.limit && <p>Showing the latest {snapshot.limit} tasks.</p>}
+    </Panel></div>
+    {taskId && !detail && !loadError && <Status>Loading task…</Status>}
+    {detail && <>
+      <TaskOverview detail={detail} busy={busy} onEdit={() => setDialog({ kind: 'edit', task })} act={act} />
+      <Dependencies key={task.id + ':' + task.version} detail={detail} tasks={snapshot.tasks} busy={busy} act={act} />
+      <Panel title="Execution attempts">
+        {detail.attempts.length ? <InventoryTable label="Execution attempts" columns={attemptColumns} rows={detail.attempts}
+          getRowId={row => row.id} getRowLabel={row => 'Attempt ' + row.id} onOpenRow={row => navigate(row.url)} />
+          : <p {...stylex.props(styles.text)}>No execution attempts yet.</p>}
+      </Panel>
+      {attemptId && !selectedAttempt && <Status tone="warning">This execution attempt is unavailable.</Status>}
+      {selectedAttempt && <AttemptPanel key={selectedAttempt.id} attempt={selectedAttempt}
+        events={detail.events.filter(event => event.task_id === selectedAttempt.id)} latest={selectedAttempt === detail.attempts[0]}
+        busy={busy} post={act} onRework={() => setDialog({ kind: 'rework', task })} />}
+    </>}
+    {dialog?.kind === 'rework' && <ReworkDialog onClose={() => setDialog(null)} onSave={fields => mutate(async () => {
+      await request('/' + dialog.task.id + '/rework', { body: { ...fields, attempt_id: crypto.randomUUID(), version: dialog.task.version } });
+      setDialog(null);
+      navigate('/tasks/' + dialog.task.id);
+    })} />}
+    {dialog && dialog.kind !== 'rework' && <TaskDialog task={dialog.task} onClose={() => setDialog(null)} onSave={fields => mutate(async () => {
+      const editing = dialog.task;
+      const result = await request(editing ? '/' + editing.id + '/edit' : '', { body: { ...fields, id: editing?.id ?? crypto.randomUUID(), version: editing?.version } });
+      setDialog(null);
+      navigate('/tasks/' + result.id);
+    })} />}
+  </Workspace>;
+}
+
+function TaskOverview({ detail, busy, onEdit, act }) {
+  const { task, attempts, dependencies } = detail;
+  const latest = attempts[0];
+  const canRetry = ['blocked', 'failed'].includes(latest?.state) && latest?.result?.containerStopped === true;
+  return <Panel title="Task details">
+    <div {...stylex.props(layout.stack, gap.md)}>
+      <div {...stylex.props(layout.row, layout.wrap, layout.alignCenter, gap.md)}>
+        <Badge tone={stateTone(task.state)}>{task.state}</Badge>
+        <span>Created by {task.created_by} · {dateTime(task.created_at)}</span>
+      </div>
+      <div {...stylex.props(layout.row, layout.wrap, gap.sm)}>
+        {task.phase === 'draft' && <>
+          <Button onPress={onEdit} isDisabled={busy}>Edit task</Button>
+          <Button onPress={() => act('ready')} isDisabled={busy}>Mark ready</Button>
+        </>}
+        {!latest && task.phase !== 'cancelled' && <Button onPress={() => act('cancel')} isDisabled={busy}>Cancel task</Button>}
+        {task.phase === 'ready' && (!latest || canRetry) && <Button variant="primary"
+          onPress={() => act('start', { attempt_id: crypto.randomUUID() })}
+          isDisabled={busy || dependencies.some(dep => dep.state !== 'completed')}>
+          {latest ? 'Retry cloud execution' : task.data.repositoryBinding ? 'Run and submit change' : 'Start cloud execution'}
+        </Button>}
+      </div>
+      <Section title="Instructions"><pre {...stylex.props(styles.code)}>{task.instructions}</pre></Section>
+      <Section title="Task data" collapsible><pre {...stylex.props(styles.code)}>{JSON.stringify(task.data, null, 2)}</pre></Section>
+    </div>
+  </Panel>;
+}
+
+function Dependencies({ detail, tasks, busy, act }) {
+  const { task, dependencies } = detail;
+  const candidates = new Map(tasks.filter(row => row.id !== task.id).map(row => [row.id, row]));
+  for (const dependency of dependencies) if (!candidates.has(dependency.id)) candidates.set(dependency.id, dependency);
+  return <Panel title="Dependencies">
+    {dependencies.length
+      ? <ul>{dependencies.map(dep => <li key={dep.id}><a href={'/tasks/' + dep.id} {...stylex.props(styles.link)}>{dep.title} · {dep.state}</a></li>)}</ul>
+      : <p {...stylex.props(styles.text)}>No dependencies.</p>}
+    {task.phase === 'draft' && <form {...stylex.props(layout.stack, gap.md)} onSubmit={event => {
+      event.preventDefault();
+      const selection = new FormData(event.currentTarget).getAll('dependencies');
+      void act('dependencies', { dependencies: selection });
+    }}>
+      <Select label="Dependencies (select tasks that must complete first)" name="dependencies" multiple
+        size={Math.min(6, Math.max(2, candidates.size))} defaultValue={dependencies.map(dep => dep.id)}>
+        {[...candidates.values()].map(candidate => <option key={candidate.id} value={candidate.id}>{candidate.title} · {candidate.state}</option>)}
+      </Select>
+      <div><Button type="submit" isDisabled={busy}>Save dependencies</Button></div>
+    </form>}
+  </Panel>;
+}

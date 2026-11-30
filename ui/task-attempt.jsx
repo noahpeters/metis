@@ -1,0 +1,71 @@
+import * as stylex from '@stylexjs/stylex';
+import { Button, Panel, Section, Status, gap, layout } from '@from-trees/ui';
+import { dateTime, styles } from './workspace.jsx';
+
+const seconds = ms => Math.round(ms / 1000) + 's';
+
+export function AttemptPanel({ attempt, events, latest, busy, post, onRework }) {
+  const repository = attempt.result?.repository;
+  const publication = repository?.publication;
+  const publicationPending = ['queued', 'running'].includes(attempt.publication_job_state);
+  const reviewUrl = publication?.receipt?.review?.url;
+  const hasReview = reviewUrl?.startsWith('https://');
+  const observed = publication?.observation;
+  const options = () => ({ attempt_id: attempt.id, publication_id: crypto.randomUUID() });
+
+  return <Panel title="Attempt details">
+    <div id={'attempt-' + attempt.id} {...stylex.props(layout.stack, gap.md)}>
+      <p {...stylex.props(styles.text)}><a href={attempt.url} {...stylex.props(styles.link)}>Attempt {attempt.id}</a></p>
+      <p {...stylex.props(styles.text)}>{attempt.state} · queued {dateTime(attempt.queued_at)} · started {dateTime(attempt.execution_started_at)}</p>
+      {attempt.error && <Status tone="warning">{attempt.error}</Status>}
+      {!!attempt.result?.blockers?.length && <Status tone="warning">{attempt.result.blockers.join(' · ')}</Status>}
+      {publication && <>
+        <p {...stylex.props(styles.text)}>Repository publication: {publication.state}{publication.reason && ' · ' + publication.reason}</p>
+        {observed && <p {...stylex.props(styles.text)}>Review: {observed.review.state} · checks: {observed.checks.state} · deployment: {observed.deployment.state}</p>}
+        {publicationPending && <p {...stylex.props(styles.text)}>Publication retry {attempt.publication_job_state}</p>}
+        <div {...stylex.props(layout.row, layout.wrap, layout.alignCenter, gap.sm)}>
+          {hasReview && <a href={reviewUrl} {...stylex.props(styles.link)}>Open submitted change</a>}
+          {hasReview && !publicationPending && <Button isDisabled={busy} onPress={() => post('observe', options())}>Refresh review status</Button>}
+          {publication.state === 'blocked' && publication.retryable !== false && !publicationPending &&
+            <Button isDisabled={busy} onPress={() => post('publish', options())}>Retry publication</Button>}
+          {publication.state === 'published' && repository.canRework && latest &&
+            <Button isDisabled={busy} onPress={onRework}>Rework change</Button>}
+        </div>
+      </>}
+      <AttemptProgress attempt={attempt} />
+      <p {...stylex.props(styles.text)}>{attempt.thread_id ? 'Codex thread: ' + attempt.thread_id : 'No Codex thread observed yet.'}</p>
+      <p {...stylex.props(styles.text)}>This execution record is retained after the runner removes its workspace.</p>
+      {!!events.length && <Section title="Attempt history" collapsible>
+        <ol>{events.map(event => <li key={event.sequence}>{event.state} · {dateTime(event.created_at)}</li>)}</ol>
+      </Section>}
+      {attempt.result && <Section title="Saved execution result" collapsible>
+        <pre {...stylex.props(styles.code)}>{JSON.stringify(attempt.result, null, 2)}</pre>
+      </Section>}
+    </div>
+  </Panel>;
+}
+
+function AttemptProgress({ attempt }) {
+  const observation = attempt.observed_progress;
+  const progress = attempt.result?.executionProgress ?? observation?.executionProgress;
+  if (!progress) return null;
+  const age = observation && Math.max(0, Math.floor(Date.now() / 1000) - observation.updated_at);
+  const active = progress.commands?.filter(command => command.status === 'running') ?? [];
+  return <Section title={observation?.running ? 'Execution progress' : 'Retained execution progress'}>
+    <div {...stylex.props(layout.stack, gap.sm)}>
+      {observation && <p {...stylex.props(styles.text)}>Last observation {age}s ago{age > 15 && observation.running && ' · updates may be stale'}</p>}
+      <p {...stylex.props(styles.text)}>{seconds(progress.elapsedMs)} elapsed · {progress.idleMs == null ? 'unknown time' : seconds(progress.idleMs)} since last CLI event</p>
+      <p {...stylex.props(styles.text)}>{active.length
+        ? 'Reported running: ' + active.map(command => `${command.hint} (${seconds(command.elapsedMs)})`).join(', ')
+        : 'Last CLI event: ' + (progress.lastEvent ?? 'not yet observed')}</p>
+      <Section title="Command timeline and diagnostic output" collapsible>
+        <p>CLI observations do not establish that required checks passed.</p>
+        <ol>{progress.commands?.map((command, index) => <li key={index}>
+          {command.hint} · {command.status} · began at {seconds(command.startedMs)} · duration {seconds(command.elapsedMs)}
+          {command.outputTail && <pre {...stylex.props(styles.code)}>{command.outputTail}</pre>}
+        </li>)}</ol>
+        {!!progress.commandsTruncated && <p>{progress.commandsTruncated} older command observations omitted.</p>}
+      </Section>
+    </div>
+  </Section>;
+}

@@ -11,9 +11,8 @@ export default defineConfig({
     outDir: 'ui-assets/build',
     emptyOutDir: true,
     rollupOptions: {
-      input: 'ui/repositories.jsx',
-      preserveEntrySignatures: 'strict',
-      output: { entryFileNames: 'assets/repositories.js' },
+      input: 'ui/workspaces.jsx',
+      output: { entryFileNames: 'assets/workspaces.js' },
     },
   },
 });
