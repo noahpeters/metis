@@ -23,6 +23,7 @@ test('Worker Git proxy uses a supported redirect mode and refuses upstream redir
    {type:'ESModule',path:root+'src/repository-registration.mjs'},
    {type:'ESModule',path:root+'src/ui/auth.mjs'},
   {type:'ESModule',path:root+'src/github.mjs'},
+  {type:'ESModule',path:root+'src/github-installation.mjs'},
   {type:'ESModule',path:root+'runtime/repositories/cabinitron-review.mjs'},
   {type:'ESModule',path:root+'runtime/repositories/deadline.mjs'}
  ]}));
@@ -46,6 +47,7 @@ test('Worker broker locks, saves and reads D1 through a private authenticated se
    {type:'ESModule',path:root+'src/repository-registration.mjs'},
    {type:'ESModule',path:root+'src/ui/auth.mjs'},
    {type:'ESModule',path:root+'src/github.mjs'},
+  {type:'ESModule',path:root+'src/github-installation.mjs'},
   {type:'ESModule',path:root+'runtime/repositories/cabinitron-review.mjs'},
   {type:'ESModule',path:root+'runtime/repositories/deadline.mjs'}
   ]},

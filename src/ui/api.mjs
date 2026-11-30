@@ -1,5 +1,5 @@
-const repositoryRoutes=new Set(["/api/repository-registrations","/api/task-repositories"]);
-export const allowedApiRequest = (method, pathname) => (method==="GET"&&repositoryRoutes.has(pathname))||(method==="POST"&&pathname==="/api/repository-registrations")|| ((method === "GET" && (/^\/api\/tasks(?:\/[0-9a-f-]+)?$/.test(pathname) || pathname === "/api/tasks/board")) || (method === "POST" && /^\/api\/tasks(?:\/[0-9a-f-]+\/(?:edit|dependencies|ready|cancel|start|rework|publish|observe))?$/.test(pathname))) || (method === "GET" && pathname === "/api/status");
+const repositoryRoutes=new Set(["/api/repository-registrations","/api/task-repositories","/api/repository-options"]);
+export const allowedApiRequest = (method, pathname) => (method==="GET"&&repositoryRoutes.has(pathname)&&pathname!=="/api/repository-options")||(method==="POST"&&["/api/repository-registrations","/api/repository-options"].includes(pathname))|| ((method === "GET" && (/^\/api\/tasks(?:\/[0-9a-f-]+)?$/.test(pathname) || pathname === "/api/tasks/board")) || (method === "POST" && /^\/api\/tasks(?:\/[0-9a-f-]+\/(?:edit|dependencies|ready|cancel|start|rework|publish|observe))?$/.test(pathname))) || (method === "GET" && pathname === "/api/status");
 
 export async function proxyApi(request, env, identity) {
   const url = new URL(request.url);
@@ -25,7 +25,7 @@ export async function proxyApi(request, env, identity) {
         body=JSON.parse(raw+decoder.decode());
       }catch{return response({error:{message:"Invalid JSON."}},400);}
     }
-    try{upstream=await env.CONTROL_PLANE.repositoryAdministration(identity.email,request.method,body,url.pathname==="/api/task-repositories");}
+    try{upstream=await env.CONTROL_PLANE.repositoryAdministration(identity.email,request.method,body,url.pathname==="/api/task-repositories",url.pathname==="/api/repository-options");}
     catch{return response({error:{message:"The repository service is temporarily unavailable."}},503);}
     return new Response(upstream.body,{status:upstream.status,headers:{"content-type":"application/json","cache-control":"no-store"}});
   }

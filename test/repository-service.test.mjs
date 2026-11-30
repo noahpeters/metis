@@ -2,7 +2,7 @@ import test from 'node:test';import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';import {readFileSync} from 'node:fs';
 import {generateKeyPairSync} from 'node:crypto';
 import {repositoryAdministration} from '../src/repository-admin.mjs';
-import {repositoryCatalog,validateRepositoryRegistration,repositoryRegistrationEnv,repositoryServiceFetch,issueRepositoryCapability,verifyRepositoryCapability,prepareRepositoryExecution,providerAuthorization,providerObservationAuthorization,repositoryCapabilities} from '../src/repository-service.mjs';
+import {repositoryCatalog,validateRepositoryRegistration,discoverRepositoryTrackingOptions,repositoryRegistrationEnv,repositoryServiceFetch,issueRepositoryCapability,verifyRepositoryCapability,prepareRepositoryExecution,providerAuthorization,providerObservationAuthorization,repositoryCapabilities} from '../src/repository-service.mjs';
 import {repositoryStore} from '../src/repository-store.mjs';import {HttpRepositoryStore} from '../runtime/repositories/store.mjs';
 const claims={source:{adapter:'github',repository:'example/project',ref:'main'},binding:'example',taskId:'1'.repeat(36),logicalTaskId:'2'.repeat(36),executionId:'1'.repeat(36)};
 function fixture(t){const sql=new DatabaseSync(':memory:');t.after(()=>sql.close());for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0025_repository_object_grants.sql','0027_repository_registrations.sql'])sql.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
@@ -182,7 +182,7 @@ test('registration enforces administrators, provider enrollment, concurrent edit
      return Response.json({full_name:'example/project'});
    })};
  const settings={binding:'example',repository:'example/project',credentialBinding:'protected:example',
-   ref:'main',executionTimeoutMs:90000,codexEnvironment:'https://chatgpt.com/codex/settings/environments/test',version:0};
+   ref:'main',executionTimeoutMs:90000,version:0};
  const call=(email,method,body,taskChoices)=>repositoryAdministration(email,method,body,env,taskChoices);
  assert.equal((await call('external@example.org','GET')).status,403);
  assert.equal((await call(operator,'POST',settings)).status,403);
@@ -214,18 +214,25 @@ test('registration enforces administrators, provider enrollment, concurrent edit
    [{actor_email:admin,version:1},{actor_email:admin,version:2}]);
 });
 
-test('new GitHub alias verifies the installed repository and branch and revokes its temporary validation credential',async t=>{
+test('new GitHub alias uses the repository owner’s installation and revokes validation credentials',async t=>{
  const {env}=fixture(t),calls=[];
  const {privateKey}=generateKeyPairSync('rsa',{modulusLength:2048});
- Object.assign(env,{GITHUB_APP_ID:'123',GITHUB_APP_INSTALLATION_ID:'456',GITHUB_APP_PRIVATE_KEY:privateKey.export({type:'pkcs8',format:'pem'})});
+ const key=privateKey.export({type:'pkcs8',format:'pem'});
+ Object.assign(env,{GITHUB_APP_ID:'123',GITHUB_APP_INSTALLATION_ID:'456',GITHUB_APP_PRIVATE_KEY:key,
+   GITHUB_APPS_BY_OWNER_JSON:JSON.stringify({example:{appId:'789',privateKey:key}})});
+ const permissions={contents:'write',pull_requests:'write',issues:'write'};
  const settings={binding:'new-project',repository:'example/new-project',credentialBinding:'github-app',
    ref:'releases/stable',executionTimeoutMs:80000,version:0};
  const fetchImpl=async(url,options)=>{
    calls.push([url,options.method??'GET']);
    assert.equal(options.redirect,'manual');
+   if(url.endsWith('/installation')||options.method==='POST'){
+     const jwt=options.headers.authorization.slice(7);
+     assert.equal(JSON.parse(Buffer.from(jwt.split('.')[1],'base64url')).iss,url.includes('/other/')?'123':'789');
+   }
+   if(url.endsWith('/installation'))return Response.json({id:555,account:{login:'example'},permissions});
    if(options.method==='POST'){
-     assert.match(options.headers.authorization,/^Bearer /);
-     assert.deepEqual(JSON.parse(options.body),{repositories:['new-project'],permissions:{contents:'write',pull_requests:'write',issues:'write'}});
+     assert.deepEqual(JSON.parse(options.body),{repositories:['new-project'],permissions});
      return Response.json({token:'temporary-scoped-validation'});
    }
    assert.equal(options.headers.authorization,'Bearer temporary-scoped-validation');
@@ -234,15 +241,60 @@ test('new GitHub alias verifies the installed repository and branch and revokes 
  };
  assert.deepEqual(await validateRepositoryRegistration(env,settings,fetchImpl),{ok:true});
  assert.deepEqual(calls,[
-   ['https://api.github.com/app/installations/456/access_tokens','POST'],
+   ['https://api.github.com/repos/example/new-project/installation','GET'],
+   ['https://api.github.com/app/installations/555/access_tokens','POST'],
    ['https://api.github.com/repos/example/new-project','GET'],
    ['https://api.github.com/repos/example/new-project/git/ref/heads/releases/stable','GET'],
    ['https://api.github.com/installation/token','DELETE'],
  ]);
  calls.length=0;
  assert.equal((await validateRepositoryRegistration(env,{...settings,repository:'other/new-project'},fetchImpl)).ok,false);
- assert.equal(calls.at(-1)[1],'DELETE');
+ assert.equal(calls.length,1);
  assert.equal((await validateRepositoryRegistration(env,{...settings,binding:'cabinitron'},fetchImpl)).ok,false);
+});
+
+test('GitHub metadata lists recent check names and active workflows with only read access',async t=>{
+ const {env}=fixture(t);
+ const {privateKey}=generateKeyPairSync('rsa',{modulusLength:2048});
+ env.GITHUB_APP_ID='123';
+ env.GITHUB_APP_PRIVATE_KEY=privateKey.export({type:'pkcs8',format:'pem'});
+ const target={repository:'example/project',ref:'main',credentialBinding:'github-app'};
+ const request=async(url,options)=>{
+   if(url.endsWith('/installation'))return Response.json({id:555,account:{login:'example'},app_slug:'publisher',
+     permissions:{contents:'write',pull_requests:'write',checks:'read',actions:'read'}});
+   if(options.method==='POST'){
+     assert.deepEqual(JSON.parse(options.body),{repositories:['project'],
+       permissions:{contents:'read',pull_requests:'read',checks:'read',actions:'read'}});
+     return Response.json({token:'metadata-only'});
+   }
+   assert.equal(options.headers.authorization,'Bearer metadata-only');
+   if(options.method==='DELETE')return new Response(null,{status:204});
+   if(url.includes('/git/ref/heads/'))return Response.json({object:{sha:'a'.repeat(40)}});
+   if(url.includes('/pulls?'))return Response.json([{head:{sha:'b'.repeat(40)}}]);
+   if(url.includes('/check-runs'))return Response.json({check_runs:[{name:url.includes('b'.repeat(40))?'pr-only':'verify'}]});
+   if(url.includes('/actions/workflows'))return Response.json({total_count:2,workflows:[{name:'Publish catalog',state:'active'},{name:'Old workflow',state:'disabled_manually'}]});
+   return new Response(null,{status:403});
+ };
+ assert.deepEqual(await discoverRepositoryTrackingOptions(env,target,request),
+   {ok:true,checks:['pr-only','verify'],workflows:['Publish catalog'],checksAvailable:true,workflowsAvailable:true,
+     setupUrl:'https://github.com/apps/publisher/installations/new'});
+ const publicOptions=await discoverRepositoryTrackingOptions(env,target,async(url,options)=>{
+   if(url.endsWith('/app'))return Response.json({slug:'publisher',public:false,owner:{login:'somebody'}});
+   if(url.endsWith('/installation'))return new Response(null,{status:404});
+   assert.equal(options.headers.authorization,undefined);
+   if(url.endsWith('/repos/example/project'))return Response.json({full_name:target.repository,private:false});
+   if(url.includes('/actions/workflows'))return Response.json({total_count:1,workflows:[{name:'Publish catalog',state:'active'}]});
+   return new Response(null,{status:404});
+ });
+ assert.equal(publicOptions.ok,true);
+ assert.deepEqual(publicOptions.workflows,['Publish catalog']);
+ assert.match(publicOptions.setupMessage,/private to somebody/);
+ const access=await discoverRepositoryTrackingOptions(env,target,async(url)=>{
+   if(url.endsWith('/orgs/example/installation'))return Response.json({id:555,account:{login:'example'},html_url:'https://github.com/organizations/example/settings/installations/555'});
+   return new Response(null,{status:404});
+ });
+ assert.match(access.message,/installed on example but does not have access/);
+ assert.equal(access.setupUrl,'https://github.com/organizations/example/settings/installations/555');
 });
 
 test('Artifacts registrations keep the protected source and require broker enrollment',async t=>{

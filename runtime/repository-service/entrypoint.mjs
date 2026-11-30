@@ -3,7 +3,7 @@ import {reviewBranchFor} from '../../src/repository-adapters/branch.mjs';
 import {cabinitronReviewPurpose} from '../repositories/cabinitron-review.mjs';
 import {WorkerEntrypoint} from 'cloudflare:workers';
 import {Container} from '@cloudflare/containers';
-import {repositoryServiceFetch,repositoryBinding,prepareRepositoryExecution,providerAuthorization,providerObservationAuthorization,repositoryCapabilities,issueRepositoryCapability,repositoryCatalog,validateRepositoryRegistration,repositoryRegistrationEnv,matchesAuthority} from '../../src/repository-service.mjs';
+import {repositoryServiceFetch,repositoryBinding,prepareRepositoryExecution,providerAuthorization,providerObservationAuthorization,repositoryCapabilities,issueRepositoryCapability,repositoryCatalog,validateRepositoryRegistration,discoverRepositoryTrackingOptions,repositoryRegistrationEnv,matchesAuthority} from '../../src/repository-service.mjs';
 import {startArtifactsDelivery} from '../cloud/artifacts-delivery.mjs';
 import {stopContainerAndConfirm} from '../cloud/container-task.mjs';
 export class RepositoryPublisher extends Container {
@@ -65,6 +65,7 @@ export default class RepositoryService extends WorkerEntrypoint {
     if(available.repositoryAuthority?.source.adapter==='artifacts'&&!await this.env.ARTIFACTS_BROKER?.allows(available.repositoryAuthority.source.repository))return {configured:false};
     return available;
   }
+  discoverRepositoryTrackingOptions(input){return discoverRepositoryTrackingOptions(this.env,input);}
   repositoryCatalog(){return repositoryCatalog(this.env);}
   validateRepositoryRegistration(settings){return validateRepositoryRegistration(this.env,settings);}
   async executionConfig(binding,task){return prepareRepositoryExecution(await repositoryRegistrationEnv(this.env,binding),binding,task);}

@@ -96,6 +96,14 @@ D1 bridge. On **metis-repository-service**, install:
   requests mint repository-specific `contents:read` installation tokens;
   publication mints `contents:write`, `pull_requests:write`, `issues:write`.
   The App must already have those permissions and repository access.
+  New registrations resolve the App installation for the exact repository.
+  The fixed installation ID continues to support legacy protected bindings.
+  To connect a different App for an organization, set the encrypted
+  `GITHUB_APPS_BY_OWNER_JSON` Worker secret to a JSON object keyed by
+  lowercase GitHub owner. Each value has `appId` and `privateKey` fields.
+  Owner-specific Apps apply to new-style GitHub App registrations. Keep
+  the default App credentials for its existing repositories and approve
+  only the repository access needed for each account.
 
 The checked-in `REPOSITORY_STORE` service binding routes broker-to-control-plane
 store calls privately. It is required; the broker does not fall back to public
