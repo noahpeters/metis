@@ -71,6 +71,19 @@ test('ambiguous native runtime fails closed and keeps the execution slot reserve
   await worker.queue({messages:[{body:f.env.DISPATCH_QUEUE.sent[0],attempts:4,ack(){assert.fail('must retry to DLQ');},retry(){retries++;}}]},f.env);
   assert.equal(retries,1);assert.equal((await f.get(a)).task.state,'blocked');assert.equal((await f.action(b,'start',{attempt_id:crypto.randomUUID()})).status,409);
 });
+test('three-slot admission counts an ambiguous shutdown as one slot and preserves history',async t=>{
+  const f=fixture(t);f.env.NATIVE_CODEX_CAPACITY='3';
+  const [old,a,b,c]=await Promise.all(['Old','A','B','C'].map(title=>f.create(title)));
+  for(const id of [old,a,b,c])assert.equal((await f.action(id,'ready')).status,200);
+  const oldRun=crypto.randomUUID();
+  assert.equal((await f.action(old,'start',{attempt_id:oldRun})).status,202);
+  f.sql.prepare("UPDATE standalone_tasks SET state='blocked',error='unconfirmed shutdown' WHERE id=?").run(oldRun);
+  assert.equal((await f.action(old,'start',{attempt_id:crypto.randomUUID()})).status,409);
+  assert.equal((await f.action(a,'start',{attempt_id:crypto.randomUUID()})).status,202);
+  assert.equal((await f.action(b,'start',{attempt_id:crypto.randomUUID()})).status,202);
+  assert.equal((await f.action(c,'start',{attempt_id:crypto.randomUUID()})).status,409);
+  assert.equal((await f.get(old)).attempts[0].error,'unconfirmed shutdown');
+});
 test('native UI proxy forwards verified identity and rejects cross-origin writes and oversized bodies',async()=>{
   let call;const env={CONTROL_PLANE:{async nativeTasks(...args){call=args;return {status:200,body:'{}'};}}};
   const identity={email:'tester@from-trees.com'};

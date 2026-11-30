@@ -18,8 +18,8 @@ The GitHub issue scheduler and its task tables keep their existing behavior.
 6. A failed or blocked attempt can be explicitly retried only when its receipt
    confirms `containerStopped: true`. Each retry gets a new attempt UUID.
    Ordinary completed executions cannot be rerun. A published, updateable GitHub
-   change can now start a separate rework attempt through the adapter workflow. Ambiguous shutdown blocks further native
-   admissions until operator reconciliation; this release has no override UI.
+   change can now start a separate rework attempt through the adapter workflow. An ambiguous shutdown continues to occupy one native
+   slot until operator reconciliation; this release has no override UI.
 
 Task data is not silently injected into the model prompt. A configured
 `repositoryBinding` now explicitly selects repository preparation and review
@@ -36,7 +36,7 @@ identity and queue-send time. Existing standalone state events and result JSON
 remain authoritative; API reads join them instead of copying completion flags.
 
 A D1 transaction checks dependencies, task version, prior attempts, and the
-single native execution slot before creating an attempt and standalone row.
+configured native execution capacity before creating an attempt and standalone row.
 It also observes existing queued/running standalone Codex work. Legacy dispatch
 and the standalone experiment API remain independent admission paths; this is
 not yet a unified capacity scheduler for all Metis work.
@@ -51,8 +51,8 @@ Outbox failures do not abort legacy scheduled reconciliation.
 Tasks without repository bindings require no additional infrastructure or secrets.
 Repository-backed tasks require the separate read proxy/publisher service and
 its credential enrollment; see the adapter operations guide. No new R2 is provisioned. Apply migration 0023 before deploying the control-plane and UI,
-using the existing deployment workflow. The cloud runtime and its subscription
-secret must already be configured, and its existing admission setting must be
+using the existing deployment workflow. The cloud runtime and its Credential Broker
+binding must already be configured, and its existing admission setting must be
 true for a start request to be accepted.
 
 ## Execution tracing
