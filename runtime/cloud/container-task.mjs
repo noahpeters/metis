@@ -21,25 +21,57 @@ export async function stopContainerAndConfirm(container,{delay=ms=>new Promise(r
   };
   try{await container.stop();if(await wait(graceMs))return {forced:false};}catch{}
   // stop() only signals SIGTERM; destroy() terminates the VM without deleting
-  // the Durable Object's task receipts. Do not leave the single slot occupied.
+  // the Durable Object's task receipts. Do not leave the instance occupied.
   await container.destroy();
   if(!await wait(forceMs))throw new Error('container_shutdown_not_confirmed');
   return {forced:true};
 }
-export async function executeContainerTask(container,task,auth,repositoryConfig) {
-  let phase='startup';let receipt;
+export async function executeContainerTask(container,task,auth,repositoryConfig,{broker,grant}={}) {
+  let phase='startup';let receipt;let finalCredential;let lastSequence=0;
+  let pollTimer,pendingUpdate;
+  const sendCheckpoint=async()=>{
+    const reply=await container.containerFetch(new Request('http://container/credential-update',{signal:AbortSignal.timeout(5000)}));
+    if(reply.status!==200)return;
+    const update=await reply.json();
+    if(!Number.isSafeInteger(update.sequence)||update.sequence<=lastSequence||typeof update.auth!=='string')return;
+    if(await broker.checkpoint(task.taskId,grant.slot,grant.leaseId,update.sequence,update.auth))lastSequence=update.sequence;
+  };
   try {
     // Instance acquisition has a separate SDK default of only eight seconds.
     // Give cold placement time to finish before the port-readiness window.
-    await container.startAndWaitForPorts({ports:8080,startOptions:{envVars:{CODEX_SUBSCRIPTION_AUTH_JSON:auth,...(repositoryConfig?{METIS_REPOSITORY_CONFIG:JSON.stringify(repositoryConfig)}:{})}},cancellationOptions:{instanceGetTimeoutMS:60000,portReadyTimeoutMS:30000}});
+    await container.startAndWaitForPorts({ports:8080,startOptions:{envVars:{METIS_CREDENTIAL_JSON:auth,...(repositoryConfig?{METIS_REPOSITORY_CONFIG:JSON.stringify(repositoryConfig)}:{})}},cancellationOptions:{instanceGetTimeoutMS:60000,portReadyTimeoutMS:30000}});
     phase='request';
+    if(broker)pollTimer=setInterval(()=>{
+      if(!pendingUpdate)pendingUpdate=sendCheckpoint().catch(()=>{}).finally(()=>{pendingUpdate=null;});
+    },1000);
     const response=await container.containerFetch(new Request('http://container/execute',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(task),signal:AbortSignal.timeout(repositoryConfig?repositoryRequestTimeoutMs(repositoryConfig):120000)}));
     phase='response';
-    receipt=response.ok?await response.json():{state:'blocked',reason:`container_http_${response.status}`};
+    if(response.ok){
+      const value=await response.json();
+      if(broker){
+        receipt=value.receipt;
+        finalCredential=value.credential;
+      }else receipt=value.receipt??value;
+    }else receipt={state:'blocked',reason:`container_http_${response.status}`};
   } catch(error) {receipt={state:'blocked',reason:`container_${phase}_${category(error)}`};}
+  finally {
+    if(pollTimer)clearInterval(pollTimer);
+    await pendingUpdate;
+  }
+  receipt??={state:'blocked',reason:'container_receipt_missing'};
   try {
     const cleanup=await stopContainerAndConfirm(container);
-    if(receipt?.state==='completed'||repositoryConfig){receipt.result??={};receipt.result.containerStopped=true;receipt.result.containerStopForced=cleanup.forced;}
+    if(receipt.state==='completed'||repositoryConfig){receipt.result??={};receipt.result.containerStopped=true;receipt.result.containerStopForced=cleanup.forced;}
+    if(broker){
+      let saved=false;
+      if(phase==='startup'){
+        try {saved=await broker.checkin(task.taskId,grant.slot,grant.leaseId,auth,0);}catch{}
+      }else if(typeof finalCredential?.auth==='string'&&Number.isSafeInteger(finalCredential.sequence)){
+        try {saved=await broker.checkin(task.taskId,grant.slot,grant.leaseId,finalCredential.auth,finalCredential.sequence);}catch{}
+      }
+      if(receipt.result?.operation==='codex_exec')receipt.result.authSource='credential_broker';
+      if(receipt.result||!saved){receipt.result??={};receipt.result.credentialCheckin=saved?'confirmed':'unconfirmed';}
+    }
   } catch(error) {
     if(receipt?.state==='completed')receipt={state:'blocked',reason:`container_shutdown_${category(error)}`};
   }

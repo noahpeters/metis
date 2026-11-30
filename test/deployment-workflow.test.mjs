@@ -58,12 +58,15 @@ test("standalone proof production configuration cannot provision or bind R2", as
 test('cloud Codex runtime is private, separately provisioned and subscription-only', async()=>{
   const runtime=JSON.parse(await readFile('wrangler.codex.jsonc','utf8'));
   const main=JSON.parse(await readFile('wrangler.jsonc','utf8'));
-  assert.equal(runtime.workers_dev,false);assert.equal(runtime.containers.length,1);assert.equal(runtime.containers[0].max_instances,1);
+  assert.equal(runtime.workers_dev,false);assert.equal(runtime.containers.length,1);assert.equal(runtime.containers[0].max_instances,3);
   assert.deepEqual(main.services,[{binding:'CODEX_RUNTIME',service:'metis-codex-runtime'}]);
   assert.equal(main.vars.STANDALONE_CODEX_ENABLED,undefined);
   assert.equal(runtime.keep_vars,true);assert.equal(runtime.r2_buckets,undefined);
   const source=await readFile('runtime/cloud/entrypoint.mjs','utf8');
-  assert.match(source,/CODEX_SUBSCRIPTION_AUTH_JSON/);assert.match(source,/fetch\(\) \{return new Response\('Not found'/);
+  assert.deepEqual(runtime.services.find(item=>item.binding==='CREDENTIAL_BROKER'),{
+    binding:'CREDENTIAL_BROKER',service:'credential-broker',entrypoint:'NativeCodexRunner',
+  });
+  assert.doesNotMatch(source,/CODEX_SUBSCRIPTION_AUTH_JSON|OPENAI_API_KEY/);assert.match(source,/fetch\(\) \{return new Response\('Not found'/);
   const workflow=await readFile('.github/workflows/ci.yml','utf8');
   assert.ok(workflow.indexOf('npm run deploy:codex:production')<workflow.indexOf('npm run deploy:production |'));
   assert.match(workflow,/docker build --platform linux\/amd64/);

@@ -20,38 +20,31 @@ there are no destructive SQL operations or changes to GitHub-backed dispatch.
 `metis-codex-runtime` has workers_dev disabled and its fetch handler always
 returns 404. Its RPC method selects a task-specific Container Durable Object.
 Wrangler owns the new Worker, Container image and SQLite Durable Object; Terraform
-Access infrastructure is untouched. The checked-in capacity is one standard-1
-container. The CLI is pinned to 0.163.0 and uses an empty workspace, workspace-write
+Access infrastructure is untouched. The checked-in capacity is three standard-1
+containers. The CLI is pinned to 0.163.0 and uses an empty workspace, workspace-write
 sandbox, no interactive approvals, ChatGPT-only login, and a 90-second run limit.
 There is no automatic relaxation of sandbox settings if Linux sandbox support
 fails. Standard Cloudflare compute/storage costs still apply; Codex inference
 uses the subscription's entitlements and limits.
 
-A separate subscription credential session lives in the runtime Worker's encrypted
-`CODEX_SUBSCRIPTION_AUTH_JSON` secret. It is **not** the standalone HTTP token.
-On container startup that secret is supplied only to this isolated runtime. The
-server writes a mode-0600 temporary auth.json for Codex, does not load user config,
-filters the child environment, and deletes the login/workspace after the run.
-The task container can read this credential during the run, as explicitly chosen
-by the owner. It receives no Cloudflare, GitHub or control-plane API credentials.
-No reusable secret is placed in an image, task message, D1 result or source file.
-After execution the runtime requests SIGTERM, waits for a stopped state, and
-force-terminates the container if it remains alive after two seconds. It then
-confirms termination before returning a completed receipt. The Node server handles
-SIGTERM explicitly when running as PID 1. A successful result records
-containerStopped=true and whether forced termination was needed; task receipts
-remain in Durable Object storage. This releases the configured single-instance
-capacity without increasing the limit or deleting D1 data.
-Known credential values in model output/artifacts are rejected; raw stderr and
-prompts are not logged. API-key/non-ChatGPT auth is rejected before CLI launch.
+The private Credential Broker service binding is the only subscription
+credential source. It queues concurrent requests and grants one validated
+native cache per enrolled slot. Before granting, the broker saves any rotation
+performed by its validation. Métis does not read the old standalone credential
+secret or API keys.
 
-This first experiment imports a **fresh independent auth cache**. CLI token
-refreshes are temporary and are not written back to the encrypted Worker secret.
-If that session expires, is revoked, or refresh rotation makes the imported cache
-stale, execution blocks: provision a fresh separate login. Do not share the same
-refresh-token chain with a laptop CLI, clone it across concurrent runtimes, or
-claim this snapshot is a permanent credential-renewal service. Durable refresh
-ownership is follow-up work before operating this as an unattended scheduler.
+Each task container writes the granted cache to a mode-0600 temporary auth.json
+and uses a filtered child environment. While Codex is running, the supervisor
+sends complete changed files to the broker through the private binding with
+monotonically increasing sequence numbers. It sends the complete final file and
+releases the lease only after confirming the container stopped. Credentials do
+not enter task messages, results, logs, or publication records. Missing final
+state leaves the lease with the broker for fail-closed recovery.
+
+A completed execution records credential_broker as the auth source, the
+subscription billing mode, and whether the check-in was confirmed. Repository
+publication retries use previously captured work and do not acquire a Codex
+credential. A failed check-in does not erase completed work.
 
 ## Evidence, retries and failure boundaries
 
@@ -91,7 +84,7 @@ Cold instance acquisition waits up to 60 seconds, followed by a separate
 This experiment does
 not introduce a general-purpose scheduler, resumable repository editing, arbitrary
 artifact export, external credential broker or unlimited execution duration.
-A missing subscription secret, subscription exhaustion, nonzero CLI exit, sandbox
+An unavailable broker credential, subscription exhaustion, nonzero CLI exit, sandbox
 failure, timeout, missing evidence or failed independent verifier is never success.
 
 ## Review, deployment and exact live procedure
@@ -105,22 +98,13 @@ failure, timeout, missing evidence or failed independent verifier is never succe
    built on GitHub's Docker-capable runner. No R2 bucket or binding is introduced.
 2. Confirm successful deployment of the exact human merge SHA and container image.
    Check runtime deployment/provisioning and its configured container instance.
-3. Create a **separate fresh subscription session**, with operator-approved login:
-   use `codex login --device-auth` in a new restricted CODEX_HOME with file-based
-   credential storage, and finish the browser/device-code sign-in as the account
-   owner. Verify `codex login status` says ChatGPT. Do not copy the existing Mac
-   login or send auth.json in chat. Treat it as a password. API-key login is not
-   an option. The official auth guide describes headless/device login and cache
-   transfer: https://learn.chatgpt.com/docs/auth .
-4. Provision the cache into the private runtime using a redirected file, with
-   terminal tracing disabled and no credential in argv/history:
-
-   ```sh
-   npx wrangler secret put CODEX_SUBSCRIPTION_AUTH_JSON --config wrangler.codex.jsonc < /secure/path/to/separate-codex/auth.json
-   ```
-
-   Remove the temporary credential files after confirming provisioning. Do not
-   remove the encrypted Worker secret needed for future container startup.
+3. Confirm the broker deployment supports queued grants, in-flight updates,
+   and final check-in. Check that at least one session is enrolled in the intended
+   ChatGPT Business workspace. The broker status endpoint and task results contain
+   no raw credential contents.
+4. Confirm the private runtime deployment binds the Credential Broker explicitly.
+   Successful acceptance requires credential_broker as the recorded auth source,
+   included_subscription as its billing mode, and confirmed credential check-in.
 5. Only after authorization for the live run, set the control-plane's
    STANDALONE_CODEX_ENABLED plain-text variable to true through its approved
    configuration surface. It is intentionally absent from checked-in vars, and

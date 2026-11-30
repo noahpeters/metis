@@ -11,7 +11,8 @@ export class CodexContainer extends Container {
   async execute(task) {
     const identity=JSON.stringify(task);
     if (this.inFlight) return this.inFlightIdentity===identity ? this.inFlight : {state:'blocked',reason:'task_identity_conflict'};
-    if (!this.env.CODEX_SUBSCRIPTION_AUTH_JSON) return {state:'blocked',reason:'subscription_auth_missing'};
+    const broker=this.env.CREDENTIAL_BROKER;
+    if (!broker && !task.executionId) return {state:'blocked',reason:'credential_broker_unconfigured'};
     let repositoryConfig;
     if(task.repositoryBinding) {
       try {repositoryConfig=await this.env.REPOSITORY_SERVICE?.executionConfig(task.repositoryBinding,task);}catch{}
@@ -19,7 +20,13 @@ export class CodexContainer extends Container {
     }
     this.sleepAfter=repositoryConfig?repositorySleepAfter(repositoryConfig):'3m';
     this.inFlightIdentity=identity;
-    this.inFlight=executeOnce(this.ctx.storage,task,()=>executeContainerTask(this,task,this.env.CODEX_SUBSCRIPTION_AUTH_JSON,repositoryConfig),fn=>this.ctx.blockConcurrencyWhile(fn)).finally(()=>{this.inFlight=null;this.inFlightIdentity=null;});
+    this.inFlight=executeOnce(this.ctx.storage,task,async()=>{
+      if(task.executionId)return executeContainerTask(this,task,'',repositoryConfig);
+      let grant;
+      try {grant=await broker.waitForCredential(task.taskId);}catch{return {state:'blocked',reason:'credential_broker_unavailable'};}
+      if(grant.kind!=='granted')return {state:'blocked',reason:grant.kind==='validation_failed'?'credential_validation_failed':'credential_reauthorization_required'};
+      return executeContainerTask(this,task,grant.auth,repositoryConfig,{broker,grant});
+    },fn=>this.ctx.blockConcurrencyWhile(fn)).finally(()=>{this.inFlight=null;this.inFlightIdentity=null;});
     return this.inFlight;
   }
 }

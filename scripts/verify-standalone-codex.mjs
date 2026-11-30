@@ -1,5 +1,5 @@
 // Manual cloud acceptance test. Requires separately approved deployed runtime,
-// freshly provisioned subscription auth, and standalone admission enabled.
+// an enrolled credential broker session, and standalone admission enabled.
 import assert from 'node:assert/strict';
 import {randomBytes,randomInt,createHash} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
@@ -21,7 +21,7 @@ for(let i=0;i<180;i++) {
   await new Promise(resolve=>setTimeout(resolve,1000));
 }
 assert.equal(task?.state,'completed','Cloud task blocked, failed, or timed out; inspect the task record');
-const result=task.result;assert.equal(result.operation,'codex_exec');assert.equal(result.billingMode,'included_subscription');assert.equal(result.taskId,id);assert.equal(result.exitCode,0);assert.equal(result.turnCompleted,true);assert.ok(result.threadId);assert.ok(result.commandCount>0);
+const result=task.result;assert.equal(result.operation,'codex_exec');assert.equal(result.billingMode,'included_subscription');assert.equal(result.authSource,'credential_broker');assert.equal(result.credentialCheckin,'confirmed');assert.equal(result.taskId,id);assert.equal(result.exitCode,0);assert.equal(result.turnCompleted,true);assert.ok(result.threadId);assert.ok(result.commandCount>0);
 assert.equal(result.containerStopped,true,'Container capacity was not confirmed released');
 assert.equal(result.verification?.kind,'numeric_summary_v1');assert.equal(result.verification.passed,true);
 for(const entry of result.verification.cases)assert.deepEqual(entry.actual,{count:entry.values.length,sum:entry.values.reduce((a,b)=>a+b,0),sorted:[...entry.values].sort((a,b)=>a-b),nonceSha256:createHash('sha256').update(entry.nonce).digest('hex')});
@@ -36,4 +36,4 @@ function query(sql) {
 const [row]=query(`SELECT id,instructions,state,executor,result_json,created_at,updated_at FROM standalone_tasks WHERE id='${id}'`);
 assert.ok(row);assert.equal(row.executor,'codex');assert.equal(row.state,'completed');assert.equal(row.instructions,instructions);assert.deepEqual(JSON.parse(row.result_json),result);
 const events=query(`SELECT state,created_at FROM standalone_task_events WHERE task_id='${id}' ORDER BY sequence`);assert.deepEqual(events.map(event=>event.state),['queued','running','completed']);
-console.log(JSON.stringify({verified:true,taskId:id,executor:'cloud_codex_cli',threadId:result.threadId,commandCount:result.commandCount,artifactHashes:[artifact,solution].map(({name,sha256})=>({name,sha256})),events},null,2));
+console.log(JSON.stringify({verified:true,taskId:id,executor:'cloud_codex_cli',authSource:result.authSource,billingMode:result.billingMode,credentialCheckin:result.credentialCheckin,threadId:result.threadId,commandCount:result.commandCount,artifactHashes:[artifact,solution].map(({name,sha256})=>({name,sha256})),events},null,2));
