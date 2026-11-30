@@ -1,16 +1,18 @@
+import {bindingPattern,loadRegistration,listRegistrations,parseRegistration} from './repository-registration.mjs';
 import {cabinitronRepository,cabinitronReviewOrigin,cabinitronReviewPurpose,cabinitronReviewRequest} from '../runtime/repositories/cabinitron-review.mjs';
 import {createGithubAppJwt} from './github.mjs';
-import {repositoryLeaseSeconds,repositoryCapabilitySeconds} from '../runtime/repositories/deadline.mjs';
+import {repositoryLeaseSeconds,repositoryCapabilitySeconds,repositoryExecutionTimeoutMs} from '../runtime/repositories/deadline.mjs';
 const uuid=/^[a-f0-9-]{36}$/;
 const json=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'content-type':'application/json','cache-control':'no-store'}});
 function requireValue(condition){if(!condition)throw Error('repository_service_rejected');}
-function matchesAuthority(pin,config){
+export function matchesAuthority(pin,config){
   return pin?.remote===config.remote&&pin.source?.adapter===config.source.adapter&&
     pin.source?.repository===config.source.repository&&pin.source?.ref===config.source.ref;
 }
 function requireAuthority(pin,config){
-  if((config.source.adapter==='artifacts'||pin)&&!matchesAuthority(pin,config)){
-    throw Error(pin?'artifacts_task_authority_changed':'artifacts_task_authority_missing');
+  if((config.source.adapter==='artifacts'||config.requiresAuthority||pin)&&!matchesAuthority(pin,config)){
+    if(config.source.adapter==='artifacts')throw Error(pin?'artifacts_task_authority_changed':'artifacts_task_authority_missing');
+    throw Error('repository_task_authority_changed');
   }
 }
 function base64(bytes){return btoa(String.fromCharCode(...bytes)).replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'');}
@@ -25,18 +27,47 @@ export async function verifyRepositoryCapability(env,token,now=Math.floor(Date.n
   const parts=String(token).split('.');requireValue(parts.length===2&&await crypto.subtle.verify('HMAC',await key(env.REPOSITORY_CAPABILITY_KEY),decode(parts[1]),new TextEncoder().encode(parts[0])));
   const claims=JSON.parse(new TextDecoder().decode(decode(parts[0]))),config=repositoryBinding(env,claims.binding);requireAuthority(claims.repositoryAuthority,config);requireValue((claims.readOnlyDiagnostic===true)===(config.readOnlyDiagnostic===true)&&Number.isInteger(claims.expires)&&claims.expires>now&&claims.expires<=now+repositoryCapabilitySeconds(config)&&/^[a-z][a-z0-9_-]{0,63}$/.test(claims.binding)&&uuid.test(claims.taskId)&&uuid.test(claims.logicalTaskId)&&uuid.test(claims.executionId));return claims;
 }
+function protectedBindings(env){return JSON.parse(env.REPOSITORY_PROVIDERS_JSON??'{}');}
+function sharedRepositoryStore(bindings){
+  const stores=new Map(Object.values(bindings).flatMap(row=>row?.store?.origin&&row.store.token?
+    [[JSON.stringify([row.store.origin,row.store.token]),row.store]]:[]));
+  requireValue(stores.size===1);
+  return stores.values().next().value;
+}
+const githubAppConfigured=env=>!!(env.GITHUB_APP_PRIVATE_KEY&&env.GITHUB_APP_ID&&env.GITHUB_APP_INSTALLATION_ID);
+export async function repositoryRegistrationEnv(env,binding){
+  const registration=await loadRegistration(env.DB,binding);
+  return registration?{...env,repositoryRegistration:registration}:env;
+}
 export function repositoryBinding(env,binding){
-  const bindings=JSON.parse(env.REPOSITORY_PROVIDERS_JSON??'{}');
+  const bindings=protectedBindings(env);
   let config=Object.hasOwn(bindings,binding)?bindings[binding]:undefined;
   if(binding==='cabinitron'&&env.CABINITRON_ARTIFACTS_REMOTE&&env.CABINITRON_REVIEWS?.fetch){
     // The existing enrollments identify the shared private D1 bridge. Refuse
     // to inherit a bridge if the enrollments disagree about its destination.
-    const stores=new Map(Object.values(bindings).flatMap(row=>row?.store?.origin&&row.store.token?
-      [[JSON.stringify([row.store.origin,row.store.token]),row.store]]:[]));
-    requireValue(stores.size===1);
     config={...config,source:{adapter:'artifacts',repository:cabinitronRepository,ref:'main'},
-      remote:env.CABINITRON_ARTIFACTS_REMOTE,origin:cabinitronReviewOrigin,store:stores.values().next().value,
+      remote:env.CABINITRON_ARTIFACTS_REMOTE,origin:cabinitronReviewOrigin,store:sharedRepositoryStore(bindings),
       machineReview:true,readOnlyDiagnostic:false};
+  }
+  const settings=env.repositoryRegistration;
+  if(settings?.binding===binding){
+    const previousRef=config?.source?.ref;
+    if(settings.credentialBinding==='github-app'){
+      requireValue(binding!=='cabinitron'&&!config&&githubAppConfigured(env));
+      config={source:{adapter:'github',repository:settings.repository,ref:settings.ref},
+        remote:'https://github.com/'+settings.repository+'.git',store:sharedRepositoryStore(bindings)};
+    }else{
+      const credentialAlias=settings.credentialBinding.slice(10);
+      if(credentialAlias!==binding){
+        requireValue(!config);
+        config=repositoryBinding({...env,repositoryRegistration:undefined},credentialAlias);
+      }
+      requireValue(config?.source?.repository===settings.repository);
+      requireValue(config.source.adapter==='github'||config.source.ref===settings.ref);
+      config={...config,source:{...config.source,ref:settings.ref}};
+    }
+    config={...config,managed:true,requiresAuthority:previousRef!==settings.ref,executionTimeoutMs:settings.executionTimeoutMs,
+      requiredChecks:settings.requiredChecks,requiredDeploymentWorkflows:settings.requiredDeploymentWorkflows};
   }
   requireValue(config);const url=new URL(config.remote);
   requireValue(['github','artifacts'].includes(config.source?.adapter)&&url.protocol==='https:'&&!url.username&&!url.password&&!url.search&&!url.hash&&config.store?.origin&&config.store?.token);
@@ -56,7 +87,68 @@ export async function prepareRepositoryExecution(env,binding,task){
   return {source:config.source,remote:artifacts?config.remote:prefix+'/git',...(artifacts?{artifactsCredential:true}:{authorization:'Bearer '+token}),broker:{origin:prefix+'/commands',token},store:{origin:prefix+'/store',token},reviewOrigin:config.origin,executionTimeoutMs:config.executionTimeoutMs,readOnlyDiagnostic:config.readOnlyDiagnostic===true,setupCommands:config.setupCommands,capture:config.capture,captureCommandOutput:config.captureCommandOutput===true,taskUiOrigin:config.taskUiOrigin};
 }
 export function repositoryCapabilities(env,binding){
-  try{const c=repositoryBinding(env,binding);const app=!!(env.GITHUB_APP_PRIVATE_KEY&&env.GITHUB_APP_ID&&env.GITHUB_APP_INSTALLATION_ID);const read=c.source.adapter==='github'?(app||c.readToken):true;const write=c.source.adapter==='github'?(app||c.token):(c.session||c.machineReview===true);return {configured:c.readOnlyDiagnostic!==true&&!!(read&&write&&env.REPOSITORY_CAPABILITY_KEY&&env.REPOSITORY_PUBLIC_ORIGIN),canRework:c.source.adapter==='github',hasCapture:!!c.capture,hasMedia:!!(c.media||c.artifactsMedia||c.allowPublicMediaBranch),...(c.source.adapter==='artifacts'?{repositoryAuthority:{source:c.source,remote:c.remote}}:{})};}catch{return {configured:false};}
+  try{const c=repositoryBinding(env,binding);const app=githubAppConfigured(env);const read=c.source.adapter==='github'?(app||c.readToken):true;const write=c.source.adapter==='github'?(app||c.token):(c.session||c.machineReview===true);return {configured:c.readOnlyDiagnostic!==true&&!!(read&&write&&env.REPOSITORY_CAPABILITY_KEY&&env.REPOSITORY_PUBLIC_ORIGIN),canRework:c.source.adapter==='github',hasCapture:!!c.capture,hasMedia:!!(c.media||c.artifactsMedia||c.allowPublicMediaBranch),...(c.source.adapter==='artifacts'||c.managed?{repositoryAuthority:{source:c.source,remote:c.remote}}:{})};}catch{return {configured:false};}
+}
+function protectedEntries(env){
+  const aliases=new Set(Object.keys(protectedBindings(env)).filter(alias=>bindingPattern.test(alias)));
+  if(env.CABINITRON_ARTIFACTS_REMOTE)aliases.add('cabinitron');
+  return [...aliases].flatMap(binding=>{
+    try{
+      const config=repositoryBinding(env,binding);
+      return [{binding,repository:config.source.repository,adapter:config.source.adapter,ref:config.source.ref,
+        credentialBinding:'protected:'+binding,configured:repositoryCapabilities(env,binding).configured,
+        version:0,executionTimeoutMs:repositoryExecutionTimeoutMs(config),codexEnvironment:'',
+        requiredChecks:config.requiredChecks??[],requiredDeploymentWorkflows:config.requiredDeploymentWorkflows??[]}];
+    }catch{return [];}
+  });
+}
+export async function repositoryCatalog(env){
+  const base=protectedEntries(env);
+  const entries=new Map(base.map(row=>[row.binding,row]));
+  for(const settings of await listRegistrations(env.DB)){
+    let config;
+    try{config=repositoryBinding({...env,repositoryRegistration:settings},settings.binding);}catch{}
+    entries.set(settings.binding,{...settings,adapter:config?.source.adapter??(settings.credentialBinding==='github-app'?'github':base.find(row=>row.credentialBinding===settings.credentialBinding)?.adapter),
+      configured:repositoryCapabilities({...env,repositoryRegistration:settings},settings.binding).configured});
+  }
+  const credentials=base.map(({credentialBinding,repository,adapter,ref})=>({id:credentialBinding,repository,adapter,ref}));
+  if(githubAppConfigured(env))credentials.unshift({id:'github-app',adapter:'github'});
+  return {repositories:[...entries.values()].sort((a,b)=>a.binding.localeCompare(b.binding)),credentials};
+}
+export async function validateRepositoryRegistration(env,input,fetchImpl=fetch){
+  const settings=parseRegistration(input);
+  if(!settings)return {ok:false,message:'Invalid repository settings.'};
+  let config;
+  try{config=repositoryBinding({...env,repositoryRegistration:settings},settings.binding);}
+  catch{return {ok:false,message:'Check that the credential is enrolled for this repository, the alias is available, and the repository store is configured.'};}
+  if(config.source.adapter==='artifacts'){
+    if(!await env.ARTIFACTS_BROKER?.allows(config.source.repository))
+      return {ok:false,message:'The Artifacts broker has not authorized this repository for publication.'};
+    return {ok:true};
+  }
+  const appRegistration=settings.credentialBinding==='github-app';
+  if(!appRegistration&&repositoryBinding(env,settings.credentialBinding.slice(10)).source.ref===settings.ref)return {ok:true};
+  let authorization;
+  try{
+    const grant=await providerAuthorization(env,config,appRegistration,fetchImpl);
+    authorization='Bearer '+grant.token;
+    const headers={authorization,'accept':'application/vnd.github+json','user-agent':'metis-repository-service','x-github-api-version':'2022-11-28'};
+    const prefix='https://api.github.com/repos/'+config.source.repository;
+    const fetchGithub=path=>fetchImpl(path,{headers,redirect:'manual',signal:AbortSignal.timeout(5000)});
+    const repo=await fetchGithub(prefix);
+    if(!repo.ok||(await repo.json()).full_name!==config.source.repository)
+      return {ok:false,message:'The GitHub App could not verify this repository. Check its installation and the canonical owner and name.'};
+    const ref=config.source.ref.replace(/^refs\/heads\//,'').split('/').map(encodeURIComponent).join('/');
+    const branch=await fetchGithub(prefix+'/git/ref/heads/'+ref);
+    if(!branch.ok)return {ok:false,message:'GitHub could not verify that branch for this repository.'};
+    return {ok:true};
+  }catch{return {ok:false,message:appRegistration
+    ?'GitHub could not verify publishing access. Check the App installation and permissions.'
+    :'GitHub could not verify the branch. Check the enrolled read credential.'};}
+  finally{
+    if(authorization&&githubAppConfigured(env))await fetchImpl('https://api.github.com/installation/token',{method:'DELETE',redirect:'manual',
+      headers:{authorization,'user-agent':'metis-repository-service','x-github-api-version':'2022-11-28'},signal:AbortSignal.timeout(5000)}).catch(()=>{});
+  }
 }
 export async function providerAuthorization(env,config,write=false,fetchImpl=fetch){
   requireValue(!write||config.readOnlyDiagnostic!==true);

@@ -1,5 +1,8 @@
 # Add a repository to Metis
 
+For native Métis tasks, use [Repository administration](repository-administration.md).
+This runbook covers the GitHub Issues and Projects scheduler.
+
 Use this runbook whenever Metis begins managing another GitHub repository. A
 repository is not ready when it merely appears on the dashboard: every layer
 below must agree, and setup is complete only after a real issue launches a

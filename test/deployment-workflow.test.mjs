@@ -68,7 +68,7 @@ test('cloud Codex runtime is private, separately provisioned and subscription-on
   });
   assert.doesNotMatch(source,/CODEX_SUBSCRIPTION_AUTH_JSON|OPENAI_API_KEY/);assert.match(source,/fetch\(\) \{return new Response\('Not found'/);
   const workflow=await readFile('.github/workflows/ci.yml','utf8');
-  assert.ok(workflow.indexOf('npm run deploy:codex:production')<workflow.indexOf('npm run deploy:production |'));
+  assert.ok(workflow.indexOf('npm run deploy:codex:production')<workflow.indexOf('npm run deploy:production -- --secrets-file'));
   assert.match(workflow,/docker build --platform linux\/amd64/);
   assert.doesNotMatch(workflow,/CODEX_SUBSCRIPTION_AUTH_JSON|OPENAI_API_KEY/);
   const image=await readFile('runtime/container/Dockerfile','utf8');
