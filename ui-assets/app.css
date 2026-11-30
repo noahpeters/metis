@@ -34,3 +34,4 @@ header nav { display:flex; gap:1.25rem; }
 header nav a { color:var(--ink); text-decoration:none; font-size:14px; }
 header nav a:hover, header nav a[aria-current] { text-decoration:underline; text-underline-offset:5px; }
 @media(max-width:720px) { .task-workspace { padding-block:24px; } .task-heading { align-items:center; } .task-heading button { padding:10px 12px; } }
+@media(max-width:520px){header{padding-inline:16px}header nav{gap:10px}header nav a{font-size:12px}}

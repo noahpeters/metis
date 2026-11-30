@@ -1,8 +1,9 @@
+import {bindingPattern} from '../../src/repository-registration.mjs';
 import {reviewBranchFor} from '../../src/repository-adapters/branch.mjs';
 import {cabinitronReviewPurpose} from '../repositories/cabinitron-review.mjs';
 import {WorkerEntrypoint} from 'cloudflare:workers';
 import {Container} from '@cloudflare/containers';
-import {repositoryServiceFetch,repositoryBinding,prepareRepositoryExecution,providerAuthorization,repositoryCapabilities,issueRepositoryCapability} from '../../src/repository-service.mjs';
+import {repositoryServiceFetch,repositoryBinding,prepareRepositoryExecution,providerAuthorization,repositoryCapabilities,issueRepositoryCapability,repositoryCatalog,validateRepositoryRegistration,repositoryRegistrationEnv,matchesAuthority} from '../../src/repository-service.mjs';
 import {startArtifactsDelivery} from '../cloud/artifacts-delivery.mjs';
 import {stopContainerAndConfirm} from '../cloud/container-task.mjs';
 export class RepositoryPublisher extends Container {
@@ -12,13 +13,14 @@ export class RepositoryPublisher extends Container {
     if(this.busy)return {ok:false,reason:'publisher_busy'};
     this.busy=true;let result,delivery,phase='authentication';
     try{
-      const config=repositoryBinding(this.env,command.claims.binding);
+      const env=await repositoryRegistrationEnv(this.env,command.claims.binding);
+      const config=repositoryBinding(env,command.claims.binding);
+      if((config.requiresAuthority||config.source.adapter==='artifacts'||command.claims.repositoryAuthority)&&!matchesAuthority(command.claims.repositoryAuthority,config)){
+        this.busy=false;
+        return {ok:false,reason:config.source.adapter==='artifacts'?'artifacts_task_authority_changed':'repository_task_authority_changed'};
+      }
       let artifacts,auth;
       if(config.source.adapter==='artifacts'){
-        if(command.claims.repositoryAuthority?.remote!==config.remote){
-          this.busy=false;
-          return {ok:false,reason:'artifacts_task_authority_changed'};
-        }
         if(!this.env.ARTIFACTS_BROKER){
           this.busy=false;
           return {ok:false,reason:'artifacts_publisher_broker_unconfigured'};
@@ -34,7 +36,7 @@ export class RepositoryPublisher extends Container {
       }else auth=await providerAuthorization(this.env,config,true);
       if(config.machineReview){
         const reviewBranch=await reviewBranchFor(command.claims.logicalTaskId);
-        const token=await issueRepositoryCapability(this.env,{...command.claims,purpose:cabinitronReviewPurpose,reviewBranch});
+        const token=await issueRepositoryCapability(env,{...command.claims,purpose:cabinitronReviewPurpose,reviewBranch});
         config.reviewTransport={origin:this.env.REPOSITORY_PUBLIC_ORIGIN+'/v1/repositories/'+config.binding+'/native-review',token};
         delete config.session;
       }
@@ -50,11 +52,18 @@ export class RepositoryPublisher extends Container {
   }
 }
 export default class RepositoryService extends WorkerEntrypoint {
-  fetch(request){return repositoryServiceFetch(request,this.env);}
+  async fetch(request){
+    const binding=new URL(request.url).pathname.split('/')[3];
+    if(!bindingPattern.test(binding??''))return repositoryServiceFetch(request,this.env);
+    try{return await repositoryServiceFetch(request,await repositoryRegistrationEnv(this.env,binding));}
+    catch{return new Response(null,{status:503});}
+  }
   async capabilities(binding){
-    const available=repositoryCapabilities(this.env,binding);
-    if(available.repositoryAuthority&&!await this.env.ARTIFACTS_BROKER?.allows(available.repositoryAuthority.source.repository))return {configured:false};
+    const available=repositoryCapabilities(await repositoryRegistrationEnv(this.env,binding),binding);
+    if(available.repositoryAuthority?.source.adapter==='artifacts'&&!await this.env.ARTIFACTS_BROKER?.allows(available.repositoryAuthority.source.repository))return {configured:false};
     return available;
   }
-  executionConfig(binding,task){return prepareRepositoryExecution(this.env,binding,task);}
+  repositoryCatalog(){return repositoryCatalog(this.env);}
+  validateRepositoryRegistration(settings){return validateRepositoryRegistration(this.env,settings);}
+  async executionConfig(binding,task){return prepareRepositoryExecution(await repositoryRegistrationEnv(this.env,binding),binding,task);}
 }

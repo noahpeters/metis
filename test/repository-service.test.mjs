@@ -1,9 +1,11 @@
 import test from 'node:test';import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';import {readFileSync} from 'node:fs';
-import {repositoryServiceFetch,issueRepositoryCapability,verifyRepositoryCapability,prepareRepositoryExecution,providerAuthorization,repositoryCapabilities} from '../src/repository-service.mjs';
+import {generateKeyPairSync} from 'node:crypto';
+import {repositoryAdministration} from '../src/repository-admin.mjs';
+import {repositoryCatalog,validateRepositoryRegistration,repositoryRegistrationEnv,repositoryServiceFetch,issueRepositoryCapability,verifyRepositoryCapability,prepareRepositoryExecution,providerAuthorization,repositoryCapabilities} from '../src/repository-service.mjs';
 import {repositoryStore} from '../src/repository-store.mjs';import {HttpRepositoryStore} from '../runtime/repositories/store.mjs';
 const claims={source:{adapter:'github',repository:'example/project',ref:'main'},binding:'example',taskId:'1'.repeat(36),logicalTaskId:'2'.repeat(36),executionId:'1'.repeat(36)};
-function fixture(t){const sql=new DatabaseSync(':memory:');t.after(()=>sql.close());for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0025_repository_object_grants.sql'])sql.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
+function fixture(t){const sql=new DatabaseSync(':memory:');t.after(()=>sql.close());for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0025_repository_object_grants.sql','0027_repository_registrations.sql'])sql.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
  const DB={prepare(query){let values=[];return {bind(...args){values=args;return this;},async first(){return sql.prepare(query).get(...values)??null;},async run(){return {meta:{changes:Number(sql.prepare(query).run(...values).changes)}};},async all(){return {results:sql.prepare(query).all(...values)};}};},async batch(items){return Promise.all(items.map(s=>s.run()));}};
  const config={source:{adapter:'github',repository:'example/project',ref:'main'},remote:'https://github.com/example/project.git',token:'publisher-secret',readToken:'reader-secret',session:'operator-cookie',authorization:'provider-write-auth',store:{origin:'https://control.example/store',token:'private-store-secret'},capture:{output:'capture.png'},artifactsMedia:{apiToken:'media-secret'}};
  const env={DB,REPOSITORY_CAPABILITY_KEY:'x'.repeat(32),REPOSITORY_PUBLIC_ORIGIN:'https://broker.example',REPOSITORY_PROVIDERS_JSON:JSON.stringify({example:config})};
@@ -162,4 +164,100 @@ test('Cabinitron enrollment admits machine publication and only the isolated pub
  assert.deepEqual(await (await call(token,root)).json(),[revision]);
  assert.equal((await call(token,root,'POST',{...revision,title:'Fixture',approvedBy:'forged',parentId:'untrusted'})).status,201);
  assert.deepEqual(calls.filter(([method])=>method==='POST'),[['POST','/reviews']]);
+});
+
+test('registration enforces administrators, provider enrollment, concurrent edits, and a pinned task authority',async t=>{
+ const {env,sql}=fixture(t),operator='operator@from-trees.com',admin='admin@from-trees.com';
+ env.REPOSITORY_ADMIN_EMAILS=admin;
+ env.CODEX_RUNTIME={repositoryCatalog:()=>repositoryCatalog(env),
+   validateRepositoryRegistration:settings=>validateRepositoryRegistration(env,settings,async (url,options)=>{
+     assert.equal(options.headers.authorization,'Bearer reader-secret');
+     assert.match(url,/^https:\/\/api\.github\.com\/repos\/example\/project(?:\/git\/ref\/heads\/release)?$/);
+     return Response.json({full_name:'example/project'});
+   })};
+ const settings={binding:'example',repository:'example/project',credentialBinding:'protected:example',
+   ref:'main',executionTimeoutMs:90000,codexEnvironment:'https://chatgpt.com/codex/settings/environments/test',version:0};
+ const call=(email,method,body,taskChoices)=>repositoryAdministration(email,method,body,env,taskChoices);
+ assert.equal((await call('external@example.org','GET')).status,403);
+ assert.equal((await call(operator,'POST',settings)).status,403);
+ assert.equal((await call(admin,'POST',{...settings,token:'must-never-store'})).status,400);
+ assert.equal((await call(admin,'POST',{...settings,codexEnvironment:'https://evil.example/codex/test'})).status,400);
+ assert.equal((await call(admin,'POST',{...settings,repository:'another/project'})).status,422);
+ const baseline=await call(operator,'GET');
+ assert.equal(baseline.headers.get('cache-control'),'no-store');
+ const catalog=await baseline.json();
+ assert.equal(catalog.canManage,false);
+ assert.equal(catalog.repositories[0].version,0);
+ for(const secret of ['publisher-secret','reader-secret','operator-cookie','private-store-secret'])assert.ok(!JSON.stringify(catalog).includes(secret));
+ const writes=await Promise.all([call(admin,'POST',settings),call(admin,'POST',settings)]);
+ assert.deepEqual(writes.map(result=>result.status).sort(),[201,409]);
+ const effective=await repositoryRegistrationEnv(env,'example');
+ const authority=repositoryCapabilities(effective,'example').repositoryAuthority;
+ // Metadata-only edits preserve legacy attempts that predate authority pins.
+ assert.equal((await prepareRepositoryExecution(effective,'example',claims)).source.ref,'main');
+ const execution=await prepareRepositoryExecution(effective,'example',{...claims,repositoryAuthority:authority});
+ assert.equal(execution.executionTimeoutMs,90000);
+ assert.equal((await call(admin,'POST',{...settings,version:1,credentialBinding:'github-app'})).status,409);
+ assert.equal((await call(admin,'POST',{...settings,version:1,ref:'release'})).status,200);
+ const updated=await repositoryRegistrationEnv(env,'example');
+ await assert.rejects(prepareRepositoryExecution(updated,'example',claims),/repository_task_authority_changed/);
+ await assert.rejects(verifyRepositoryCapability(updated,execution.broker.token),/repository_task_authority_changed/);
+ assert.deepEqual((await (await call(operator,'GET',null,true)).json()).repositories,
+   [{binding:'example',repository:'example/project',ref:'release'}]);
+ assert.deepEqual(sql.prepare('SELECT actor_email,version FROM repository_registration_audit ORDER BY version').all().map(row=>({...row})),
+   [{actor_email:admin,version:1},{actor_email:admin,version:2}]);
+});
+
+test('new GitHub alias verifies the installed repository and branch and revokes its temporary validation credential',async t=>{
+ const {env}=fixture(t),calls=[];
+ const {privateKey}=generateKeyPairSync('rsa',{modulusLength:2048});
+ Object.assign(env,{GITHUB_APP_ID:'123',GITHUB_APP_INSTALLATION_ID:'456',GITHUB_APP_PRIVATE_KEY:privateKey.export({type:'pkcs8',format:'pem'})});
+ const settings={binding:'new-project',repository:'example/new-project',credentialBinding:'github-app',
+   ref:'releases/stable',executionTimeoutMs:80000,version:0};
+ const fetchImpl=async(url,options)=>{
+   calls.push([url,options.method??'GET']);
+   assert.equal(options.redirect,'manual');
+   if(options.method==='POST'){
+     assert.match(options.headers.authorization,/^Bearer /);
+     assert.deepEqual(JSON.parse(options.body),{repositories:['new-project'],permissions:{contents:'write',pull_requests:'write',issues:'write'}});
+     return Response.json({token:'temporary-scoped-validation'});
+   }
+   assert.equal(options.headers.authorization,'Bearer temporary-scoped-validation');
+   if(options.method==='DELETE')return new Response(null,{status:204});
+   return Response.json({full_name:'example/new-project'});
+ };
+ assert.deepEqual(await validateRepositoryRegistration(env,settings,fetchImpl),{ok:true});
+ assert.deepEqual(calls,[
+   ['https://api.github.com/app/installations/456/access_tokens','POST'],
+   ['https://api.github.com/repos/example/new-project','GET'],
+   ['https://api.github.com/repos/example/new-project/git/ref/heads/releases/stable','GET'],
+   ['https://api.github.com/installation/token','DELETE'],
+ ]);
+ calls.length=0;
+ assert.equal((await validateRepositoryRegistration(env,{...settings,repository:'other/new-project'},fetchImpl)).ok,false);
+ assert.equal(calls.at(-1)[1],'DELETE');
+ assert.equal((await validateRepositoryRegistration(env,{...settings,binding:'cabinitron'},fetchImpl)).ok,false);
+});
+
+test('Artifacts registrations keep the protected source and require broker enrollment',async t=>{
+ const {env,config}=fixture(t),repository='example/project';
+ const remote='https://'+'f'.repeat(32)+'.artifacts.cloudflare.net/git/'+repository+'.git';
+ env.REPOSITORY_PROVIDERS_JSON=JSON.stringify({protected_source:{
+   source:{adapter:'artifacts',repository,ref:'main'},remote,store:config.store,
+   origin:'https://review.example',session:'secret-native-review-session',
+ }});
+ const settings={binding:'artifacts-alias',repository,credentialBinding:'protected:protected_source',
+   ref:'main',executionTimeoutMs:90000,version:0};
+ assert.equal((await validateRepositoryRegistration(env,settings)).ok,false);
+ env.ARTIFACTS_BROKER={allows:async requested=>requested===repository};
+ assert.deepEqual(await validateRepositoryRegistration(env,settings),{ok:true});
+ assert.equal((await validateRepositoryRegistration(env,{...settings,repository:'example/other'})).ok,false);
+ assert.equal((await validateRepositoryRegistration(env,{...settings,ref:'develop'})).ok,false);
+ const managed={...env,repositoryRegistration:settings};
+ const authority=repositoryCapabilities(managed,settings.binding).repositoryAuthority;
+ const execution=await prepareRepositoryExecution(managed,settings.binding,{...claims,repositoryAuthority:authority});
+ assert.equal(execution.remote,remote);
+ assert.equal(execution.reviewOrigin,'https://review.example');
+ assert.equal(execution.artifactsCredential,true);
+ assert.ok(!JSON.stringify(execution).includes('secret-native-review-session'));
 });

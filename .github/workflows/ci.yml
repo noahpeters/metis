@@ -137,7 +137,14 @@ jobs:
       - name: Deploy private Codex container runtime
         run: npm run deploy:codex:production
       - name: Deploy control-plane Worker
-        run: npm run deploy:production | tee /tmp/control-plane-deploy.log
+        env:
+          REPOSITORY_ADMIN_EMAILS: ${{ secrets.REPOSITORY_ADMIN_EMAILS }}
+        run: |
+          set -o pipefail
+          secret_file="$(mktemp)"
+          trap 'rm -f "$secret_file"' EXIT
+          node -e 'process.stdout.write(JSON.stringify({REPOSITORY_ADMIN_EMAILS:process.env.REPOSITORY_ADMIN_EMAILS || "disabled"}))' > "$secret_file"
+          npm run deploy:production -- --secrets-file "$secret_file" | tee /tmp/control-plane-deploy.log
       - name: Deploy administration UI Worker
         run: >-
           npm run deploy:ui:production --

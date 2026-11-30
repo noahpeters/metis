@@ -9,3 +9,5 @@ infra/**/*.tfstate.*
 infra/**/*.tfplan
 infra/**/crash.log
 output/playwright/
+ui-assets/build/
+output/full-stack/

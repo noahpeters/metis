@@ -57,7 +57,22 @@ test("D1 observations round-trip through control-plane RPC and the rendered UI",
   const mf = new Miniflare(convertV4MiniflareOptions({
     compatibilityDate: "2026-08-30", cf: false, log: new Log(LogLevel.WARN),
     workers: [
-      { name: "control-plane", compatibilityFlags: ["rpc"], modules: controlPlaneModules, modulesRoot: root, d1Databases: { DB: "round-trip" }, bindings: { METIS_POLICY_JSON: policy, DEPLOYMENT_VERSION: "full-stack-test" } },
+      { name: "control-plane", compatibilityFlags: ["rpc"], modules: controlPlaneModules, modulesRoot: root, d1Databases: { DB: "round-trip" }, bindings: { METIS_POLICY_JSON: policy, DEPLOYMENT_VERSION: "full-stack-test", REPOSITORY_ADMIN_EMAILS: "tester@from-trees.com" }, serviceBindings: { CODEX_RUNTIME: "repository-fixture" } },
+      { name: "repository-fixture", compatibilityFlags: ["rpc"], d1Databases: { DB: "round-trip" },
+        modules: [{ type: "ESModule", path: "repository-fixture.mjs", contents: `
+          import { WorkerEntrypoint } from "cloudflare:workers";
+          export default class extends WorkerEntrypoint {
+            async repositoryCatalog() {
+              const {results}=await this.env.DB.prepare("SELECT settings_json,version FROM repository_registrations").all();
+              return {
+                credentials:[{id:"github-app",adapter:"github"}],
+                repositories:results.map(row=>({...JSON.parse(row.settings_json),version:row.version,adapter:"github",configured:true})),
+              };
+            }
+            validateRepositoryRegistration() { return {ok:true}; }
+            repositoryCapabilities() { return {configured:false}; }
+          }
+        ` }] },
       { name: "ui", compatibilityFlags: ["rpc"], modules: uiModules, modulesRoot: root, serviceBindings: { CONTROL_PLANE: "control-plane" }, assets: { directory: join(root, "ui-assets"), binding: "ASSETS", run_worker_first: true }, bindings: { ENVIRONMENT: "local", LOCAL_AUTH_ENABLED: "true", LOCAL_AUTH_EMAIL: "tester@from-trees.com", UI_STREAM_INTERVAL_MS: "100", UI_STREAM_LIFETIME_MS: "300" } },
       { name: "unauthorized-ui", compatibilityFlags: ["rpc"], modules: uiModules, modulesRoot: root, serviceBindings: { CONTROL_PLANE: "control-plane" }, assets: { directory: join(root, "ui-assets"), binding: "ASSETS", run_worker_first: true }, bindings: { ENVIRONMENT: "production", LOCAL_AUTH_ENABLED: "false" } },
     ],
@@ -79,14 +94,14 @@ test("D1 observations round-trip through control-plane RPC and the rendered UI",
 
   async function open(state) {
     await seed(db, state);
-    await page.goto("https://ui/");
+    await page.goto("https://localhost/");
   }
   // Route Chromium through the real Miniflare fetcher rather than an HTTP mock.
-  await page.route("https://ui/**", async (route) => {
+  await page.route("https://localhost/**", async (route) => {
     const request = route.request();
     diagnostics.push(`[request] ${request.method()} ${request.url()}`);
     try {
-      const headers = Object.fromEntries(Object.entries(request.headers()).filter(([name]) => ["accept", "content-type", "idempotency-key"].includes(name)));
+      const headers = Object.fromEntries(Object.entries(request.headers()).filter(([name]) => ["accept", "content-type", "idempotency-key"].includes(name) || (name === "origin" && request.method() === "POST")));
       const response = await ui.fetch(request.url(), { method: request.method(), headers, body: request.method() === "GET" ? undefined : request.postDataBuffer() });
       await route.fulfill({ status: response.status, headers: Object.fromEntries(response.headers), body: Buffer.from(await response.arrayBuffer()) });
     } catch (error) {
@@ -121,16 +136,16 @@ test("D1 observations round-trip through control-plane RPC and the rendered UI",
 
   assert.equal(await page.getByRole("button", { name: "Reset budget" }).count(), 0);
 
-  const unauthorized = await unauthorizedUi.fetch("https://ui/");
+  const unauthorized = await unauthorizedUi.fetch("https://localhost/");
   assert.equal(unauthorized.status, 401);
   const binding = (await mf.getBindings("ui")).CONTROL_PLANE;
   const boundary = await binding.pacingOverview("attacker@example.com");
   assert.equal(boundary.status, 401, "authorization must be enforced by control-plane RPC, without shared secrets or CF-Worker headers");
 
   // Native task capture uses the real authenticated UI -> RPC -> D1 boundary.
-  assert.equal((await unauthorizedUi.fetch("https://ui/tasks")).status,401);
+  assert.equal((await unauthorizedUi.fetch("https://localhost/tasks")).status,401);
   assert.equal((await binding.nativeTasks("attacker@example.com","GET","/api/tasks",null)).status,403);
-  await page.goto("https://ui/tasks");
+  await page.goto("https://localhost/tasks");
   await page.getByRole("button",{name:"New task",exact:true}).click();
   await page.getByLabel("Title",{exact:true}).fill("Prepare task context");
   await page.getByLabel("Instructions",{exact:true}).fill("Create a context manifest and verify it.");
@@ -163,7 +178,7 @@ test("D1 observations round-trip through control-plane RPC and the rendered UI",
   await db.prepare("UPDATE native_tasks SET phase='ready' WHERE id=?").bind(parentId).run();
   await db.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor,result_json) VALUES (?,'fixture execution','completed','codex',?)").bind(attemptId,JSON.stringify({threadId:'fixture-codex-thread',containerStopped:true,finalMessage:'Context verified',repository:{binding:'example',canRework:true,publication:{state:'published',receipt:{review:{id:'1',url:'https://github.com/example/project/pull/1'}}}}})).run();
   await db.prepare("INSERT INTO native_task_attempts(id,task_id,requested_by) VALUES (?,?,'tester@from-trees.com')").bind(attemptId,parentId).run();
-  await page.goto(`https://ui/tasks/${parentId}/attempts/${attemptId}`);
+  await page.goto(`https://localhost/tasks/${parentId}/attempts/${attemptId}`);
   await page.getByText('Codex thread: fixture-codex-thread',{exact:true}).waitFor();
   await page.getByText('Saved execution result',{exact:true}).click();
   assert.match(await page.locator('.task-attempt pre').innerText(),/Context verified/);
@@ -178,7 +193,44 @@ test("D1 observations round-trip through control-plane RPC and the rendered UI",
   await page.locator('#rework-error').getByText('Repository binding is not configured',{exact:true}).waitFor();
   await page.locator('#cancel-rework').click();
 
-  await page.goto("https://ui/");
+  assert.equal((await unauthorizedUi.fetch("https://localhost/repositories")).status, 401);
+  const crossOrigin = await ui.fetch("https://localhost/api/repository-registrations", {
+    method:"POST", headers:{origin:"https://localhost:444","content-type":"application/json"}, body:"{}",
+  });
+  assert.equal(crossOrigin.status,403);
+  await page.getByRole("link",{name:"Repositories",exact:true}).click();
+  await page.getByRole("button",{name:"Add repository"}).click();
+  await page.getByRole("dialog",{name:"Add repository"}).waitFor();
+  await page.screenshot({path:join(artifacts,"repository-registration-dialog.png"),fullPage:true});
+  await page.getByLabel("Repository",{exact:true}).fill("example/project");
+  await page.getByLabel("Task alias",{exact:true}).fill("browser-test");
+  await page.getByLabel("Codex Cloud environment URL").fill("https://chatgpt.com/codex/settings/environments/browser-test");
+  const addResponse=page.waitForResponse(response=>response.url().endsWith("/api/repository-registrations")&&response.request().method()==="POST");
+  await page.getByRole("button",{name:"Save repository"}).click();
+  const added=await addResponse;
+  assert.equal(added.status(),201,await added.text());
+  await page.getByRole("list",{name:"Native task repositories"}).getByText("example/project",{exact:true}).waitFor();
+  await page.getByRole("button",{name:"Repository actions for browser-test"}).click();
+  await page.getByRole("menuitem",{name:"Configure"}).click();
+  assert.equal(await page.getByRole("link",{name:"Open environment"}).getAttribute("href"),"https://chatgpt.com/codex/settings/environments/browser-test");
+  await page.getByLabel("Execution timeout (seconds)").fill("120");
+  const saveResponse=page.waitForResponse(response=>response.url().endsWith("/api/repository-registrations")&&response.request().method()==="POST");
+  await page.getByRole("button",{name:"Save repository"}).click();
+  const saved=await saveResponse;
+  assert.equal(saved.status(),200,await saved.text());
+  await page.getByRole("list",{name:"Native task repositories"}).getByText(/120 s/).waitFor();
+  assert.equal((await db.prepare("SELECT version FROM repository_registrations WHERE binding='browser-test'").first()).version,2);
+  await page.screenshot({path:join(artifacts,"repositories-desktop.png"),fullPage:true});
+  await page.setViewportSize({width:390,height:844});
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+  await page.screenshot({path:join(artifacts,"repositories-mobile.png"),fullPage:true});
+  await page.getByRole("button",{name:"Open workspace navigation"}).click();
+  await page.getByRole("link",{name:"Tasks",exact:true}).click();
+  await page.getByRole("button",{name:"New task",exact:true}).click();
+  await page.getByLabel("Repository",{exact:true}).selectOption("browser-test");
+  assert.equal(JSON.parse(await page.getByLabel("Task data (JSON object)").inputValue()).repositoryBinding,"browser-test");
+
+  await page.goto("https://localhost/");
 
   await db.exec("DROP TABLE pacing_window_control");
   await page.reload();

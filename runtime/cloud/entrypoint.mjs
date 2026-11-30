@@ -18,7 +18,7 @@ export class CodexContainer extends Container {
       try {repositoryConfig=await this.env.REPOSITORY_SERVICE?.executionConfig(task.repositoryBinding,task);}
       catch(error){
         const reason=error?.message;
-        if(reason==='artifacts_task_authority_missing'||reason==='artifacts_task_authority_changed')return {state:'blocked',reason,result:{containerStopped:true}};
+        if(['artifacts_task_authority_missing','artifacts_task_authority_changed','repository_task_authority_changed'].includes(reason))return {state:'blocked',reason,result:{containerStopped:true}};
       }
       if(!repositoryConfig)return {state:'blocked',reason:'repository_binding_not_configured'};
     }
@@ -45,11 +45,13 @@ export default class CodexRuntime extends WorkerEntrypoint {
   // This Worker has no public execution endpoint. Only a service binding can
   // invoke the RPC method. A task's UUID selects its own durable container.
   fetch() {return new Response('Not found',{status:404});}
+  repositoryCatalog(){return this.env.REPOSITORY_SERVICE.repositoryCatalog();}
+  validateRepositoryRegistration(settings){return this.env.REPOSITORY_SERVICE.validateRepositoryRegistration(settings);}
   async repositoryCapabilities(binding) {
     try{
       const available=await this.env.REPOSITORY_SERVICE?.capabilities(binding);
       if(!available?.configured)return {configured:false};
-      if(available.repositoryAuthority&&!await this.env.ARTIFACTS_BROKER?.allows(available.repositoryAuthority.source.repository))return {configured:false};
+      if(available.repositoryAuthority?.source.adapter==='artifacts'&&!await this.env.ARTIFACTS_BROKER?.allows(available.repositoryAuthority.source.repository))return {configured:false};
       return available;
     }catch{return {configured:false};}
   }
