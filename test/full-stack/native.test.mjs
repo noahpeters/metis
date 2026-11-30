@@ -88,6 +88,7 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
 
   await page.goto("https://localhost/");
   await page.getByRole("heading", { name: "Operations", exact: true }).waitFor();
+  assert.equal(await page.locator("#workspace [data-theme]").getAttribute("data-theme"),"dark");
   assert.deepEqual(await page.getByRole("region",{name:"Task board"}).getByRole("heading").allTextContents(),
     ["Ready","In progress","Needs human attention","Completed"]);
   assert.equal(await page.getByRole("link", { name: "Operations",exact:true }).getAttribute("aria-current"), "page");
@@ -101,6 +102,7 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   assert.equal((await binding.nativeTasks("attacker@example.com","GET","/api/tasks",null)).status,403);
   await page.getByRole("link",{name:"Tasks",exact:true}).click();
   assert.equal(await page.getByRole("link",{name:"Tasks",exact:true}).getAttribute("aria-current"),"page");
+  assert.equal(await page.locator("#workspace [data-theme]").getAttribute("data-theme"),"dark");
   await page.getByRole("button",{name:"New task",exact:true}).click();
   await page.getByLabel("Title",{exact:true}).fill("Prepare task context");
   await page.getByRole("textbox",{name:"Instructions",exact:true}).fill("Create a context manifest and verify it.");
@@ -174,6 +176,7 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   assert.equal(crossOrigin.status,403);
   await page.getByRole("link",{name:"Repositories",exact:true}).click();
   assert.equal(await page.getByRole("heading",{name:"GitHub issue intake"}).count(),0);
+  assert.equal(await page.locator("#workspace [data-theme]").getAttribute("data-theme"),"dark");
   await page.getByRole("button",{name:"Add repository"}).click();
   await page.getByRole("dialog",{name:"Add repository"}).waitFor();
   await page.screenshot({path:join(artifacts,"repository-registration-dialog.png"),fullPage:true});
@@ -232,6 +235,7 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   assert.equal(await card.innerText(),"Prepare task context\nexample");
   await card.click();
   const drawer = page.getByRole("dialog",{name:"Prepare task context"});
+  assert.equal(await drawer.evaluate(node=>getComputedStyle(node).colorScheme),"dark");
   await drawer.getByRole("heading",{name:"Task details",exact:true}).waitFor();
   await drawer.getByRole("link",{name:"Open submitted change"}).waitFor();
   assert.equal(new URL(page.url()).pathname,"/");
