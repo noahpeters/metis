@@ -103,7 +103,7 @@ try {
   assert.equal(await page.evaluate(()=>window.injected),undefined);
   progressRevision=2;
   await page.getByText('Test suite progress 2 <script>window.injected=true</script>',{exact:true}).waitFor({timeout:10000});
-  assert.equal(await page.locator('details[data-progress]').getAttribute('open'),'');
+  assert.equal(await page.locator('details').filter({hasText:'Command timeline and diagnostic output'}).getAttribute('open'),'');
   await page.screenshot({path:join(root,'output/playwright/metis-live-task.png'),fullPage:true});
   await page.setViewportSize({width:390,height:844});
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);

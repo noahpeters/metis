@@ -1,31 +1,19 @@
 import { useEffect, useState } from 'react';
-import { createRoot } from 'react-dom/client';
 import * as stylex from '@stylexjs/stylex';
 import {
-  Button, Dialog, List, Panel, Section, Select, Status, TextArea, TextInput,
-  ThemeProvider, WorkspaceHeader, WorkspaceLayout, gap, layout,
+  Button, Dialog, Panel, Section, Select, Status, TextArea, TextInput,
+  WorkspaceHeader, gap, layout,
 } from '@from-trees/ui';
-import { color, space } from '@from-trees/ui/tokens.stylex';
+import { space } from '@from-trees/ui/tokens.stylex';
+import { InventoryTable, styles as workspace, Workspace } from './workspace.jsx';
 
 const styles = stylex.create({
-  shell: { position: 'fixed', inset: 0, display: 'flex', flexDirection: 'column', backgroundColor: color.canvas },
   columns: {
     display: 'grid',
     gridTemplateColumns: { default: 'repeat(2, minmax(0, 1fr))', '@media (max-width: 600px)': '1fr' },
     gap: space.lg,
   },
-  actions: { justifyContent: 'flex-end' },
-  link: { color: color.accent, overflowWrap: 'anywhere' },
 });
-
-const navigation = [{
-  id: 'workspace', label: 'Workspace', href: '/',
-  items: [
-    { id: 'operations', label: 'Operations', href: '/' },
-    { id: 'tasks', label: 'Tasks', href: '/tasks' },
-    { id: 'repositories', label: 'Repositories', href: '/repositories' },
-  ],
-}];
 
 const emptySettings = {
   binding: '', repository: '', ref: 'main', executionTimeoutMs: 90000,
@@ -115,7 +103,7 @@ function RepositoryDialog({ selection, credentials, canManage, onClose, onSaved 
       </div>
       <TextInput label="Codex Cloud environment URL" {...field('codexEnvironment')} type="url" maxLength={300}
         readOnly={readOnly} help="Reference for GitHub issue dispatch. Native tasks use the hosted Métis runner." />
-      {initial.codexEnvironment && <a href={initial.codexEnvironment} {...stylex.props(styles.link)}>Open environment</a>}
+      {initial.codexEnvironment && <a href={initial.codexEnvironment} {...stylex.props(workspace.link)}>Open environment</a>}
       <Section title="Checks and deployment tracking" collapsible>
         <div {...stylex.props(layout.stack, gap.md)}>
           <TextArea label="Required check names" {...field('requiredChecks')} rows={2} placeholder="One name per line" readOnly={readOnly} />
@@ -123,7 +111,7 @@ function RepositoryDialog({ selection, credentials, canManage, onClose, onSaved 
         </div>
       </Section>
       {error && <Status tone="danger">{error}</Status>}
-      <div {...stylex.props(layout.row, gap.sm, styles.actions)}>
+      <div {...stylex.props(layout.row, gap.sm, workspace.end)}>
         <Button onPress={onClose} isDisabled={busy}>{readOnly ? 'Close' : 'Cancel'}</Button>
         {!readOnly && <Button type="submit" variant="primary" busy={busy}>Save repository</Button>}
       </div>
@@ -131,7 +119,9 @@ function RepositoryDialog({ selection, credentials, canManage, onClose, onSaved 
   </Dialog>;
 }
 
-function RepositoryAdministration() {
+const issueColumns = [{ id: 'repository', label: 'Repository', kind: 'text', fillWidth: true, sortable: true, value: row => row }];
+
+export function Repositories() {
   const [data, setData] = useState(null);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
@@ -149,59 +139,37 @@ function RepositoryAdministration() {
 
   useEffect(() => { void refresh(); }, []);
   const canAdd = data?.canManage && data.credentials.length > 0;
-  const items = (data?.repositories ?? []).map(row => ({
-    id: row.binding,
-    title: row.repository,
-    metadata: [row.binding, row.ref, row.configured ? 'Configured' : 'Setup required',
-      credentialLabel(row.credentialBinding, data.credentials), row.executionTimeoutMs / 1000 + ' s'].join(' · '),
-    actionLabel: 'Repository actions for ' + row.binding,
-    actions: [{
-      id: 'configure', label: data.canManage ? 'Configure' : 'View configuration',
-      icon: 'settings', onAction: () => setDialog({ selection: row }),
-    }],
-  }));
+  const columns = [
+    { id: 'repository', label: 'Repository', kind: 'text', fillWidth: true, sortable: true, value: row => row.repository, metadata: row => row.binding },
+    { id: 'branch', label: 'Branch', kind: 'text', sortable: true, value: row => row.ref },
+    { id: 'status', label: 'Status', kind: 'status', sortable: true, value: row => row.configured
+      ? { label: 'Configured', tone: 'success' } : { label: 'Setup required', tone: 'warning' } },
+    { id: 'credential', label: 'Credential binding', kind: 'text', sortable: true, value: row => credentialLabel(row.credentialBinding, data.credentials) },
+    { id: 'timeout', label: 'Timeout (s)', kind: 'number', sortable: true, value: row => row.executionTimeoutMs / 1000 },
+  ];
 
-  return <ThemeProvider>
-    <div {...stylex.props(styles.shell)}>
-      <WorkspaceLayout title="Métis" groups={navigation} activeId="repositories">
-        <main {...stylex.props(layout.stack, gap.xl)}>
-          <WorkspaceHeader title="Repositories" label="Repository administration" level={1}
-            primary={canAdd ? { id: 'add', label: 'Add repository', onAction: () => setDialog({ selection: null }) } : undefined} />
-          {error
-            ? <Status tone="danger">{error} <Button onPress={() => refresh()}>Retry</Button></Status>
-            : notice && <Status tone="success">{notice}</Status>}
-          {!data && !error && <Status>Loading repositories…</Status>}
-          {data && <>
-            {!data.canManage && <Status>Repository administrators can add or edit registrations.</Status>}
-            {data.canManage && !canAdd && <Status tone="warning">No credential bindings are available. Enroll a credential before adding a repository.</Status>}
-            <Panel title="Native task repositories">
-              <List label="Native task repositories" items={items} emptyMessage="No native task repositories are registered." />
-            </Panel>
-            {!!data.issueTargets?.length && <Panel title="GitHub issue intake">
-              <List label="GitHub issue intake" items={data.issueTargets.map(repository => ({ id: repository, title: repository, metadata: 'Issues and Projects scheduler' }))} />
-            </Panel>}
-          </>}
-        </main>
-        {dialog && <RepositoryDialog selection={dialog.selection} credentials={data.credentials} canManage={data.canManage}
-          onClose={() => setDialog(null)} onSaved={binding => {
-            setDialog(null);
-            void refresh('Saved ' + binding + '.');
-          }} />}
-      </WorkspaceLayout>
-    </div>
-  </ThemeProvider>;
-}
-
-const administration = document.querySelector('#repository-administration');
-if (administration) createRoot(administration).render(<RepositoryAdministration />);
-
-export function createTaskRepositoryPicker(container) {
-  const root = createRoot(container);
-  return ({ binding, choices, onChange, error }) => root.render(<ThemeProvider>
-    <Select label="Repository" id="task-repository" value={binding} onChange={event => onChange(event.target.value)} error={error}>
-      <option value="">Standalone task</option>
-      {choices.map(row => <option key={row.binding} value={row.binding}>{row.repository} · {row.binding}</option>)}
-      {binding && !choices.some(row => row.binding === binding) && <option value={binding}>{binding}</option>}
-    </Select>
-  </ThemeProvider>);
+  return <Workspace page="repositories">
+    <WorkspaceHeader title="Repositories" label="Repository administration" level={1} />
+    {notice && <Status tone="success">{notice}</Status>}
+    {data && !data.canManage && <Status>Repository administrators can add or edit registrations.</Status>}
+    {data?.canManage && !canAdd && <Status tone="warning">No credential bindings are available. Enroll a credential before adding a repository.</Status>}
+    <Panel title="Native task repositories">
+      <InventoryTable label="Native task repositories" columns={columns} rows={data?.repositories} error={error || undefined}
+        onRetry={() => refresh()} getRowId={row => row.binding} getRowLabel={row => 'Repository ' + row.binding}
+        primaryAction={canAdd ? { id: 'add', label: 'Add repository', onAction: () => setDialog({ selection: null }) } : undefined}
+        rowActions={row => [{
+          id: 'configure', label: data.canManage ? 'Configure' : 'View configuration',
+          icon: 'settings', onAction: () => setDialog({ selection: row }),
+        }]} />
+    </Panel>
+    {!!data?.issueTargets.length && <Panel title="GitHub issue intake">
+      <InventoryTable label="GitHub issue intake" columns={issueColumns} rows={[...new Set(data.issueTargets)]}
+        getRowId={row => row} getRowLabel={row => row} />
+    </Panel>}
+    {dialog && <RepositoryDialog selection={dialog.selection} credentials={data.credentials} canManage={data.canManage}
+      onClose={() => setDialog(null)} onSaved={binding => {
+        setDialog(null);
+        void refresh('Saved ' + binding + '.');
+      }} />}
+  </Workspace>;
 }
