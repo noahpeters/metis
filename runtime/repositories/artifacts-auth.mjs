@@ -26,8 +26,10 @@ export function createArtifactsInbox(key,{remote,scope}) {
       grant=undefined;
       const result=await request('issue');
       if(result.kind!=='granted')throw new AdapterError(result.kind==='denied'?'artifacts_repository_access_denied':'artifacts_credential_broker_unavailable');
+      // The native provider owns the token format. Accept opaque HTTP-safe
+      // values while checking their bound remote, scope and expiry separately.
       check(result.remote===remote&&result.scope===scope&&Number.isSafeInteger(result.expiresAt)&&result.expiresAt>Date.now()&&
-        typeof result.token==='string'&&/^art_v1_[A-Za-z0-9]+\?expires=[0-9]+$/.test(result.token),'artifacts_credential_invalid');
+        typeof result.token==='string'&&result.token.length>0&&result.token.length<=4096&&!/[^!-~]/.test(result.token),'artifacts_credential_invalid');
       grant=result;
       return 'Bearer '+grant.token;
     },

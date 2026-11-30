@@ -12,7 +12,7 @@ import {sha256} from '../runtime/repositories/store.mjs';
 
 const remote='https://'+'f'.repeat(32)+'.artifacts.cloudflare.net/git/default/synthetic.git';
 const request=()=>({taskId:crypto.randomUUID(),repository:'default/synthetic',deadline:Date.now()+120_000});
-const grant=(index,ttl=60_000)=>({kind:'granted',remote,scope:'read',token:'art_v1_synthetic'+index+'?expires=1234567890',expiresAt:Date.now()+ttl});
+const grant=(index,ttl=60_000)=>({kind:'granted',remote,scope:'read',token:'opaque.synthetic'+index+'.version_2~proof',expiresAt:Date.now()+ttl});
 function connect() {
   const calls=[],binding=request();
   let inbox;
@@ -38,14 +38,16 @@ test('private delivery rejects other callers and wrong scope, and replaces a gra
   const wrongScope=inbox.authorization();
   assert.equal(inbox.message('GET','different-delivery-key'),null);
   await assert.rejects(wrongScope,{code:'artifacts_credential_invalid'});
+  broker.issue=async identity=>({...await issue(identity),token:'synthetic-token\r\nInjected: value'});
+  await assert.rejects(inbox.authorization(),{code:'artifacts_credential_invalid'});
   broker.issue=async identity=>({...await issue(identity),expiresAt:Date.now()+8000});
   const soon=await inbox.authorization();
   broker.issue=issue;
   assert.notEqual(await inbox.authorization(),soon);
-  assert.equal(await inbox.authorization(),'Bearer '+grant(3).token);
+  assert.equal(await inbox.authorization(),'Bearer '+grant(4).token);
   await inbox.close();
   await assert.rejects(inbox.authorization(),{code:'artifacts_credential_session_closed'});
-  assert.deepEqual(calls,['issue','issue','issue','close']);
+  assert.deepEqual(calls,['issue','issue','issue','issue','close']);
 });
 
 test('Artifacts runner stages direct Git privately, retries rejected auth and captures with the grant revoked',async t=>{
@@ -70,11 +72,11 @@ const {appendFileSync}=require('node:fs');
 const {spawnSync}=require('node:child_process');
 const remote=${JSON.stringify(remote)}, args=process.argv.slice(2), access=args.includes(remote);
 const key='http.'+remote+'.extraHeader';
-const hasToken=Object.values(process.env).some(value=>value.startsWith('Authorization: Bearer art_v1_'));
+const hasToken=Object.values(process.env).some(value=>value.startsWith('Authorization: Bearer opaque.synthetic'));
 if(access){
   if(process.env.GIT_CONFIG_KEY_3!==key||!hasToken||process.env.GIT_CONFIG_VALUE_2!=='false')process.exit(93);
   appendFileSync(${JSON.stringify(log)},'remote\\n');
-  if(process.env.GIT_CONFIG_VALUE_3.includes('synthetic1?')){
+  if(process.env.GIT_CONFIG_VALUE_3.includes('synthetic1.')){
     process.stderr.write('The requested URL returned error: 401');
     process.exit(128);
   }
@@ -117,7 +119,7 @@ process.exit(result.status??1);
   const saved=records.get('execution:'+task.taskId);
   assert.equal(saved.intent.changeSet.changes[0].path,'README.md');
   assert.equal(receipt.result.repository.publication.state,'blocked');
-  assert.equal(JSON.stringify([...records.values()]).includes('art_v1_'),false);
+  assert.equal(JSON.stringify([...records.values()]).includes('opaque.synthetic'),false);
 });
 
 test('supervisor revokes pending Artifacts credentials when the container stops before checkout finishes',async()=>{
