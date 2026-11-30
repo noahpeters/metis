@@ -4,6 +4,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { Miniflare, Log, LogLevel, convertV4MiniflareOptions } from "miniflare";
 import { chromium } from "playwright";
+import { build } from "esbuild";
 
 const root = new URL("../..", import.meta.url).pathname;
 const artifacts = join(root, "output", "full-stack");
@@ -33,11 +34,14 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   // concise programmatic v4 options for this isolated test and convert them
   // explicitly rather than relying on the removed implicit conversion.
   const controlPlaneModules = await modulesFor("src/control-plane-entrypoint.mjs");
-  const uiModules = await modulesFor("src/ui/worker.mjs");
+  const { outputFiles } = await build({
+    entryPoints: [join(root, "src/ui/worker.mjs")], bundle: true, format: "esm", write: false,
+  });
+  const uiModules = [{ type: "ESModule", path: "ui-worker.mjs", contents: outputFiles[0].text }];
   const mf = new Miniflare(convertV4MiniflareOptions({
     compatibilityDate: "2026-08-30", cf: false, log: new Log(LogLevel.WARN),
     workers: [
-      { name: "control-plane", compatibilityFlags: ["rpc"], modules: controlPlaneModules, modulesRoot: root, d1Databases: { DB: "round-trip" }, bindings: { STANDALONE_CODEX_ENABLED: "true", NATIVE_CODEX_CAPACITY: "3", REPOSITORY_ADMIN_EMAILS: "tester@from-trees.com", METIS_CHATGPT_OPERATOR_EMAIL: "tester@from-trees.com", METIS_CHATGPT_TOKEN: "f".repeat(64) }, serviceBindings: { CODEX_RUNTIME: "repository-fixture" } },
+      { name: "control-plane", compatibilityFlags: ["rpc"], modules: controlPlaneModules, modulesRoot: root, d1Databases: { DB: "round-trip" }, bindings: { STANDALONE_CODEX_ENABLED: "true", NATIVE_CODEX_CAPACITY: "3", REPOSITORY_ADMIN_EMAILS: "tester@from-trees.com" }, serviceBindings: { CODEX_RUNTIME: "repository-fixture" } },
       { name: "repository-fixture", compatibilityFlags: ["rpc"], d1Databases: { DB: "round-trip" },
         modules: [{ type: "ESModule", path: "repository-fixture.mjs", contents: `
           import { WorkerEntrypoint } from "cloudflare:workers";
@@ -66,16 +70,17 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   const db = await mf.getD1Database("DB", "control-plane");
   await migrate(db);
   const mcp = await mf.getWorker("control-plane");
-  const chatRequest = (method, params, token = "f".repeat(64)) => mcp.fetch("https://test.invalid/v1/chatgpt/mcp", {
-    method: "POST", headers: { authorization: "Bearer " + token, "content-type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-  });
-  assert.equal((await chatRequest("tools/list", null, "invalid")).status, 401);
+  const nativeMcpUi = await mf.getWorker("ui");
+  assert.equal((await nativeMcpUi.fetch("https://metis-mcp.from-trees.com/mcp", { method: "POST" })).status, 401);
+  assert.equal((await nativeMcpUi.fetch("https://metis-mcp.from-trees.com/tasks")).status, 404);
+  assert.equal((await mcp.chatgptMcp("outside@example.com", { jsonrpc: "2.0", id: 1, method: "tools/list" })).status, 401);
   const chatTaskId = crypto.randomUUID();
-  const chatCreated = await chatRequest("tools/call", { name: "create_task", arguments: {
-    title: "Synthetic ChatGPT task", instructions: "Check ready capture.", initial_state: "ready", request_id: chatTaskId,
-  } });
-  const chatResult = (await chatCreated.json()).result.structuredContent;
+  const chatCreated = await mcp.chatgptMcp("tester@from-trees.com", {
+    jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "create_task", arguments: {
+      title: "Synthetic ChatGPT task", instructions: "Check ready capture.", initial_state: "ready", request_id: chatTaskId,
+    } },
+  });
+  const chatResult = JSON.parse(chatCreated.body).result.structuredContent;
   assert.equal(chatResult.phase, "ready");
   assert.equal(chatResult.id, chatTaskId);
   assert.equal((await db.prepare("SELECT COUNT(*) AS count FROM native_task_attempts WHERE task_id=?").bind(chatTaskId).first()).count, 0);

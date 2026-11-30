@@ -4,6 +4,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {readFileSync} from 'node:fs';
 import {nativeTasksForIdentity,flushNativeOutbox} from '../src/native-tasks.mjs';
 import worker from '../src/index.mjs';
+import {chatgptMcp} from '../src/chatgpt-mcp.mjs';
 import {proxyApi} from '../src/ui/api.mjs';
 function fixture(t){
   const sql=new DatabaseSync(':memory:');t.after(()=>sql.close());
@@ -262,17 +263,12 @@ test('Operations tracks only active tasks and published reviews until exact depl
 
 test('ChatGPT MCP exposes the operator workflows and keeps Ready separate from execution',async t=>{
   const f=fixture(t);
-  Object.assign(f.env,{METIS_CHATGPT_TOKEN:'a'.repeat(64),METIS_CHATGPT_OPERATOR_EMAIL:'tester@from-trees.com'});
-  async function rpc(method,params,headers={}){
-    return worker.fetch(new Request('https://metis.test/v1/chatgpt/mcp',{
-      method:'POST',
-      headers:{authorization:'Bearer '+f.env.METIS_CHATGPT_TOKEN,'content-type':'application/json',...headers},
-      body:JSON.stringify({jsonrpc:'2.0',id:4,method,params}),
-    }),f.env);
-  }
-  async function call(name,args){return (await (await rpc('tools/call',{name,arguments:args})).json());}
-  assert.equal((await rpc('tools/list',null,{authorization:'Bearer '+'b'.repeat(64)})).status,401);
-  assert.equal((await rpc('tools/list',null,{'content-type':'text/plain'})).status,415);
+  const rpc=(method,params,email='tester@from-trees.com')=>chatgptMcp(email,{jsonrpc:'2.0',id:4,method,params},f.env);
+  const call=async(name,args)=>(await rpc('tools/call',{name,arguments:args})).json();
+  assert.equal((await rpc('tools/list',null,'outside@example.com')).status,401);
+  assert.equal((await worker.fetch(new Request('https://metis.test/v1/chatgpt/mcp',{method:'POST'}),f.env)).status,404);
+  assert.equal((await (await rpc('initialize',{protocolVersion:'2025-06-18'})).json()).result.protocolVersion,'2025-06-18');
+  assert.equal((await (await rpc('server/discover')).json()).result.supportedVersions[0],'2026-07-28');
   const {result:{tools}}=await (await rpc('tools/list')).json();
   assert.equal(tools.length,18);
   assert.equal(tools.find(tool=>tool.name==='get_execution_attempt').annotations.readOnlyHint,true);

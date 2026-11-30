@@ -1,5 +1,6 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import worker from './index.mjs';
+import { chatgptMcp } from './chatgpt-mcp.mjs';
 import { nativeTasksForIdentity } from './native-tasks.mjs';
 import { repositoryAdministration } from './repository-admin.mjs';
 import { emailAllowed } from './ui/auth.mjs';
@@ -19,6 +20,10 @@ export default class MetisControlPlane extends WorkerEntrypoint {
 
   async nativeTasks(email, method, path, body, repositoryBinding) {
     return rpcResult(await nativeTasksForIdentity(email, method, path, body, this.env, repositoryBinding));
+  }
+
+  async chatgptMcp(email, message) {
+    return rpcResult(await chatgptMcp(email, message, this.env));
   }
 
   async uiStatus(email) {

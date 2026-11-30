@@ -3,11 +3,9 @@ import { repositoryAdministration } from './repository-admin.mjs';
 import { bindingPattern } from './repository-registration.mjs';
 import { emailAllowed } from './ui/auth.mjs';
 
-export const chatgptMcpPath = '/v1/chatgpt/mcp';
 const metisOrigin = 'https://metis.from-trees.com';
 const protocolVersion = '2026-07-28';
-const maxRequestBytes = 40_000;
-const encoder = new TextEncoder();
+const legacyVersions = ['2025-11-25', '2025-06-18', '2025-03-26'];
 const object = value => !!value && typeof value === 'object' && !Array.isArray(value);
 const uuid = { type: 'string', pattern: '^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$' };
 const text = maxLength => ({ type: 'string', minLength: 1, maxLength });
@@ -172,48 +170,24 @@ function fail(message, status) {
   return Response.json({ error: { message } }, { status, headers: { 'cache-control': 'no-store' } });
 }
 
-async function authorized(token, candidate) {
-  if (!/^[A-Za-z0-9_-]{43,128}$/.test(token ?? '') || !/^Bearer [A-Za-z0-9_-]{43,128}$/.test(candidate ?? '')) return false;
-  const key = secret => crypto.subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
-  const challenge = encoder.encode('metis-chatgpt-mcp');
-  const proof = await crypto.subtle.sign('HMAC', await key(candidate.slice(7)), challenge);
-  return crypto.subtle.verify('HMAC', await key(token), proof, challenge);
-}
-
-async function readJson(request) {
-  const reader = request.body?.getReader();
-  if (!reader) throw Error('A JSON body is required.');
-  let bytes = 0;
-  let body = '';
-  const decoder = new TextDecoder('utf-8', { fatal: true });
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) return JSON.parse(body + decoder.decode());
-    bytes += value.byteLength;
-    if (bytes > maxRequestBytes) {
-      await reader.cancel();
-      throw Error('Request too large.');
-    }
-    body += decoder.decode(value, { stream: true });
-  }
-}
-
-export async function chatgptMcp(request, env) {
-  const email = env.METIS_CHATGPT_OPERATOR_EMAIL?.trim().toLowerCase();
-  if (!emailAllowed(email) || !await authorized(env.METIS_CHATGPT_TOKEN, request.headers.get('authorization'))) {
-    return fail('Unauthorized.', 401);
-  }
-  if (request.headers.get('content-type')?.split(';')[0] !== 'application/json') return fail('Expected application/json.', 415);
-
-  let message;
-  try { message = await readJson(request); }
-  catch { return rpc(null, { error: { code: -32700, message: 'Invalid or oversized JSON request.' } }); }
+export async function chatgptMcp(email, message, env) {
+  if (!emailAllowed(email)) return fail('A verified From Trees identity is required.', 401);
+  email = email.trim().toLowerCase();
   if (!object(message) || message.jsonrpc !== '2.0' || typeof message.method !== 'string') {
     return rpc(null, { error: { code: -32600, message: 'Invalid JSON-RPC request.' } });
   }
   const { id, method, params } = message;
   if (id === undefined) return new Response(null, { status: 202 });
-  if (method === 'server/discover') return rpc(id, { result: { supportedVersions: [protocolVersion], capabilities: { tools: {} } } });
+  if (!['string', 'number'].includes(typeof id)) return rpc(null, { error: { code: -32600, message: 'Invalid request ID.' } });
+  const serverInfo = { name: 'metis', title: 'Métis', version: '1.0.0' };
+  if (method === 'server/discover') return rpc(id, { result: { supportedVersions: [protocolVersion, ...legacyVersions], capabilities: { tools: {} }, serverInfo } });
+  if (method === 'initialize') {
+    const requested = params?.protocolVersion;
+    return rpc(id, { result: {
+      protocolVersion: legacyVersions.includes(requested) ? requested : legacyVersions[0], capabilities: { tools: {} }, serverInfo,
+    } });
+  }
+  if (method === 'ping') return rpc(id, { result: {} });
   if (method === 'tools/list') return rpc(id, { result: { tools: Array.from(tools.values(), tool => tool.descriptor) } });
   if (method !== 'tools/call' || !tools.has(params?.name)) return rpc(id, { error: { code: -32601, message: 'Unknown method or tool.' } });
 
