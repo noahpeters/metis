@@ -24,8 +24,9 @@ export function startArtifactsDelivery(container,{broker,request}) {
     else {
       try{result=await broker.issue(request);}catch{result={kind:'unavailable'};}
     }
-    await container.containerFetch(new Request(path,{method:'POST',signal:AbortSignal.timeout(3000),
+    const acknowledgement=await container.containerFetch(new Request(path,{method:'POST',signal:AbortSignal.timeout(3000),
       headers:{...headers,'content-type':'application/json'},body:JSON.stringify({id,result})}));
+    if(operation==='close'&&result.kind==='closed'&&acknowledgement.ok)clearInterval(timer);
   }
   const timer=setInterval(()=>{
     if(!pending&&!stopped)pending=exchange().catch(()=>{}).finally(()=>{pending=null;});

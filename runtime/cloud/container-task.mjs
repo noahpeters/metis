@@ -29,7 +29,7 @@ export async function stopContainerAndConfirm(container,{delay=ms=>new Promise(r
 }
 export async function executeContainerTask(container,task,auth,repositoryConfig,{broker,grant,artifacts}={}) {
   let phase='startup';let receipt;let finalCredential;let lastSequence=0;
-  let pollTimer,pendingUpdate,delivery;
+  let pollTimer,pendingUpdate,delivery,artifactsRevocation;
   const sendCheckpoint=async()=>{
     const reply=await container.containerFetch(new Request('http://container/credential-update',{signal:AbortSignal.timeout(5000)}));
     if(reply.status!==200)return;
@@ -59,7 +59,7 @@ export async function executeContainerTask(container,task,auth,repositoryConfig,
   finally {
     if(pollTimer)clearInterval(pollTimer);
     await pendingUpdate;
-    if(delivery)await delivery.finish();
+    if(delivery)artifactsRevocation=(await delivery.finish()).kind==='closed'?'confirmed':'pending';
   }
   receipt??={state:'blocked',reason:'container_receipt_missing'};
   try {
@@ -77,6 +77,10 @@ export async function executeContainerTask(container,task,auth,repositoryConfig,
     }
   } catch(error) {
     if(receipt?.state==='completed')receipt={state:'blocked',reason:`container_shutdown_${category(error)}`};
+  }
+  if(artifactsRevocation){
+    receipt.result??={};
+    receipt.result.artifactsCredentialRevocation=artifactsRevocation;
   }
   return receipt;
 }

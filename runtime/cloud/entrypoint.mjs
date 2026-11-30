@@ -27,7 +27,7 @@ export class CodexContainer extends Container {
     this.inFlight=executeOnce(this.ctx.storage,task,async()=>{
       if(task.executionId)return executeContainerTask(this,task,'',repositoryConfig);
       const artifactsBroker=this.env.ARTIFACTS_BROKER;
-      if(repositoryConfig?.artifactsCredential&&!artifactsBroker)return {state:'blocked',reason:'artifacts_credential_broker_unconfigured'};
+      if(repositoryConfig?.artifactsCredential&&!artifactsBroker)return {state:'blocked',reason:'artifacts_credential_broker_unconfigured',result:{containerStopped:true}};
       let grant;
       try {grant=await broker.waitForCredential(task.taskId);}catch{return {state:'blocked',reason:'credential_broker_unavailable'};}
       if(grant.kind!=='granted')return {state:'blocked',reason:grant.kind==='validation_failed'?'credential_validation_failed':'credential_reauthorization_required'};

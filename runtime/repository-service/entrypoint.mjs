@@ -36,10 +36,7 @@ export class RepositoryPublisher extends Container {
       if(artifacts)delivery=startArtifactsDelivery(this,artifacts);
       const response=await this.containerFetch(new Request('http://container/publish',{method:'POST',headers:{'content-type':'application/json',...delivery?.headers},body:JSON.stringify(command),signal:AbortSignal.timeout(240000)}));phase='response';result=response.ok?await response.json():{ok:false,reason:'publisher_http_failure'};
     }catch{result={ok:false,reason:'publisher_'+phase+'_unavailable'};}
-    if(delivery){
-      const cleanup=await delivery.finish();
-      if(cleanup.kind!=='closed'&&!result?.ok)result??={ok:false,reason:'artifacts_credential_revocation_pending'};
-    }
+    if(delivery)await delivery.finish();
     try{await stopContainerAndConfirm(this);}catch{result={ok:false,reason:'publisher_shutdown_unconfirmed'};}
     this.busy=false;return result;
   }
