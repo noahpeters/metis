@@ -17,17 +17,17 @@ const styles = stylex.create({
 
 const emptySettings = {
   binding: '', repository: '', ref: 'main', executionTimeoutMs: 90000,
-  codexEnvironment: '', requiredChecks: [], requiredDeploymentWorkflows: [], version: 0,
+  requiredChecks: [], requiredDeploymentWorkflows: [], version: 0,
 };
 
-async function requestRegistrations(body) {
-  const response = await fetch('/api/repository-registrations', body === undefined ? undefined : {
+async function requestRegistrations(body, path = '/api/repository-registrations', signal) {
+  const response = await fetch(path, body === undefined ? undefined : {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body),
+    body: JSON.stringify(body), signal,
   });
   const result = await response.json();
-  if (!response.ok) throw Error(result.error?.message ?? 'Repository request failed.');
+  if (!response.ok) throw Object.assign(Error(result.error?.message ?? result.message ?? 'Repository request failed.'), { setupUrl: result.setupUrl });
   return result;
 }
 
@@ -38,6 +38,19 @@ function credentialLabel(id, choices) {
   return provider + ' · ' + id.slice(10);
 }
 
+function parseNames(text) {
+  return [...new Set(text.split('\n').map(line => line.trim()).filter(Boolean))];
+}
+
+function TrackingSelect({ label, options = [], value, onChange, disabled, help }) {
+  const names = [...new Set([...options, ...value])].sort((a,b) => a.localeCompare(b));
+  return <Select label={label} value={value} multiple size={Math.min(6,Math.max(2,names.length))}
+    disabled={disabled} help={help}
+    onChange={event => onChange(Array.from(event.target.selectedOptions, option => option.value))}>
+    {names.map(name => <option key={name} value={name}>{name}</option>)}
+  </Select>;
+}
+
 function RepositoryDialog({ selection, credentials, canManage, onClose, onSaved }) {
   const existing = !!selection;
   const readOnly = existing && !canManage;
@@ -45,10 +58,13 @@ function RepositoryDialog({ selection, credentials, canManage, onClose, onSaved 
   const [data, setData] = useState(() => ({
     ...initial,
     executionSeconds: initial.executionTimeoutMs / 1000,
-    requiredChecks: (initial.requiredChecks ?? []).join('\n'),
-    requiredDeploymentWorkflows: (initial.requiredDeploymentWorkflows ?? []).join('\n'),
+    requiredChecks: initial.requiredChecks ?? [],
+    requiredDeploymentWorkflows: initial.requiredDeploymentWorkflows ?? [],
   }));
-  const [error, setError] = useState('');
+  const [error, setError] = useState(null);
+  const [tracking, setTracking] = useState(null);
+  const [loadingOptions, setLoadingOptions] = useState(false);
+  const [lookup, setLookup] = useState(0);
   const [busy, setBusy] = useState(false);
   const credential = credentials.find(choice => choice.id === data.credentialBinding);
   const repository = existing ? data.repository : credential?.repository ?? data.repository;
@@ -58,13 +74,37 @@ function RepositoryDialog({ selection, credentials, canManage, onClose, onSaved 
     const value = event.target.value;
     setData(current => ({ ...current, [key]: value }));
   } });
-  const lines = value => value.split('\n').map(line => line.trim()).filter(Boolean);
+  const isGithub = (credential?.adapter ?? initial.adapter) === 'github';
+  const updateNames = (key, value) => setData(current => ({ ...current, [key]: value }));
+
+  useEffect(() => {
+    setTracking(null);
+    setError(null);
+    if (!isGithub || readOnly || !/^[\w.-]+\/[\w.-]+$/.test(repository.trim()) || !ref.trim()) {
+      setLoadingOptions(false);
+      return;
+    }
+    setLoadingOptions(true);
+    const request = new AbortController();
+    const timer = setTimeout(async () => {
+      try {
+        const result = await requestRegistrations({ repository: repository.trim(), ref: ref.trim(),
+          credentialBinding: data.credentialBinding }, '/api/repository-options', request.signal);
+        if (!request.signal.aborted) setTracking(result);
+      } catch (failure) {
+        if (!request.signal.aborted) setTracking({ error: failure.message, setupUrl: failure.setupUrl });
+      } finally {
+        if (!request.signal.aborted) setLoadingOptions(false);
+      }
+    }, 450);
+    return () => { clearTimeout(timer); request.abort(); };
+  }, [repository, ref, data.credentialBinding, isGithub, readOnly, lookup]);
 
   async function save(event) {
     event.preventDefault();
     if (busy || readOnly) return;
     setBusy(true);
-    setError('');
+    setError(null);
     try {
       const result = await requestRegistrations({
         binding: data.binding.trim(),
@@ -72,14 +112,13 @@ function RepositoryDialog({ selection, credentials, canManage, onClose, onSaved 
         credentialBinding: data.credentialBinding,
         ref: ref.trim(),
         executionTimeoutMs: Number(data.executionSeconds) * 1000,
-        codexEnvironment: data.codexEnvironment.trim(),
-        requiredChecks: lines(data.requiredChecks),
-        requiredDeploymentWorkflows: lines(data.requiredDeploymentWorkflows),
+        requiredChecks: data.requiredChecks,
+        requiredDeploymentWorkflows: data.requiredDeploymentWorkflows,
         version: data.version,
       });
       onSaved(result.binding);
     } catch (failure) {
-      setError(failure.message);
+      setError(failure);
       setBusy(false);
     }
   }
@@ -101,16 +140,35 @@ function RepositoryDialog({ selection, credentials, canManage, onClose, onSaved 
         <TextInput label="Execution timeout (seconds)" {...field('executionSeconds')}
           type="number" min={1} max={600} required readOnly={readOnly} />
       </div>
-      <TextInput label="Codex Cloud environment URL" {...field('codexEnvironment')} type="url" maxLength={300}
-        readOnly={readOnly} help="Optional reference. Tasks run on the hosted Métis runner." />
-      {initial.codexEnvironment && <a href={initial.codexEnvironment} {...stylex.props(workspace.link)}>Open environment</a>}
-      <Section title="Checks and deployment tracking" collapsible>
+      {isGithub && <Section title="Checks and deployment tracking" collapsible defaultOpen>
         <div {...stylex.props(layout.stack, gap.md)}>
-          <TextArea label="Required check names" {...field('requiredChecks')} rows={2} placeholder="One name per line" readOnly={readOnly} />
-          <TextArea label="Deployment workflow names" {...field('requiredDeploymentWorkflows')} rows={2} placeholder="One name per line" readOnly={readOnly} />
+          {loadingOptions && <Status>Loading GitHub checks and workflows…</Status>}
+          {(tracking?.error || tracking?.setupMessage) && <Status tone="warning">{tracking.error ?? tracking.setupMessage}</Status>}
+          {tracking?.ok && (!tracking.checksAvailable || !tracking.workflowsAvailable) &&
+            <Status tone="warning">GitHub did not return some tracking options. Check the App permissions or enter names manually.</Status>}
+          <TrackingSelect label="Required check names" options={tracking?.checks} value={data.requiredChecks}
+            disabled={readOnly} onChange={value => updateNames('requiredChecks', value)}
+            help="Checks reported on the target branch and recent pull requests." />
+          <TrackingSelect label="Deployment workflow names" options={tracking?.workflows} value={data.requiredDeploymentWorkflows}
+            disabled={readOnly} onChange={value => updateNames('requiredDeploymentWorkflows', value)}
+            help="Choose the workflows that deploy the target branch." />
+          {!readOnly && <Section title="Enter names manually" collapsible>
+            <TextArea label="Enter required check names manually" defaultValue={data.requiredChecks.join('\n')}
+              key={'checks:'+data.requiredChecks.join('|')}
+              onBlur={event => updateNames('requiredChecks', parseNames(event.target.value))} rows={2} />
+            <TextArea label="Enter deployment workflow names manually" defaultValue={data.requiredDeploymentWorkflows.join('\n')}
+              key={'deploy:'+data.requiredDeploymentWorkflows.join('|')}
+              onBlur={event => updateNames('requiredDeploymentWorkflows', parseNames(event.target.value))} rows={2} />
+          </Section>}
+          {!readOnly && tracking && <div><Button onPress={() => setLookup(value => value + 1)}>Refresh from GitHub</Button></div>}
         </div>
-      </Section>
-      {error && <Status tone="danger">{error}</Status>}
+      </Section>}
+      {error && <Status tone="danger">{error.message}</Status>}
+      {(error?.setupUrl || tracking?.setupUrl) && <a href={error?.setupUrl ?? tracking.setupUrl}
+        target="_blank" rel="noreferrer" {...stylex.props(workspace.link)}>Open GitHub App setup</a>}
+      {isGithub && (error || tracking?.error || tracking?.setupMessage) && /^[\w.-]+\/[\w.-]+$/.test(repository.trim()) &&
+        <a href={'https://github.com/'+repository.trim()+'/settings'} target="_blank" rel="noreferrer"
+          {...stylex.props(workspace.link)}>Open GitHub repository settings</a>}
       <div {...stylex.props(layout.row, gap.sm, workspace.end)}>
         <Button onPress={onClose} isDisabled={busy}>{readOnly ? 'Close' : 'Cancel'}</Button>
         {!readOnly && <Button type="submit" variant="primary" busy={busy}>Save repository</Button>}

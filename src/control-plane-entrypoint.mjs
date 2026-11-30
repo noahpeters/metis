@@ -13,8 +13,8 @@ export default class MetisControlPlane extends WorkerEntrypoint {
   queue(batch) { return worker.queue(batch, this.env); }
   scheduled(controller) { return worker.scheduled(controller, this.env); }
 
-  async repositoryAdministration(email, method, body, taskChoices) {
-    return rpcResult(await repositoryAdministration(email, method, body, this.env, taskChoices));
+  async repositoryAdministration(email, method, body, taskChoices, discovery) {
+    return rpcResult(await repositoryAdministration(email, method, body, this.env, taskChoices, discovery));
   }
 
   async nativeTasks(email, method, path, body, repositoryBinding) {

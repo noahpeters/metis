@@ -45,6 +45,7 @@ export default class CodexRuntime extends WorkerEntrypoint {
   // This Worker has no public execution endpoint. Only a service binding can
   // invoke the RPC method. A task's UUID selects its own durable container.
   fetch() {return new Response('Not found',{status:404});}
+  discoverRepositoryTrackingOptions(input){return this.env.REPOSITORY_SERVICE.discoverRepositoryTrackingOptions(input);}
   repositoryCatalog(){return this.env.REPOSITORY_SERVICE.repositoryCatalog();}
   validateRepositoryRegistration(settings){return this.env.REPOSITORY_SERVICE.validateRepositoryRegistration(settings);}
   async repositoryCapabilities(binding) {

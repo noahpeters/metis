@@ -15,7 +15,8 @@ credential bindings. Existing protected registrations appear automatically.
      Artifacts bindings retain their authoritative repository, target branch,
      broker policy, and native review destination.
 2. Set a task alias and target branch. You can adjust the runner timeout and
-   name the GitHub checks or deployment workflows to track after publication.
+   select the checks and deployment workflows that Métis loads from GitHub.
+   Enter names manually if a check has not run yet or GitHub cannot provide the list.
 3. Save, then select the alias in **Tasks → New task → Repository**. To change
    the repository or credential binding, create a separate alias. A pending
    task keeps the repository and branch recorded at admission. If that
@@ -27,10 +28,29 @@ GitHub App installation, Artifacts broker enrollment, and private review
 credentials are provisioned separately. The page offers existing bindings and
 stores their names alongside repository settings.
 
+## GitHub App setup
+
+Métis looks up the App installation for the repository’s owner. When access is
+missing, public GitHub repositories can still show tracking options.
+**Open GitHub App setup** links to the existing installation or the
+App’s install page. In GitHub, choose the account that owns the repository,
+choose **Only select repositories**, and select the repository. Approve the
+access in GitHub, then return to Métis and refresh.
+
+The App needs Contents, Pull requests, and Issues read/write to publish and
+rework. To track GitHub Actions deployments, grant Actions read. For check
+tracking, grant Checks and Commit statuses read. After editing App permissions,
+approve the update on the installation.
+
+A private App can only be installed on its owner. For an organization-owned
+repository, a Métis administrator can connect a private App owned by that
+organization. See the [GitHub App setup guide](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app)
+and [repository service configuration](repository-adapters-operations.md).
+
 ## Codex execution
 
 Native tasks use the hosted Métis runner and its Codex credential broker
-binding. An optional Codex Cloud environment URL remains a reference link.
+binding.
 GitHub Issues and Projects do not create or update Métis tasks.
 
 ## Administration access

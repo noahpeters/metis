@@ -1,4 +1,5 @@
-import {bindingPattern,loadRegistration,listRegistrations,parseRegistration} from './repository-registration.mjs';
+import {repositoryInstallation, githubTrackingOptions, discoveryPermissions, missingPublishingPermissions, writePermissions, githubAppCredentials, publicGithubTrackingOptions} from './github-installation.mjs';
+import {bindingPattern,loadRegistration,listRegistrations,parseRegistration,parseRepositoryDiscovery} from './repository-registration.mjs';
 import {cabinitronRepository,cabinitronReviewOrigin,cabinitronReviewPurpose,cabinitronReviewRequest} from '../runtime/repositories/cabinitron-review.mjs';
 import {createGithubAppJwt} from './github.mjs';
 import {repositoryLeaseSeconds,repositoryCapabilitySeconds,repositoryExecutionTimeoutMs} from '../runtime/repositories/deadline.mjs';
@@ -34,7 +35,10 @@ function sharedRepositoryStore(bindings){
   requireValue(stores.size===1);
   return stores.values().next().value;
 }
-const githubAppConfigured=env=>!!(env.GITHUB_APP_PRIVATE_KEY&&env.GITHUB_APP_ID&&env.GITHUB_APP_INSTALLATION_ID);
+const githubAppFor=(env,config)=>config.discoverInstallation
+  ? !!githubAppCredentials(env,config.source.repository)
+  : !!(githubAppCredentials(env)&&env.GITHUB_APP_INSTALLATION_ID);
+
 export async function repositoryRegistrationEnv(env,binding){
   const registration=await loadRegistration(env.DB,binding);
   return registration?{...env,repositoryRegistration:registration}:env;
@@ -53,9 +57,9 @@ export function repositoryBinding(env,binding){
   if(settings?.binding===binding){
     const previousRef=config?.source?.ref;
     if(settings.credentialBinding==='github-app'){
-      requireValue(binding!=='cabinitron'&&!config&&githubAppConfigured(env));
+      requireValue(binding!=='cabinitron'&&!config&&githubAppCredentials(env,settings.repository));
       config={source:{adapter:'github',repository:settings.repository,ref:settings.ref},
-        remote:'https://github.com/'+settings.repository+'.git',store:sharedRepositoryStore(bindings)};
+        remote:'https://github.com/'+settings.repository+'.git',store:sharedRepositoryStore(bindings),discoverInstallation:true};
     }else{
       const credentialAlias=settings.credentialBinding.slice(10);
       if(credentialAlias!==binding){
@@ -87,7 +91,7 @@ export async function prepareRepositoryExecution(env,binding,task){
   return {source:config.source,remote:artifacts?config.remote:prefix+'/git',...(artifacts?{artifactsCredential:true}:{authorization:'Bearer '+token}),broker:{origin:prefix+'/commands',token},store:{origin:prefix+'/store',token},reviewOrigin:config.origin,executionTimeoutMs:config.executionTimeoutMs,readOnlyDiagnostic:config.readOnlyDiagnostic===true,setupCommands:config.setupCommands,capture:config.capture,captureCommandOutput:config.captureCommandOutput===true,taskUiOrigin:config.taskUiOrigin};
 }
 export function repositoryCapabilities(env,binding){
-  try{const c=repositoryBinding(env,binding);const app=githubAppConfigured(env);const read=c.source.adapter==='github'?(app||c.readToken):true;const write=c.source.adapter==='github'?(app||c.token):(c.session||c.machineReview===true);return {configured:c.readOnlyDiagnostic!==true&&!!(read&&write&&env.REPOSITORY_CAPABILITY_KEY&&env.REPOSITORY_PUBLIC_ORIGIN),canRework:c.source.adapter==='github',hasCapture:!!c.capture,hasMedia:!!(c.media||c.artifactsMedia||c.allowPublicMediaBranch),...(c.source.adapter==='artifacts'||c.managed?{repositoryAuthority:{source:c.source,remote:c.remote}}:{})};}catch{return {configured:false};}
+  try{const c=repositoryBinding(env,binding);const app=githubAppFor(env,c);const read=c.source.adapter==='github'?(app||c.readToken):true;const write=c.source.adapter==='github'?(app||c.token):(c.session||c.machineReview===true);return {configured:c.readOnlyDiagnostic!==true&&!!(read&&write&&env.REPOSITORY_CAPABILITY_KEY&&env.REPOSITORY_PUBLIC_ORIGIN),canRework:c.source.adapter==='github',hasCapture:!!c.capture,hasMedia:!!(c.media||c.artifactsMedia||c.allowPublicMediaBranch),...(c.source.adapter==='artifacts'||c.managed?{repositoryAuthority:{source:c.source,remote:c.remote}}:{})};}catch{return {configured:false};}
 }
 function protectedEntries(env){
   const aliases=new Set(Object.keys(protectedBindings(env)).filter(alias=>bindingPattern.test(alias)));
@@ -97,7 +101,7 @@ function protectedEntries(env){
       const config=repositoryBinding(env,binding);
       return [{binding,repository:config.source.repository,adapter:config.source.adapter,ref:config.source.ref,
         credentialBinding:'protected:'+binding,configured:repositoryCapabilities(env,binding).configured,
-        version:0,executionTimeoutMs:repositoryExecutionTimeoutMs(config),codexEnvironment:'',
+        version:0,executionTimeoutMs:repositoryExecutionTimeoutMs(config),
         requiredChecks:config.requiredChecks??[],requiredDeploymentWorkflows:config.requiredDeploymentWorkflows??[]}];
     }catch{return [];}
   });
@@ -112,7 +116,7 @@ export async function repositoryCatalog(env){
       configured:repositoryCapabilities({...env,repositoryRegistration:settings},settings.binding).configured});
   }
   const credentials=base.map(({credentialBinding,repository,adapter,ref})=>({id:credentialBinding,repository,adapter,ref}));
-  if(githubAppConfigured(env))credentials.unshift({id:'github-app',adapter:'github'});
+  if(githubAppCredentials(env)||env.GITHUB_APPS_BY_OWNER_JSON)credentials.unshift({id:'github-app',adapter:'github'});
   return {repositories:[...entries.values()].sort((a,b)=>a.binding.localeCompare(b.binding)),credentials};
 }
 export async function validateRepositoryRegistration(env,input,fetchImpl=fetch){
@@ -128,8 +132,16 @@ export async function validateRepositoryRegistration(env,input,fetchImpl=fetch){
   }
   const appRegistration=settings.credentialBinding==='github-app';
   if(!appRegistration&&repositoryBinding(env,settings.credentialBinding.slice(10)).source.ref===settings.ref)return {ok:true};
-  let authorization;
+  let authorization,setupUrl;
   try{
+    if(appRegistration){
+      const access=await repositoryInstallation(env,settings.repository,fetchImpl,true);
+      setupUrl=access.setupUrl;
+      if(!access.installation)return {ok:false,message:access.error,setupUrl};
+      const missing=missingPublishingPermissions(access.installation,settings);
+      if(missing.length)return {ok:false,message:'Grant the GitHub App these repository permissions and approve the update on the installation: '+missing.join(', ')+'.',setupUrl};
+      config.installationId=access.installation.id;
+    }
     const grant=await providerAuthorization(env,config,appRegistration,fetchImpl);
     authorization='Bearer '+grant.token;
     const headers={authorization,'accept':'application/vnd.github+json','user-agent':'metis-repository-service','x-github-api-version':'2022-11-28'};
@@ -137,22 +149,56 @@ export async function validateRepositoryRegistration(env,input,fetchImpl=fetch){
     const fetchGithub=path=>fetchImpl(path,{headers,redirect:'manual',signal:AbortSignal.timeout(5000)});
     const repo=await fetchGithub(prefix);
     if(!repo.ok||(await repo.json()).full_name!==config.source.repository)
-      return {ok:false,message:'The GitHub App could not verify this repository. Check its installation and the canonical owner and name.'};
+      return {ok:false,message:'The GitHub App could not verify this repository. Check its installation and the canonical owner and name.',setupUrl};
     const ref=config.source.ref.replace(/^refs\/heads\//,'').split('/').map(encodeURIComponent).join('/');
     const branch=await fetchGithub(prefix+'/git/ref/heads/'+ref);
-    if(!branch.ok)return {ok:false,message:'GitHub could not verify that branch for this repository.'};
+    if(!branch.ok)return {ok:false,message:'GitHub could not verify that branch for this repository.',setupUrl};
     return {ok:true};
   }catch{return {ok:false,message:appRegistration
     ?'GitHub could not verify publishing access. Check the App installation and permissions.'
-    :'GitHub could not verify the branch. Check the enrolled read credential.'};}
+    :'GitHub could not verify the branch. Check the enrolled read credential.',setupUrl};}
   finally{
-    if(authorization&&githubAppConfigured(env))await fetchImpl('https://api.github.com/installation/token',{method:'DELETE',redirect:'manual',
+    if(authorization&&githubAppFor(env,config))await fetchImpl('https://api.github.com/installation/token',{method:'DELETE',redirect:'manual',
       headers:{authorization,'user-agent':'metis-repository-service','x-github-api-version':'2022-11-28'},signal:AbortSignal.timeout(5000)}).catch(()=>{});
   }
 }
+export async function discoverRepositoryTrackingOptions(env,input,fetchImpl=fetch){
+  const target=parseRepositoryDiscovery(input);
+  if(!target)return {ok:false,message:'Enter an owner, repository, and target branch.'};
+  let authorization,setupUrl,usesApp=false;
+  try{
+    let config,permissions;
+    if(target.credentialBinding==='github-app'){
+      if(!githubAppCredentials(env,target.repository))return {ok:false,message:'Ask the Métis administrator to configure the GitHub App.'};
+      const access=await repositoryInstallation(env,target.repository,fetchImpl,true);
+      setupUrl=access.setupUrl;
+      if(!access.installation){
+        const options=await publicGithubTrackingOptions(target.repository,target.ref,fetchImpl);
+        return options?{ok:true,...options,setupMessage:access.error,setupUrl}:{ok:false,message:access.error,setupUrl};
+      }
+      config={source:{adapter:'github',repository:target.repository},discoverInstallation:true,installationId:access.installation.id};
+      permissions=discoveryPermissions(access.installation);
+    }else{
+      config=repositoryBinding(env,target.credentialBinding.slice(10));
+      if(config.source.adapter!=='github'||config.source.repository!==target.repository)
+        return {ok:false,message:'The selected credential is not a GitHub binding for this repository.'};
+      permissions={contents:'read',pull_requests:'read',actions:'read',checks:'read',statuses:'read'};
+    }
+    usesApp=githubAppFor(env,config);
+    const grant=await githubAuthorization(env,config,permissions,config.readToken,fetchImpl);
+    authorization='Bearer '+grant.token;
+    const options=await githubTrackingOptions(target.repository,target.ref,grant.token,fetchImpl);
+    return {ok:true,...options,setupUrl};
+  }catch{return {ok:false,message:'GitHub could not load tracking options. Check App access or enter the names manually.',setupUrl};}
+  finally{
+    if(authorization&&usesApp)await fetchImpl('https://api.github.com/installation/token',{method:'DELETE',redirect:'manual',
+      headers:{authorization,'user-agent':'metis-repository-service','x-github-api-version':'2022-11-28'},signal:AbortSignal.timeout(5000)}).catch(()=>{});
+  }
+}
+
 export async function providerAuthorization(env,config,write=false,fetchImpl=fetch){
   requireValue(!write||config.readOnlyDiagnostic!==true);
-  const permissions=write?{contents:'write',pull_requests:'write',issues:'write'}:{contents:'read'};
+  const permissions=write?writePermissions:{contents:'read'};
   return githubAuthorization(env,config,permissions,write?config.token:config.readToken,fetchImpl);
 }
 
@@ -165,9 +211,14 @@ export async function providerObservationAuthorization(env,config,fetchImpl=fetc
 
 async function githubAuthorization(env,config,permissions,token,fetchImpl){
   requireValue(config.source.adapter==='github');
-  if(githubAppConfigured(env)){
-    const jwt=await createGithubAppJwt(env.GITHUB_APP_ID,env.GITHUB_APP_PRIVATE_KEY);
-    const response=await fetchImpl('https://api.github.com/app/installations/'+env.GITHUB_APP_INSTALLATION_ID+'/access_tokens',{
+  if(githubAppFor(env,config)){
+    const installationId=config.installationId??(config.discoverInstallation
+      ? (await repositoryInstallation(env,config.source.repository,fetchImpl)).installation?.id
+      : env.GITHUB_APP_INSTALLATION_ID);
+    requireValue(installationId);
+    const {appId,privateKey}=githubAppCredentials(env,config.discoverInstallation?config.source.repository:undefined);
+    const jwt=await createGithubAppJwt(appId,privateKey);
+    const response=await fetchImpl('https://api.github.com/app/installations/'+installationId+'/access_tokens',{
       method:'POST',redirect:'manual',
       headers:{authorization:'Bearer '+jwt,'content-type':'application/json','user-agent':'metis-repository-service','x-github-api-version':'2022-11-28'},
       body:JSON.stringify({repositories:[config.source.repository.split('/')[1]],permissions}),

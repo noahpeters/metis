@@ -2,27 +2,28 @@ import {emailAllowed} from './ui/auth.mjs';
 
 export const bindingPattern=/^[a-z][a-z0-9_-]{0,63}$/;
 const repositoryPattern=/^[a-zA-Z0-9][\w.-]{0,99}\/[a-zA-Z0-9][\w.-]{0,99}$/;
-const allowedSettings=new Set(['binding','repository','credentialBinding','ref','executionTimeoutMs','codexEnvironment','requiredChecks','requiredDeploymentWorkflows','version']);
+const allowedSettings=new Set(['binding','repository','credentialBinding','ref','executionTimeoutMs','requiredChecks','requiredDeploymentWorkflows','version']);
 
 export function canManageRepositories(env,email){
   return emailAllowed(email)&&String(env.REPOSITORY_ADMIN_EMAILS??'').split(',').some(entry=>entry.trim().toLowerCase()===email.toLowerCase());
 }
 export function parseRegistration(body){
   if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).some(key=>!allowedSettings.has(key)))return null;
-  const {binding,repository,credentialBinding,ref,executionTimeoutMs,codexEnvironment='',requiredChecks=[],requiredDeploymentWorkflows=[],version}=body;
-  if(![binding,repository,credentialBinding,ref,codexEnvironment].every(value=>typeof value==='string'&&value===value.trim())||
-      !bindingPattern.test(binding)||!repositoryPattern.test(repository)||repository.split('/').some(p=>p.endsWith('.git')||p.endsWith('.'))||
-      !(credentialBinding==='github-app'||(credentialBinding.startsWith('protected:')&&bindingPattern.test(credentialBinding.slice(10))))||
-      !validRef(ref)||!Number.isInteger(executionTimeoutMs)||executionTimeoutMs<1000||executionTimeoutMs>600000||
+  const {binding,repository,credentialBinding,ref,executionTimeoutMs,requiredChecks=[],requiredDeploymentWorkflows=[],version}=body;
+  if(!parseRepositoryDiscovery({repository,credentialBinding,ref})||
+      typeof binding!=='string'||binding!==binding.trim()||!bindingPattern.test(binding)||
+      !Number.isInteger(executionTimeoutMs)||executionTimeoutMs<1000||executionTimeoutMs>600000||
       !Number.isSafeInteger(version)||version<0||!validNames(requiredChecks)||!validNames(requiredDeploymentWorkflows))return null;
-  if(codexEnvironment.length>300)return null;
-  if(codexEnvironment){
-    try{
-      const url=new URL(codexEnvironment);
-      if(url.origin!=='https://chatgpt.com'||!url.pathname.startsWith('/codex/')||url.username||url.password||url.search||url.hash||url.href!==codexEnvironment)return null;
-    }catch{return null;}
-  }
-  return {binding,repository,credentialBinding,ref,executionTimeoutMs,codexEnvironment,requiredChecks,requiredDeploymentWorkflows,version};
+  return {binding,repository,credentialBinding,ref,executionTimeoutMs,requiredChecks,requiredDeploymentWorkflows,version};
+}
+export function parseRepositoryDiscovery(input){
+  if(!input||typeof input!=='object')return null;
+  const {repository,credentialBinding,ref}=input;
+  if(![repository,credentialBinding,ref].every(value=>typeof value==='string'&&value===value.trim())||
+    !repositoryPattern.test(repository)||repository.split('/').some(part=>part.endsWith('.git')||part.endsWith('.'))||
+    !(credentialBinding==='github-app'||(credentialBinding.startsWith('protected:')&&bindingPattern.test(credentialBinding.slice(10))))||
+    !validRef(ref))return null;
+  return {repository,credentialBinding,ref};
 }
 function validRef(ref){
   return ref.length<=200&&ref!=='HEAD'&&(!ref.startsWith('refs/')||ref.startsWith('refs/heads/'))&&/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(ref)&&
@@ -32,7 +33,10 @@ function validNames(names){
   return Array.isArray(names)&&names.length<=20&&names.every(name=>typeof name==='string'&&name.trim()===name&&name.length>0&&name.length<=128&&!/[\x00-\x1f\x7f]/.test(name))&&new Set(names).size===names.length;
 }
 function decode(row){
-  return row?{...JSON.parse(row.settings_json),version:row.version}:null;
+  if(!row)return null;
+  const settings=JSON.parse(row.settings_json);
+  delete settings.codexEnvironment;
+  return {...settings,version:row.version};
 }
 export async function loadRegistration(db,binding){
   return decode(await db.prepare('SELECT settings_json,version FROM repository_registrations WHERE binding=?').bind(binding).first());

@@ -50,6 +50,11 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
               };
             }
             validateRepositoryRegistration() { return {ok:true}; }
+            discoverRepositoryTrackingOptions({repository}) {
+              return repository==='example/missing'
+                ? {ok:false,message:'Add the repository to the GitHub App installation.',setupUrl:'https://github.com/organizations/example/settings/installations/555'}
+                : {ok:true,checks:['verify'],workflows:['Publish catalog'],checksAvailable:true,workflowsAvailable:true};
+            }
             repositoryCapabilities() { return {configured:false}; }
           }
         ` }] },
@@ -180,9 +185,15 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   await page.getByRole("button",{name:"Add repository"}).click();
   await page.getByRole("dialog",{name:"Add repository"}).waitFor();
   await page.screenshot({path:join(artifacts,"repository-registration-dialog.png"),fullPage:true});
+  assert.equal(await page.getByLabel("Codex Cloud environment URL").count(),0);
+  await page.getByLabel("Repository",{exact:true}).fill("example/missing");
+  const setup=page.getByRole("link",{name:"Open GitHub App setup"});
+  await setup.waitFor();
+  assert.equal(await setup.getAttribute("href"),"https://github.com/organizations/example/settings/installations/555");
   await page.getByLabel("Repository",{exact:true}).fill("example/project");
   await page.getByLabel("Task alias",{exact:true}).fill("browser-test");
-  await page.getByLabel("Codex Cloud environment URL").fill("https://chatgpt.com/codex/settings/environments/browser-test");
+  await page.getByLabel("Required check names",{exact:true}).selectOption("verify");
+  await page.getByLabel("Deployment workflow names",{exact:true}).selectOption("Publish catalog");
   const addResponse=page.waitForResponse(response=>response.url().endsWith("/api/repository-registrations")&&response.request().method()==="POST");
   await page.getByRole("button",{name:"Save repository"}).click();
   const added=await addResponse;
@@ -190,7 +201,8 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   await page.getByRole("row",{name:/example\/project.*browser-test/}).waitFor();
   await page.getByRole("button",{name:"Repository browser-test actions"}).click();
   await page.getByRole("menuitem",{name:"Configure"}).click();
-  assert.equal(await page.getByRole("link",{name:"Open environment"}).getAttribute("href"),"https://chatgpt.com/codex/settings/environments/browser-test");
+  assert.equal(await page.getByLabel("Required check names",{exact:true}).inputValue(),"verify");
+  assert.equal(await page.getByLabel("Deployment workflow names",{exact:true}).inputValue(),"Publish catalog");
   await page.getByLabel("Execution timeout (seconds)").fill("120");
   const saveResponse=page.waitForResponse(response=>response.url().endsWith("/api/repository-registrations")&&response.request().method()==="POST");
   await page.getByRole("button",{name:"Save repository"}).click();
