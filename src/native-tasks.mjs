@@ -12,7 +12,7 @@ function taskView(row) {
   return {...task,data:JSON.parse(data_json),state:task.execution_state??task.phase};
 }
 function attemptView(row) {
-  const {result_json,progress_json,progress_updated_at,...attempt}=row;
+  const {result_json,progress_json,progress_updated_at,repository_authority_json,...attempt}=row;
   const result=result_json?JSON.parse(result_json):null;
   let progress=null;try{progress=safeExecutionProgress(JSON.parse(progress_json));}catch{}
   const observed_progress=progress?{...progress,updated_at:progress_updated_at,running:row.state==='running'}:null;
@@ -100,9 +100,10 @@ export async function nativeTasksForIdentity(email,method,path,body,env) {
     const prior=action==='start'?await env.DB.prepare('SELECT a.rework_reason,s.instructions FROM native_task_attempts a JOIN standalone_tasks s ON s.id=a.id WHERE a.task_id=? ORDER BY a.created_at DESC,a.rowid DESC LIMIT 1').bind(id).first():null;
     if(prior?.rework_reason)body.instructions=prior.instructions;
     const data=JSON.parse(task.data_json);
+    let repositoryAuthority=null;
     if(data.repositoryBinding){
       if(typeof data.repositoryBinding!=='string'||!/^[a-z][a-z0-9_-]{0,63}$/.test(data.repositoryBinding))return fail('Invalid repository binding');
-      try{const capability=await env.CODEX_RUNTIME?.repositoryCapabilities(data.repositoryBinding);if(!capability?.configured)return fail('Repository binding is not configured',503);if(action==='rework'&&!capability.canRework)return fail('This provider cannot safely update the existing review',409);}catch{return fail('Repository runtime capabilities unavailable',503);}
+      try{const capability=await env.CODEX_RUNTIME?.repositoryCapabilities(data.repositoryBinding);if(!capability?.configured)return fail('Repository binding is not configured',503);if(action==='rework'&&!capability.canRework)return fail('This provider cannot safely update the existing review',409);repositoryAuthority=capability.repositoryAuthority??null;}catch{return fail('Repository runtime capabilities unavailable',503);}
     }
     if(env.STANDALONE_CODEX_ENABLED!=='true'||!env.CODEX_RUNTIME)return fail('Cloud Codex runtime is unavailable',503);
     if(!uuid.test(body.attempt_id??''))return fail('An attempt UUID is required');
@@ -114,7 +115,7 @@ export async function nativeTasksForIdentity(email,method,path,body,env) {
     const capacity=Number.isSafeInteger(configuredCapacity)&&configuredCapacity>=1&&configuredCapacity<=16?configuredCapacity:1;
     const result=await env.DB.batch([
       env.DB.prepare(`INSERT OR IGNORE INTO standalone_tasks(id,instructions,state,executor) SELECT ?,${action==='rework'||prior?.rework_reason?'?':'instructions'},'queued','codex' FROM native_tasks t WHERE t.id=? AND t.version=? AND t.phase='ready' AND (NOT EXISTS (SELECT 1 FROM native_task_attempts WHERE task_id=t.id) OR ${action==='rework'?"EXISTS (SELECT 1 FROM standalone_tasks prior WHERE prior.id="+latestSQL+" AND prior.state='completed')":'0'} OR EXISTS (SELECT 1 FROM standalone_tasks prior WHERE prior.id=${latestSQL} AND prior.state IN ('blocked','failed') AND json_extract(prior.result_json,'$.containerStopped')=1)) AND (SELECT COUNT(*) FROM standalone_tasks WHERE executor='codex' AND (state IN ('queued','running') OR (id IN (SELECT id FROM native_task_attempts) AND state IN ('blocked','failed') AND COALESCE(json_extract(result_json,'$.containerStopped'),0)<>1))) < ? AND NOT EXISTS (SELECT 1 FROM native_task_dependencies d WHERE d.task_id=t.id AND NOT EXISTS (SELECT 1 FROM native_task_attempts a JOIN standalone_tasks s ON s.id=a.id WHERE a.task_id=d.dependency_id AND s.state='completed'))`).bind(body.attempt_id,...(action==='rework'||prior?.rework_reason?[body.instructions]:[]),id,body.version,capacity),
-      env.DB.prepare('INSERT OR IGNORE INTO native_task_attempts(id,task_id,requested_by,rework_reason) SELECT id,?,?,? FROM standalone_tasks WHERE id=? AND changes()=1').bind(id,email,action==='rework'?body.reason:prior?.rework_reason??null,body.attempt_id),
+      env.DB.prepare('INSERT OR IGNORE INTO native_task_attempts(id,task_id,requested_by,rework_reason,repository_authority_json) SELECT id,?,?,?,? FROM standalone_tasks WHERE id=? AND changes()=1').bind(id,email,action==='rework'?body.reason:prior?.rework_reason??null,repositoryAuthority?JSON.stringify(repositoryAuthority):null,body.attempt_id),
       env.DB.prepare('UPDATE native_tasks SET version=version+1,updated_at=unixepoch() WHERE id=? AND EXISTS (SELECT 1 FROM native_task_attempts WHERE id=? AND task_id=?) AND version=?').bind(id,body.attempt_id,id,body.version)
     ]);
     if(!result[0].meta.changes)return fail('Dependencies incomplete, capacity unavailable, or task already attempted. Inspect execution history before retrying.',409);
@@ -132,10 +133,10 @@ export async function flushNativeOutbox(env) {
   for(const row of rows.results)await sendNativeAttempt(env,row.id);
 }
 export async function executeNativeAttempt(env,id,attempts) {
-  const row=await env.DB.prepare('SELECT a.id,a.task_id,a.rework_reason,t.title,t.data_json FROM native_task_attempts a JOIN native_tasks t ON t.id=a.task_id WHERE a.id=?').bind(id).first();
+  const row=await env.DB.prepare('SELECT a.id,a.task_id,a.rework_reason,a.repository_authority_json,t.title,t.data_json FROM native_task_attempts a JOIN native_tasks t ON t.id=a.task_id WHERE a.id=?').bind(id).first();
   if(row) {
     const data=JSON.parse(row.data_json);
-    const repositoryTask=data.repositoryBinding?{repositoryBinding:data.repositoryBinding,logicalTaskId:row.task_id,reworkReason:row.rework_reason??null,review:{title:row.title,description:typeof data.reviewDescription==='string'?data.reviewDescription:row.title}}:null;
+    const repositoryTask=data.repositoryBinding?{repositoryBinding:data.repositoryBinding,logicalTaskId:row.task_id,reworkReason:row.rework_reason??null,repositoryAuthority:JSON.parse(row.repository_authority_json??'null'),review:{title:row.title,description:typeof data.reviewDescription==='string'?data.reviewDescription:row.title}}:null;
     await executeStandaloneCodex(env,id,attempts,repositoryTask);
   }
 }

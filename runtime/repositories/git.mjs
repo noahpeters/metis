@@ -9,19 +9,46 @@ import {validatePath,validateSnapshot,validateChangeSet} from '../../src/reposit
 import {sha256,check,AdapterError} from './store.mjs';
 const exec=promisify(execFile),oid=/^[a-f0-9]{40,64}$/;
 export class GitRepository {
-  constructor({source,remote,authorization,store,allowFileRemote=false,maxFiles=5000,maxBytes=50*1024*1024,maxSourceBytes=1024*1024*1024}) {
+  constructor({source,remote,authorization,store,retainedRoot,refreshAuthorization=false,allowFileRemote=false,maxFiles=5000,maxBytes=50*1024*1024,maxSourceBytes=1024*1024*1024}) {
     const u=new URL(remote);check((u.protocol==='https:'||(allowFileRemote&&u.protocol==='file:'))&&!u.username&&!u.password&&!u.search&&!u.hash,'invalid_repository_remote');
-    this.source=source;this.remote=remote;this.authorization=authorization;this.store=store;this.maxFiles=maxFiles;this.maxBytes=maxBytes;this.maxSourceBytes=maxSourceBytes;
+    this.source=source;this.remote=remote;this.authorization=authorization;this.store=store;this.retainedRoot=retainedRoot;this.refreshAuthorization=refreshAuthorization;this.maxFiles=maxFiles;this.maxBytes=maxBytes;this.maxSourceBytes=maxSourceBytes;
   }
-  async run(args,{cwd,input,auth=false,env={}}={}) {
+  async run(args,{cwd,input,auth=false,env={}}={},refresh=false) {
     const clean={PATH:process.env.PATH,HOME:tmpdir(),LANG:'C.UTF-8',GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_TERMINAL_PROMPT:'0',GIT_ALLOW_PROTOCOL:this.remote.startsWith('file:')?'file':'https',GIT_CONFIG_COUNT:'2',GIT_CONFIG_KEY_0:'core.hooksPath',GIT_CONFIG_VALUE_0:'/dev/null',GIT_CONFIG_KEY_1:'protocol.ext.allow',GIT_CONFIG_VALUE_1:'never',...env};
-    if(auth&&this.authorization){clean.GIT_CONFIG_COUNT='3';clean.GIT_CONFIG_KEY_2=`http.${this.remote}.extraHeader`;clean.GIT_CONFIG_VALUE_2='Authorization: '+await this.authorization();}
-    try{return (await new Promise((accept,reject)=>{const child=execFile('git',args,{cwd,env:clean,encoding:'buffer',maxBuffer:Math.max(this.maxSourceBytes,6*1024*1024),timeout:60000},(e,stdout)=>e?reject(e):accept(stdout));child.stdin.on('error',()=>{});child.stdin.end(input??null);}));}
-    catch{throw new AdapterError('git_operation_failed');}
+    if(auth&&this.authorization){
+      if(this.source.adapter==='artifacts'){
+        clean.GIT_CONFIG_KEY_2='http.followRedirects';clean.GIT_CONFIG_VALUE_2='false';
+        clean.GIT_CONFIG_COUNT='3';
+      }
+      const slot=Number(clean.GIT_CONFIG_COUNT);
+      clean.GIT_CONFIG_COUNT=String(slot+1);
+      clean['GIT_CONFIG_KEY_'+slot]=`http.${this.remote}.extraHeader`;clean['GIT_CONFIG_VALUE_'+slot]='Authorization: '+await this.authorization(refresh);
+    }
+    try{return (await new Promise((accept,reject)=>{const child=execFile('git',args,{cwd,env:clean,encoding:'buffer',maxBuffer:Math.max(this.maxSourceBytes,6*1024*1024),timeout:60000},(e,stdout,stderr)=>e?reject(Buffer.from(stderr??'').toString()):accept(stdout));child.stdin.on('error',()=>{});child.stdin.end(input??null);}));}
+    catch(stderr){
+      if(auth&&this.refreshAuthorization&&/returned error: (?:401|403)\b|Authentication failed|could not read Username/i.test(stderr)){
+        if(!refresh)return this.run(args,{cwd,input,auth,env},true);
+        throw new AdapterError('artifacts_git_access_rejected');
+      }
+      throw new AdapterError('git_operation_failed');
+    }
   }
   async head(ref=this.source.ref){check(typeof ref==='string'&&ref.length<=200&&!ref.startsWith('-')&&!/[\s~^:?*\[\\]|\.\.|@\{/.test(ref),'invalid_repository_ref');const name=ref.startsWith('refs/')?ref:'refs/heads/'+ref;const text=(await this.run(['ls-remote','--exit-code',this.remote,name],{auth:true})).toString().trim().split(/\s+/);check(oid.test(text[0])&&text[1]===name,'source_ref_not_found');return text[0];}
   async branchHead(branch){const text=(await this.run(['ls-remote',this.remote,'refs/heads/'+branch],{auth:true})).toString().trim();if(!text)return null;const [sha,ref]=text.split(/\s+/);check(oid.test(sha)&&ref==='refs/heads/'+branch,'invalid_branch_head');return sha;}
-  async repository(revision,fn){check(oid.test(revision),'invalid_source_revision');const root=await mkdtemp(join(tmpdir(),'metis-git-'));try{await this.run(['init','--bare','--template=',root]);await this.run(['-C',root,'fetch','--depth=1','--no-tags','--no-recurse-submodules',this.remote,revision],{auth:true});return await fn(root);}finally{await rm(root,{recursive:true,force:true});}}
+  async repository(revision,fn){
+    check(oid.test(revision),'invalid_source_revision');
+    if(this.retainedRevision){
+      check(this.retainedRevision===revision,'source_revision_mismatch');
+      return fn(this.retainedRoot);
+    }
+    const root=this.retainedRoot??await mkdtemp(join(tmpdir(),'metis-git-'));
+    try{
+      await this.run(['init','--bare','--template=',root]);
+      await this.run(['-C',root,'fetch','--depth=1','--no-tags','--no-recurse-submodules',this.remote,revision],{auth:true});
+      if(this.retainedRoot)this.retainedRevision=revision;
+      return await fn(root);
+    }finally{if(!this.retainedRoot)await rm(root,{recursive:true,force:true});}
+  }
   async tree(root,revision){
     const entries=(await this.run(['-C',root,'ls-tree','-rlz','--full-tree',revision])).toString('utf8').split('\0').filter(Boolean);check(entries.length<=this.maxFiles,'repository_file_limit');let total=0;
     return entries.map(entry=>{const m=/^(\d+) blob ([a-f0-9]+)\s+(\d+)\t([\s\S]+)$/.exec(entry);check(m&&['100644','100755'].includes(m[1]),'unsupported_repository_entry');const [,mode,blob,size,path]=m;validatePath(path);total+=Number(size);check(total<=this.maxSourceBytes,'repository_source_limit');return {path,mode,blob,size:Number(size)};});

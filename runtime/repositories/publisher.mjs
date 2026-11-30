@@ -3,11 +3,11 @@ import {HttpRepositoryStore,check,AdapterError} from './store.mjs';
 import {httpMediaPublisher,artifactsMediaPublisher} from './media.mjs';
 import {publicationIntent} from '../../src/repository-adapters/contract.mjs';
 // Runs in a separate container, without invoking Codex or receiving a subscription credential.
-export async function runPublisherCommand(command,config,{store:providedStore,adapter:providedAdapter}={}){
+export async function runPublisherCommand(command,config,{store:providedStore,adapter:providedAdapter,artifactsInbox}={}){
   try{
     const {claims,operation}=command;check(claims.binding===config.binding,'publisher_binding_mismatch');
     const store=providedStore??new HttpRepositoryStore(config.store),origins=[config.source.adapter==='github'?'https://github.com':new URL(config.origin).origin];
-    const adapter=providedAdapter??(config.source.adapter==='github'?createGitHubAdapter:createArtifactsAdapter)({...config,store,authorization:async()=>config.authorization,token:async()=>config.token,session:async()=>config.session,mediaPublisher:config.media?httpMediaPublisher(config.media):config.artifactsMedia?artifactsMediaPublisher(config.artifactsMedia):undefined,mediaOrigins:config.media?.allowedOrigins??(config.artifactsMedia?[new URL(config.artifactsMedia.origin).origin]:[])});
+    const adapter=providedAdapter??(config.source.adapter==='github'?createGitHubAdapter:createArtifactsAdapter)({...config,store,authorization:artifactsInbox?.authorization??(async()=>config.authorization),refreshAuthorization:!!artifactsInbox,token:async()=>config.token,session:async()=>config.session,mediaPublisher:config.media?httpMediaPublisher(config.media):config.artifactsMedia?artifactsMediaPublisher(config.artifactsMedia):undefined,mediaOrigins:config.media?.allowedOrigins??(config.artifactsMedia?[new URL(config.artifactsMedia.origin).origin]:[])});
     if(['publish','update'].includes(operation)){
       const execution=await store.read('execution:'+claims.executionId);check(execution?.state==='completed'&&execution.intent,'publisher_execution_not_completed');
       const intent=await publicationIntent({...command.intent,...command.intent?.review},origins);

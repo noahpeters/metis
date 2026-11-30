@@ -7,7 +7,7 @@ import worker from '../src/index.mjs';
 import {proxyApi} from '../src/ui/api.mjs';
 function fixture(t){
   const sql=new DatabaseSync(':memory:');t.after(()=>sql.close());
-  for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql'])sql.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
+  for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql'])sql.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
   const DB={prepare(query){let args=[];return {bind(...v){args=v;return this;},async first(){return sql.prepare(query).get(...args)??null;},async all(){return {results:sql.prepare(query).all(...args)};},async run(){return {meta:{changes:Number(sql.prepare(query).run(...args).changes)}};}};},async batch(statements){sql.exec('BEGIN');try{const out=[];for(const s of statements)out.push(await s.run());sql.exec('COMMIT');return out;}catch(e){sql.exec('ROLLBACK');throw e;}}};
   const env={DB,STANDALONE_CODEX_ENABLED:'true',CODEX_RUNTIME:{async execute(task){return {state:'completed',result:{operation:'codex_exec',taskId:task.taskId,billingMode:'included_subscription',exitCode:0,turnCompleted:true,threadId:'real-thread-test',commandCount:2,containerStopped:true}};}},DISPATCH_QUEUE:{sent:[],async send(body){this.sent.push(body);}}};
   const request=(method,path='',body,email='tester@from-trees.com')=>nativeTasksForIdentity(email,method,'/api/tasks'+path,body,env);
@@ -153,4 +153,27 @@ test('authenticated task API exposes isolated progress while running, preserves 
  let d=await f.get(id);assert.equal(d.attempts[0].state,'running');assert.equal(d.attempts[0].result,null);assert.equal(d.attempts[0].thread_id,progress.threadId);assert.equal(d.attempts[0].observed_progress.updated_at,100);assert.equal(d.attempts[0].observed_progress.running,true);assert.equal(d.attempts[0].observed_progress.private,undefined);assert.equal((await f.get(other)).attempts.length,0);assert.equal((await f.request('GET','/'+id,null,'outsider@example.com')).status,403);
  f.sql.prepare("UPDATE standalone_tasks SET state='blocked' WHERE id=?").run(attempt);d=await f.get(id);assert.equal(d.attempts[0].observed_progress.running,false);assert.equal(d.attempts[0].state,'blocked');
  f.sql.prepare('UPDATE repository_records SET value=? WHERE key=?').run('invalid','progress:'+attempt);assert.equal((await f.get(id)).attempts[0].observed_progress,null);
+});
+
+
+test('native Artifacts assignments pin the trusted source rather than accepting task data or re-resolving at dispatch',async t=>{
+  const f=fixture(t),id=crypto.randomUUID(),attempt=crypto.randomUUID();
+  const authority={source:{adapter:'artifacts',repository:'example/authority',ref:'main'},
+    remote:'https://'+'f'.repeat(32)+'.artifacts.cloudflare.net/git/example/authority.git'};
+  f.env.CODEX_RUNTIME.repositoryCapabilities=async()=>({configured:true,repositoryAuthority:authority});
+  assert.equal((await f.request('POST','',{id,title:'Pinned attempt',instructions:'Inspect this repository',
+    data:{repositoryBinding:'fixture',repositoryAuthority:{remote:'https://untrusted.example/'}}})).status,201);
+  assert.equal((await f.action(id,'ready')).status,200);
+  assert.equal((await f.action(id,'start',{attempt_id:attempt})).status,202);
+  f.env.CODEX_RUNTIME.repositoryCapabilities=async()=>assert.fail('Queue dispatch must use the admitted authority');
+  const execute=f.env.CODEX_RUNTIME.execute;
+  f.env.CODEX_RUNTIME.execute=task=>{
+    assert.deepEqual(task.repositoryAuthority,authority);
+    assert.equal(task.repositoryBinding,'fixture');
+    return execute(task);
+  };
+  await worker.queue({messages:[{body:f.env.DISPATCH_QUEUE.sent[0],attempts:1,ack(){},retry(){assert.fail('unexpected retry');}}]},f.env);
+  const detail=await f.get(id);
+  assert.equal(detail.task.state,'completed');
+  assert.equal(detail.attempts[0].repository_authority_json,undefined);
 });

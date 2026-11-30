@@ -41,7 +41,7 @@ test('only change package operations reach the publisher and source credentials 
  assert.equal((await f.request('commands',{method:'POST',body:JSON.stringify({operation:'publish',intent:{changeSet:{changes:[{after:{contentRef:'sha256:'+'a'.repeat(64)}}]}}})},{publish})).status,403);assert.equal(count,1);
  for(const operation of ['merge','approve','deploy','push'])assert.equal((await f.request('commands',{method:'POST',body:JSON.stringify({operation})},{publish})).status,403);assert.equal(count,1);
 });
-test('provider read authentication never falls back to an enrolled write credential',async t=>{const f=fixture(t);await assert.rejects(providerAuthorization(f.env,{...f.config,readToken:undefined},false));const artifacts={source:{adapter:'artifacts'},authorization:'write-only'};await assert.rejects(providerAuthorization(f.env,artifacts,false));assert.deepEqual(await providerAuthorization(f.env,{...artifacts,readAuthorization:'read-only'},false),{authorization:'read-only'});});
+test('provider read authentication never falls back to an enrolled write credential',async t=>{const f=fixture(t);await assert.rejects(providerAuthorization(f.env,{...f.config,readToken:undefined},false));const artifacts={source:{adapter:'artifacts'},authorization:'write-only'};await assert.rejects(providerAuthorization(f.env,artifacts,false));await assert.rejects(providerAuthorization(f.env,{...artifacts,readAuthorization:'read-only'},false));await assert.rejects(providerAuthorization(f.env,artifacts,true));});
 test('GitHub App tokens are minted for one repository with separate read and publishing permissions',async t=>{
  const {generateKeyPairSync}=await import('node:crypto'),f=fixture(t),{privateKey}=generateKeyPairSync('rsa',{modulusLength:2048,privateKeyEncoding:{format:'pem',type:'pkcs8'},publicKeyEncoding:{format:'pem',type:'spki'}});Object.assign(f.env,{GITHUB_APP_ID:'123',GITHUB_APP_INSTALLATION_ID:'456',GITHUB_APP_PRIVATE_KEY:privateKey});const seen=[];
  const fetchImpl=async(url,options)=>{assert.equal(url,'https://api.github.com/app/installations/456/access_tokens');assert.match(options.headers.authorization,/^Bearer ey/);assert.equal(options.redirect,'manual');seen.push(JSON.parse(options.body));return Response.json({token:'fresh-scoped-installation-token'});};
@@ -89,4 +89,30 @@ test('normal broker locks ignore caller attempts to request a diagnostic lifetim
  f.env.REPOSITORY_STORE={fetch:async(url,options)=>{forwarded=JSON.parse(options.body);return Response.json({ok:true});}};
  assert.equal((await f.request('store',{method:'POST',body:JSON.stringify({action:'lock',changeId:'execution:'+claims.executionId,owner:'owner',leaseSeconds:2700})})).status,200);
  assert.equal(forwarded.leaseSeconds,1200);
+});
+
+
+test('Artifacts authority comes from the enrolled remote and the legacy Git proxy is closed',async t=>{
+ const f=fixture(t),source={adapter:'artifacts',repository:'example/project',ref:'main'};
+ const remote='https://'+'f'.repeat(32)+'.artifacts.cloudflare.net/git/example/project.git';
+ const config={...f.config,source,remote};
+ f.env.REPOSITORY_PROVIDERS_JSON=JSON.stringify({example:config});
+ const repositoryAuthority={source,remote};
+ const admitted={...claims,repositoryAuthority};
+ const result=await prepareRepositoryExecution(f.env,'example',admitted);
+ assert.equal(result.remote,remote);
+ assert.equal(result.artifactsCredential,true);
+ assert.equal(result.authorization,undefined);
+ assert.deepEqual(repositoryCapabilities(f.env,'example').repositoryAuthority,repositoryAuthority);
+ await assert.rejects(prepareRepositoryExecution(f.env,'example',claims),/artifacts_task_authority_missing/);
+ assert.equal(JSON.stringify(result).includes('provider-write-auth'),false);
+ const token=await issueRepositoryCapability(f.env,{...admitted,source});
+ const headers={authorization:'Bearer '+token};
+ const route='https://broker.example/v1/repositories/example/git/info/refs?service=git-upload-pack';
+ assert.equal((await repositoryServiceFetch(new Request(route,{headers}),f.env,{fetchImpl:()=>assert.fail('Artifacts must not use the proxy')})).status,403);
+ for(const invalid of [remote.replace('f'.repeat(32),'a'.repeat(32)),'https://github.com/example/project.git',remote.replace('/project.git','/other.git'),remote.replace('.net/','.net:444/')]){
+  f.env.REPOSITORY_PROVIDERS_JSON=JSON.stringify({example:{...config,remote:invalid}});
+  await assert.rejects(prepareRepositoryExecution(f.env,'example',admitted));
+  await assert.rejects(verifyRepositoryCapability(f.env,token));
+ }
 });

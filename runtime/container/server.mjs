@@ -1,6 +1,7 @@
 import {createServer} from 'node:http';
 import {runRepositoryTask} from '../repositories/run.mjs';
 import {runPublisherCommand} from '../repositories/publisher.mjs';
+import {createArtifactsInbox} from '../repositories/artifacts-auth.mjs';
 import {runCodex} from './execute.mjs';
 let auth=process.env.METIS_CREDENTIAL_JSON??'';
 delete process.env.METIS_CREDENTIAL_JSON;
@@ -9,6 +10,7 @@ delete process.env.METIS_REPOSITORY_CONFIG;
 let publisherConfig;try{publisherConfig=JSON.parse(process.env.METIS_PUBLISHER_CONFIG??'null');}catch{}
 delete process.env.METIS_PUBLISHER_CONFIG;
 let used=false;
+let artifactsInbox;
 let checkpoint;
 let finalCredential;
 let sequence=0;
@@ -26,6 +28,21 @@ const execute=(task,auth,options)=>{
 const server=createServer(async(req,res)=>{
   const send=(body,status=200)=>{res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify(body));};
   if(req.url==='/health')return send({ok:true});
+  if(req.url==='/artifacts-credential'){
+    const key=req.headers['x-metis-artifacts-delivery'];
+    try {
+      let body;
+      if(req.method==='POST'){
+        let buffer='';
+        for await(const chunk of req){buffer+=chunk;if(Buffer.byteLength(buffer)>8192)return send({error:'request too large'},413);}
+        body=JSON.parse(buffer);
+      }
+      const message=artifactsInbox?.message(req.method,key,body);
+      res.setHeader('cache-control','no-store');
+      if(message)return send(message);
+      res.writeHead(204);return res.end();
+    }catch{return send({error:'credential_delivery_failed'},400);}
+  }
   if(req.method==='GET'&&req.url==='/credential-update'&&!publisherConfig){
     if(!checkpoint){res.writeHead(204,{'cache-control':'no-store'});return res.end();}
     res.setHeader('cache-control','no-store');
@@ -37,15 +54,22 @@ const server=createServer(async(req,res)=>{
   try {
     for await (const chunk of req){buffer+=chunk;if(Buffer.byteLength(buffer)>1048576)return send({error:'request too large'},413);}
     const task=JSON.parse(buffer);
-    if(publisherConfig){used=true;return send(await runPublisherCommand(task,publisherConfig));}
+    const config=publisherConfig??repositoryConfig;
+    const delivery=req.headers['x-metis-artifacts-delivery'];
+    if(config?.artifactsCredential&&(publisherConfig||!task.executionId)){
+      if(typeof delivery!=='string')return send({state:'blocked',reason:'artifacts_credential_delivery_missing'},403);
+      artifactsInbox=createArtifactsInbox(delivery,{remote:config.remote,scope:publisherConfig?'write':'read'});
+    }
+    if(publisherConfig){used=true;return send(await runPublisherCommand(task,publisherConfig,{artifactsInbox}));}
     if(typeof task.taskId!=='string'||typeof task.instructions!=='string'||!task.instructions.trim()||task.instructions.length>10000)return send({error:'invalid task'},400);
     used=true;
-    const result=task.repositoryBinding?await runRepositoryTask(task,auth,repositoryConfig,{execute}):await execute(task,auth);
+    const result=task.repositoryBinding?await runRepositoryTask(task,auth,repositoryConfig,{execute,artifactsInbox}):await execute(task,auth);
     const credential=finalCredential??(!invokedCodex&&auth?{sequence:0,auth}:null);
     auth='';
     res.setHeader('cache-control','no-store');
     send({receipt:result,credential});
   }catch {auth='';send({state:'blocked',reason:'runtime_request_error'},500);}
+  finally{artifactsInbox=undefined;}
 });
 // Explicit handlers are required when Node is the container's PID 1.
 const shutdown=()=>{

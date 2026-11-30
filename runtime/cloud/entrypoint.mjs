@@ -2,7 +2,7 @@ import {WorkerEntrypoint} from 'cloudflare:workers';
 import {Container} from '@cloudflare/containers';
 import {executeOnce} from './execution-ledger.mjs';
 import {executeContainerTask} from './container-task.mjs';
-import {repositorySleepAfter} from '../repositories/deadline.mjs';
+import {repositoryRequestTimeoutMs,repositorySleepAfter} from '../repositories/deadline.mjs';
 
 export class CodexContainer extends Container {
   defaultPort=8080;
@@ -15,17 +15,28 @@ export class CodexContainer extends Container {
     if (!broker && !task.executionId) return {state:'blocked',reason:'credential_broker_unconfigured'};
     let repositoryConfig;
     if(task.repositoryBinding) {
-      try {repositoryConfig=await this.env.REPOSITORY_SERVICE?.executionConfig(task.repositoryBinding,task);}catch{}
+      try {repositoryConfig=await this.env.REPOSITORY_SERVICE?.executionConfig(task.repositoryBinding,task);}
+      catch(error){
+        const reason=error?.message;
+        if(reason==='artifacts_task_authority_missing'||reason==='artifacts_task_authority_changed')return {state:'blocked',reason,result:{containerStopped:true}};
+      }
       if(!repositoryConfig)return {state:'blocked',reason:'repository_binding_not_configured'};
     }
     this.sleepAfter=repositoryConfig?repositorySleepAfter(repositoryConfig):'3m';
     this.inFlightIdentity=identity;
     this.inFlight=executeOnce(this.ctx.storage,task,async()=>{
       if(task.executionId)return executeContainerTask(this,task,'',repositoryConfig);
+      const artifactsBroker=this.env.ARTIFACTS_BROKER;
+      if(repositoryConfig?.artifactsCredential&&!artifactsBroker)return {state:'blocked',reason:'artifacts_credential_broker_unconfigured',result:{containerStopped:true}};
       let grant;
       try {grant=await broker.waitForCredential(task.taskId);}catch{return {state:'blocked',reason:'credential_broker_unavailable'};}
       if(grant.kind!=='granted')return {state:'blocked',reason:grant.kind==='validation_failed'?'credential_validation_failed':'credential_reauthorization_required'};
-      return executeContainerTask(this,task,grant.auth,repositoryConfig,{broker,grant});
+      const artifacts=repositoryConfig?.artifactsCredential?{
+        broker:artifactsBroker,
+        request:{taskId:task.taskId,repository:repositoryConfig.source.repository,
+          deadline:Date.now()+repositoryRequestTimeoutMs(repositoryConfig)+180_000},
+      }:undefined;
+      return executeContainerTask(this,task,grant.auth,repositoryConfig,{broker,grant,artifacts});
     },fn=>this.ctx.blockConcurrencyWhile(fn)).finally(()=>{this.inFlight=null;this.inFlightIdentity=null;});
     return this.inFlight;
   }
@@ -35,7 +46,12 @@ export default class CodexRuntime extends WorkerEntrypoint {
   // invoke the RPC method. A task's UUID selects its own durable container.
   fetch() {return new Response('Not found',{status:404});}
   async repositoryCapabilities(binding) {
-    try{return await this.env.REPOSITORY_SERVICE?.capabilities(binding)??{configured:false};}catch{return {configured:false};}
+    try{
+      const available=await this.env.REPOSITORY_SERVICE?.capabilities(binding);
+      if(!available?.configured)return {configured:false};
+      if(available.repositoryAuthority&&!await this.env.ARTIFACTS_BROKER?.allows(available.repositoryAuthority.source.repository))return {configured:false};
+      return available;
+    }catch{return {configured:false};}
   }
   async execute(task) {
     if (!task || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(task.taskId) || typeof task.instructions!=='string' || !task.instructions.trim() || task.instructions.length>10000 || (task.verification!=null && task.verification!=='numeric_summary_v1')) return {state:'blocked',reason:'invalid_task'};
