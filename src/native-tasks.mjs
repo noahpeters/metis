@@ -1,3 +1,4 @@
+import { latestAttemptSQL as latestSQL, repositoryBindingSQL as bindingSQL, taskBoard } from './native-task-board.mjs';
 import { emailAllowed } from './ui/auth.mjs';
 import { executeStandaloneCodex } from './standalone-codex.mjs';
 import {safeExecutionProgress} from './repository-adapters/progress.mjs';
@@ -5,9 +6,7 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const json = (body,status=200)=>new Response(JSON.stringify(body),{status,headers:{'content-type':'application/json','cache-control':'no-store'}});
 const fail = (message,status=400)=>json({error:{message}},status);
 const attemptsSQL = `SELECT a.*,s.state,s.error,s.created_at AS queued_at,s.execution_started_at,s.updated_at,s.result_json,p.value AS progress_json,p.updated_at AS progress_updated_at,(SELECT j.state FROM repository_publication_jobs j WHERE j.attempt_id=a.id ORDER BY j.created_at DESC,j.rowid DESC LIMIT 1) AS publication_job_state FROM native_task_attempts a JOIN standalone_tasks s ON s.id=a.id LEFT JOIN repository_records p ON p.key='progress:'||a.id`;
-const latestSQL = `(SELECT a.id FROM native_task_attempts a WHERE a.task_id=t.id ORDER BY a.created_at DESC,a.rowid DESC LIMIT 1)`;
 const tasksSQL = `SELECT t.*,s.state AS execution_state,s.error,s.id AS attempt_id FROM native_tasks t LEFT JOIN standalone_tasks s ON s.id=${latestSQL}`;
-const bindingSQL = "NULLIF(CASE WHEN json_type(t.data_json,'$.repositoryBinding')='text' THEN json_extract(t.data_json,'$.repositoryBinding') END,'')";
 const bindingPattern = /^[a-z][a-z0-9_-]{0,63}$/;
 const taskLimit = 200;
 
@@ -28,6 +27,7 @@ export async function nativeTasksForIdentity(email,method,path,body,env,reposito
   const parts=path.split('/').filter(Boolean);
   if (parts[0]!=='api'||parts[1]!=='tasks'||parts.length>4) return fail('Not found',404);
   const id=parts[2],action=parts[3];
+  if (method === 'GET' && id === 'board' && !action) return json(await taskBoard(env.DB, taskLimit));
   if(id&&!uuid.test(id)) return fail('Invalid task ID',400);
   if(method==='GET'&&!action) {
     if(!id) {

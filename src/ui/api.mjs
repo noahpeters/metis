@@ -1,5 +1,5 @@
 const repositoryRoutes=new Set(["/api/repository-registrations","/api/task-repositories"]);
-export const allowedApiRequest = (method, pathname) => (method==="GET"&&repositoryRoutes.has(pathname))||(method==="POST"&&pathname==="/api/repository-registrations")|| ((method === "GET" && /^\/api\/tasks(?:\/[0-9a-f-]+)?$/.test(pathname)) || (method === "POST" && /^\/api\/tasks(?:\/[0-9a-f-]+\/(?:edit|dependencies|ready|cancel|start|rework|publish|observe))?$/.test(pathname))) || (method === "GET" && pathname === "/api/status");
+export const allowedApiRequest = (method, pathname) => (method==="GET"&&repositoryRoutes.has(pathname))||(method==="POST"&&pathname==="/api/repository-registrations")|| ((method === "GET" && (/^\/api\/tasks(?:\/[0-9a-f-]+)?$/.test(pathname) || pathname === "/api/tasks/board")) || (method === "POST" && /^\/api\/tasks(?:\/[0-9a-f-]+\/(?:edit|dependencies|ready|cancel|start|rework|publish|observe))?$/.test(pathname))) || (method === "GET" && pathname === "/api/status");
 
 export async function proxyApi(request, env, identity) {
   const url = new URL(request.url);

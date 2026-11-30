@@ -3,7 +3,8 @@
 Métis runs AI-assisted coding tasks on a hosted Codex runner. Create tasks,
 set dependencies, and follow execution on the **Tasks** page. **Repositories**
 manages the bindings that let tasks check out code and submit changes for
-review.
+review. **Operations** shows the native task board. Published reviews stay
+visible until Métis verifies integration and deployment.
 
 - [Native task workspace](docs/native-task-workspace.md)
 - [Repository administration](docs/repository-administration.md)

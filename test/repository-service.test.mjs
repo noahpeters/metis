@@ -2,7 +2,7 @@ import test from 'node:test';import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';import {readFileSync} from 'node:fs';
 import {generateKeyPairSync} from 'node:crypto';
 import {repositoryAdministration} from '../src/repository-admin.mjs';
-import {repositoryCatalog,validateRepositoryRegistration,repositoryRegistrationEnv,repositoryServiceFetch,issueRepositoryCapability,verifyRepositoryCapability,prepareRepositoryExecution,providerAuthorization,repositoryCapabilities} from '../src/repository-service.mjs';
+import {repositoryCatalog,validateRepositoryRegistration,repositoryRegistrationEnv,repositoryServiceFetch,issueRepositoryCapability,verifyRepositoryCapability,prepareRepositoryExecution,providerAuthorization,providerObservationAuthorization,repositoryCapabilities} from '../src/repository-service.mjs';
 import {repositoryStore} from '../src/repository-store.mjs';import {HttpRepositoryStore} from '../runtime/repositories/store.mjs';
 const claims={source:{adapter:'github',repository:'example/project',ref:'main'},binding:'example',taskId:'1'.repeat(36),logicalTaskId:'2'.repeat(36),executionId:'1'.repeat(36)};
 function fixture(t){const sql=new DatabaseSync(':memory:');t.after(()=>sql.close());for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0025_repository_object_grants.sql','0027_repository_registrations.sql'])sql.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
@@ -47,7 +47,13 @@ test('provider read authentication never falls back to an enrolled write credent
 test('GitHub App tokens are minted for one repository with separate read and publishing permissions',async t=>{
  const {generateKeyPairSync}=await import('node:crypto'),f=fixture(t),{privateKey}=generateKeyPairSync('rsa',{modulusLength:2048,privateKeyEncoding:{format:'pem',type:'pkcs8'},publicKeyEncoding:{format:'pem',type:'spki'}});Object.assign(f.env,{GITHUB_APP_ID:'123',GITHUB_APP_INSTALLATION_ID:'456',GITHUB_APP_PRIVATE_KEY:privateKey});const seen=[];
  const fetchImpl=async(url,options)=>{assert.equal(url,'https://api.github.com/app/installations/456/access_tokens');assert.match(options.headers.authorization,/^Bearer ey/);assert.equal(options.redirect,'manual');seen.push(JSON.parse(options.body));return Response.json({token:'fresh-scoped-installation-token'});};
- const read=await providerAuthorization(f.env,f.config,false,fetchImpl),write=await providerAuthorization(f.env,f.config,true,fetchImpl);assert.equal(read.token,write.token);await assert.rejects(providerAuthorization(f.env,f.config,false,async(url,options)=>{assert.equal(options.redirect,'manual');return new Response(null,{status:307,headers:{location:'https://evil.example'}});}));assert.deepEqual(seen,[{repositories:['project'],permissions:{contents:'read'}},{repositories:['project'],permissions:{contents:'write',pull_requests:'write',issues:'write'}}]);
+ const read=await providerAuthorization(f.env,f.config,false,fetchImpl),write=await providerAuthorization(f.env,f.config,true,fetchImpl);
+ const observe=await providerObservationAuthorization(f.env,{...f.config,requiredDeploymentWorkflows:['Deploy'],requiredChecks:['Verify']},fetchImpl);
+ assert.equal(read.token,write.token);assert.equal(observe.token,read.token);
+ await assert.rejects(providerAuthorization(f.env,f.config,false,async(url,options)=>{assert.equal(options.redirect,'manual');return new Response(null,{status:307,headers:{location:'https://evil.example'}});}));
+ assert.deepEqual(seen,[{repositories:['project'],permissions:{contents:'read'}},
+   {repositories:['project'],permissions:{contents:'write',pull_requests:'write',issues:'write'}},
+   {repositories:['project'],permissions:{pull_requests:'read',actions:'read',checks:'read',statuses:'read'}}]);
 });
 
 test('broker store rejects redirect responses without forwarding its bridge secret',async t=>{

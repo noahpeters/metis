@@ -88,7 +88,8 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
 
   await page.goto("https://localhost/");
   await page.getByRole("heading", { name: "Operations", exact: true }).waitFor();
-  assert.deepEqual(await page.getByRole("main").getByRole("heading").allTextContents(), ["Operations"]);
+  assert.deepEqual(await page.getByRole("region",{name:"Task board"}).getByRole("heading").allTextContents(),
+    ["Ready","In progress","Needs human attention","Completed"]);
   assert.equal(await page.getByRole("link", { name: "Operations",exact:true }).getAttribute("aria-current"), "page");
   assert.equal((await unauthorizedUi.fetch("https://localhost/")).status, 401);
   const binding = (await mf.getBindings("ui")).CONTROL_PLANE;
@@ -127,7 +128,7 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   await page.screenshot({path:join(artifacts,"native-tasks-mobile.png"),fullPage:true});
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
   await page.setViewportSize({width:1280,height:900});
-  await page.getByRole("link",{name:"All tasks",exact:true}).click();
+  await page.getByRole("button",{name:"All tasks",exact:true}).click();
   await page.getByRole("row",{name:/Execute dependent task/}).waitFor();
   await page.screenshot({path:join(artifacts,"task-queue-desktop.png"),fullPage:true});
   await page.getByRole("button",{name:"Status filter",exact:true}).click();
@@ -140,10 +141,11 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   await page.getByRole("searchbox",{name:"Search Tasks"}).press("Enter");
   await page.getByRole("row",{name:/Prepare task context/}).waitFor();
   assert.equal(await page.getByRole("row",{name:/Execute dependent task/}).count(),0);
-  await page.getByRole("button",{name:"Prepare task context actions"}).click();
-  await page.getByRole("menuitem",{name:"Open",exact:true}).click();
+  await page.getByRole("row",{name:/Prepare task context/}).getByText("Prepare task context",{exact:true}).click();
   await page.getByRole("heading",{name:"Prepare task context",exact:true}).waitFor();
   assert.equal(new URL(page.url()).pathname,'/tasks/'+parentId);
+  await page.getByRole("dialog",{name:"Prepare task context"}).waitFor();
+  assert.equal(await page.getByRole("heading",{name:"Task queue",includeHidden:true}).isVisible(),true);
   // Seed a provider receipt to verify the actual retained attempt deep link.
   const attemptId=crypto.randomUUID();
   await db.prepare("UPDATE native_tasks SET phase='ready' WHERE id=?").bind(parentId).run();
@@ -163,6 +165,7 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   assert.equal((await rejectedRework).status(),503);
   await page.getByRole('dialog',{name:'Rework submitted change'}).getByText('Repository binding is not configured',{exact:true}).waitFor();
   await page.getByRole('dialog',{name:'Rework submitted change'}).getByRole('button',{name:'Cancel',exact:true}).click();
+  await page.getByRole("button",{name:"All tasks",exact:true}).click();
 
   assert.equal((await unauthorizedUi.fetch("https://localhost/repositories")).status, 401);
   const crossOrigin = await ui.fetch("https://localhost/api/repository-registrations", {
@@ -206,7 +209,7 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   await page.getByRole("textbox",{name:"Instructions",exact:true}).fill("Read the registered repository.");
   await page.getByRole("button",{name:"Save task",exact:true}).click();
   await page.getByRole("heading",{name:"Registered repository task",exact:true}).waitFor();
-  await page.getByRole("link",{name:"All tasks",exact:true}).click();
+  await page.getByRole("button",{name:"All tasks",exact:true}).click();
   await page.getByLabel("Filter by repository binding").selectOption("browser-test");
   await page.getByRole("row",{name:/Registered repository task/}).waitFor();
   assert.equal(await page.getByRole("row",{name:/Execute dependent task/}).count(),0);
@@ -221,6 +224,21 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   await page.getByRole("link",{name:"Operations",exact:true}).click();
 
   await page.getByRole("heading", { name: "Operations", exact: true }).waitFor();
-  assert.deepEqual(await page.getByRole("main").getByRole("heading").allTextContents(), ["Operations"]);
+  assert.deepEqual(await page.getByRole("region",{name:"Task board"}).getByRole("heading").allTextContents(),
+    ["Ready","In progress","Needs human attention","Completed"]);
+  const completed = page.getByRole("region",{name:"Completed",exact:true});
+  const card = completed.getByRole("link",{name:"Prepare task context example"});
+  await card.waitFor();
+  assert.equal(await card.innerText(),"Prepare task context\nexample");
+  await card.click();
+  const drawer = page.getByRole("dialog",{name:"Prepare task context"});
+  await drawer.getByRole("heading",{name:"Task details",exact:true}).waitFor();
+  await drawer.getByRole("link",{name:"Open submitted change"}).waitFor();
+  assert.equal(new URL(page.url()).pathname,"/");
+  await drawer.getByRole("button",{name:"Close Prepare task context"}).click();
+  await page.getByRole("dialog").waitFor({state:"hidden"});
+  await db.prepare(`UPDATE standalone_tasks SET result_json=json_set(result_json,'$.repository.publication.observation',json(?)) WHERE id=?`)
+    .bind(JSON.stringify({review:{state:'integrated'},integration:{state:'integrated',revision:'landed'},deployment:{state:'succeeded',revision:'landed'}}),attemptId).run();
+  await card.waitFor({state:"hidden",timeout:10000});
   assert.equal(diagnostics.filter((line) => line.startsWith("[pageerror]")).length, 0);
 });

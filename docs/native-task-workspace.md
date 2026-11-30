@@ -26,6 +26,20 @@ Task data is not silently injected into the model prompt. A configured
 publication; see [repository adapter operations](repository-adapters-operations.md).
 Tasks without that field retain the standalone execution behavior.
 
+## Operations board
+
+- **Ready** shows tasks marked ready.
+- **In progress** shows queued and running attempts.
+- **Needs human attention** shows blocked or failed attempts and explicit review, publication, check, or deployment problems.
+- **Completed** shows published PRs and diffs awaiting review or deployment. Drafts, cancelled tasks, and completed runs with no submitted change stay in Tasks history.
+
+Cards and task rows open the same task drawer. Métis refreshes published reviews
+through the existing repository adapter on the ten-minute schedule. Verified
+deployment of the exact integrated revision removes the card. For GitHub
+repositories, configure required deployment workflows and grant the installed
+GitHub App Actions read access so Métis can verify the deployment. A missing
+deployment signal keeps the review visible.
+
 ## Records and execution
 
 Migration 0023 adds `native_tasks`, `native_task_dependencies`, and

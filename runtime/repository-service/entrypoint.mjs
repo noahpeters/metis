@@ -3,7 +3,7 @@ import {reviewBranchFor} from '../../src/repository-adapters/branch.mjs';
 import {cabinitronReviewPurpose} from '../repositories/cabinitron-review.mjs';
 import {WorkerEntrypoint} from 'cloudflare:workers';
 import {Container} from '@cloudflare/containers';
-import {repositoryServiceFetch,repositoryBinding,prepareRepositoryExecution,providerAuthorization,repositoryCapabilities,issueRepositoryCapability,repositoryCatalog,validateRepositoryRegistration,repositoryRegistrationEnv,matchesAuthority} from '../../src/repository-service.mjs';
+import {repositoryServiceFetch,repositoryBinding,prepareRepositoryExecution,providerAuthorization,providerObservationAuthorization,repositoryCapabilities,issueRepositoryCapability,repositoryCatalog,validateRepositoryRegistration,repositoryRegistrationEnv,matchesAuthority} from '../../src/repository-service.mjs';
 import {startArtifactsDelivery} from '../cloud/artifacts-delivery.mjs';
 import {stopContainerAndConfirm} from '../cloud/container-task.mjs';
 export class RepositoryPublisher extends Container {
@@ -33,7 +33,9 @@ export class RepositoryPublisher extends Container {
         artifacts={broker:this.env.ARTIFACTS_BROKER,request:{
           taskId:crypto.randomUUID(),repository:config.source.repository,deadline:Date.now()+420_000,
         }};
-      }else auth=await providerAuthorization(this.env,config,true);
+      }else auth=command.operation==='observe'
+        ?await providerObservationAuthorization(this.env,config)
+        :await providerAuthorization(this.env,config,true);
       if(config.machineReview){
         const reviewBranch=await reviewBranchFor(command.claims.logicalTaskId);
         const token=await issueRepositoryCapability(env,{...command.claims,purpose:cabinitronReviewPurpose,reviewBranch});

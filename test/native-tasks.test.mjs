@@ -212,3 +212,50 @@ test('the scheduled Worker drains native outboxes and discards old GitHub queue 
   await worker.scheduled(null,f.env);
   assert.deepEqual(f.env.DISPATCH_QUEUE.sent,[{type:'native_codex',taskId:run}]);
 });
+
+
+test('Operations tracks only active tasks and published reviews until exact deployment is observed',async t=>{
+  const f=fixture(t);
+  const ready=await f.create('Ready');
+  await f.action(ready,'ready');
+  await f.create('Draft');
+  const writeTask=async(title,state,publication)=>{
+    const task=await f.create(title),attempt=crypto.randomUUID();
+    f.sql.prepare("UPDATE native_tasks SET data_json=? WHERE id=?").run(JSON.stringify({repositoryBinding:'example'}),task);
+    f.sql.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor,result_json) VALUES (?,'Run',?,'codex',?)").run(attempt,state,JSON.stringify({repository:{binding:'example',publication}}));
+    f.sql.prepare("INSERT INTO native_task_attempts(id,task_id,requested_by,sent_at) VALUES (?,?,'tester@from-trees.com',unixepoch())").run(attempt,task);
+    return attempt;
+  };
+  await writeTask('Queued','queued');
+  await writeTask('Blocked','blocked');
+  await writeTask('Unpublished','completed',{state:'no_changes'});
+  await writeTask('Publication blocked','completed',{state:'blocked'});
+  const receipt={review:{id:'21',revision:'head',url:'https://github.com/example/project/pull/21'}};
+  const observed={
+    review:{state:'integrated'},
+    integration:{state:'integrated',revision:'landed'},
+    deployment:{state:'succeeded',revision:'landed'},
+  };
+  const pending=await writeTask('Awaiting deployment','completed',{state:'published',receipt,
+    observation:{...observed,deployment:{state:'succeeded',revision:'unrelated'}}});
+  await writeTask('Already deployed','completed',{state:'published',receipt,observation:observed});
+  const read=async()=>(await (await f.request('GET','/board')).json()).cards;
+  assert.equal((await f.request('GET','/board',null,'outsider@example.com')).status,403);
+  assert.deepEqual(Object.fromEntries((await read()).map(row=>[row.title,row.lane])),{
+    'Blocked':'attention','Publication blocked':'attention','Awaiting deployment':'completed','Queued':'in_progress','Ready':'ready',
+  });
+  assert.deepEqual((await read()).find(row=>row.title==='Awaiting deployment').repositoryBinding,'example');
+  await worker.scheduled(null,f.env);
+  await worker.scheduled(null,f.env);
+  const jobs=f.sql.prepare("SELECT id,attempt_id,mode FROM repository_publication_jobs").all();
+  assert.equal(jobs.length,1);
+  assert.equal(jobs[0].attempt_id,pending);
+  f.env.CODEX_RUNTIME.execute=async task=>{
+    assert.equal(task.repositoryOperation,'observe');
+    return {state:'completed',result:{taskId:pending,containerStopped:true,repository:{binding:'example',publication:{state:'published',receipt,observation:observed}}}};
+  };
+  await worker.queue({messages:[{body:{type:'native_repository_publish',taskId:jobs[0].id},attempts:1,
+    ack(){},retry(){assert.fail('observation retried');}}]},f.env);
+  assert.equal((await read()).some(row=>row.title==='Awaiting deployment'),false);
+  assert.equal((await f.request('GET','')).status,200);
+});

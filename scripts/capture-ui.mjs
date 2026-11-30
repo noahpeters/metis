@@ -27,7 +27,12 @@ const env = {
     },
   },
   CONTROL_PLANE: {
-    async nativeTasks(email,method,path){return {status:200,body:JSON.stringify(path==='/api/tasks'?{tasks:[taskFixture().task]}:taskFixture())};},
+    async nativeTasks(email,method,path){return {status:200,body:JSON.stringify(path==='/api/tasks/board'?{cards:[
+      {id:taskId,title:'Review board layout',lane:'ready',repositoryBinding:'metis'},
+      {id:attemptId,title:'Verify the runner receipt',lane:'in_progress',repositoryBinding:'metis-sandbox'},
+      {id:'attention-fixture',title:'Resolve branch feedback',lane:'attention',repositoryBinding:'cabinitron'},
+      {id:'completed-fixture',title:'Review the submitted update',lane:'completed',repositoryBinding:'metis'},
+    ]}:path==='/api/tasks'?{tasks:[taskFixture().task],bindings:[]}:taskFixture())};},
   },
 };
 
@@ -53,12 +58,15 @@ try {
   page.on("pageerror", (error) => failures.push(error.message));
   await page.goto(`http://127.0.0.1:${address.port}/`, { waitUntil: "domcontentloaded" });
   await page.getByRole("heading", { name: "Operations", exact: true }).waitFor();
-  assert.deepEqual(await page.getByRole("main").getByRole("heading").allTextContents(), ["Operations"]);
+  const board = page.getByRole("region",{name:"Task board"});
+  await board.getByRole("link",{name:"Review the submitted update metis"}).waitFor();
+  assert.equal(await board.evaluate(node=>getComputedStyle(node).gridTemplateColumns.split(" ").length),4);
   assert.equal(failures.length, 0, failures.join("\n"));
   await mkdir(join(root, "output/playwright"), { recursive: true });
   await page.screenshot({ path: screenshot, fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.screenshot({ path: mobileScreenshot, fullPage: true });
+  assert.equal(await board.evaluate(node=>getComputedStyle(node).gridTemplateColumns.split(" ").length),1);
   assert.equal(await page.getByRole("button",{name:"Open workspace navigation"}).isVisible(),true);
   await page.setViewportSize({width:1440,height:1000});
   await page.goto(`http://127.0.0.1:${address.port}/tasks/${taskId}`,{waitUntil:'domcontentloaded'});
