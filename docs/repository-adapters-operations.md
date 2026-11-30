@@ -383,3 +383,20 @@ compare the terminal API/D1 results and independently confirm the container
 stops. Verify native review bytes/check evidence before claiming publication
 success. Remove the temporary Cabinitron enrollment and local credential copies,
 while preserving GitHub enrollment, Safari login, and the existing gate/token.
+
+## Unattended Cabinitron review submission
+
+Set the protected production environment input `CABINITRON_ARTIFACTS_REMOTE`
+to the verified canonical Git remote. The existing reviewed release passes it
+to the repository Worker without printing it. Enroll `from-trees/cabinitron`
+in the broker's execution read policy and separate publisher write policy.
+The new `cabinitron` alias reuses the existing private store bridge. It stays
+unavailable if the enrolled store bridges disagree.
+
+Use `{"repositoryBinding":"cabinitron"}` when capturing a native task. Once
+started, Métis stages the Artifacts source, executes Codex, and submits a review
+for the resulting change using the private Cabinitron review binding. The
+publisher's capability authorizes reads and submission for the task's
+deterministic change branch, and Cabinitron records `service:metis` as the
+author. Human review and landing use the normal native controls. UI changes
+continue to require the configured before/after capture and media transport.

@@ -21,6 +21,7 @@ test('Worker Git proxy uses a supported redirect mode and refuses upstream redir
    }};`},
   {type:'ESModule',path:root+'src/repository-service.mjs'},
   {type:'ESModule',path:root+'src/github.mjs'},
+  {type:'ESModule',path:root+'runtime/repositories/cabinitron-review.mjs'},
   {type:'ESModule',path:root+'runtime/repositories/deadline.mjs'}
  ]}));
  t.after(()=>mf.dispose());
@@ -41,6 +42,7 @@ test('Worker broker locks, saves and reads D1 through a private authenticated se
     }};`},
    {type:'ESModule',path:root+'src/repository-service.mjs'},
    {type:'ESModule',path:root+'src/github.mjs'},
+  {type:'ESModule',path:root+'runtime/repositories/cabinitron-review.mjs'},
   {type:'ESModule',path:root+'runtime/repositories/deadline.mjs'}
   ]},
   {name:'store',d1Databases:{DB:'store-test'},bindings:{REPOSITORY_STORE_TOKEN:'test-bridge'},modules:[

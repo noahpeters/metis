@@ -34,7 +34,7 @@ export function createRepositoryAdapter({source,remote,store,authorization,retai
       operation??={intent,phase:'prepared'};await store.save(key,operation);
       try {
         if(provider.assertRepository)await provider.assertRepository();
-        const branch=git.branch(intent.changeId);
+        const branch=await git.branch(intent.changeId);
         if(intent.operation==='update'&&!operation.head)validateUpdatePrecondition(intent,{submittedChange:await read(intent.rework.previousPublication),targetSnapshot:await adapter.resolve({source})},origins);
         if(!operation.images){
           let images=[];

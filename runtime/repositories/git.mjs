@@ -1,3 +1,4 @@
+import {reviewBranchFor} from '../../src/repository-adapters/branch.mjs';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {mkdtemp,mkdir,rm,readFile,writeFile,lstat,open,readdir} from 'node:fs/promises';
@@ -87,7 +88,7 @@ export class GitRepository {
       return validateChangeSet({version:1,source:snapshot.source,baseRevision:snapshot.revision,changes},snapshot);
     });
   }
-  branch(changeId){return 'codex/metis-'+sha256(changeId).slice(0,40);}
+  branch(changeId){return reviewBranchFor(changeId);}
   async publishMedia(intent){
     return this.repository(intent.snapshot.revision,async root=>{
       await this.run(['-C',root,'read-tree','--empty']);const images=new Map();

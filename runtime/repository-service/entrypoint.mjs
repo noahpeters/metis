@@ -1,6 +1,8 @@
+import {reviewBranchFor} from '../../src/repository-adapters/branch.mjs';
+import {cabinitronReviewPurpose} from '../repositories/cabinitron-review.mjs';
 import {WorkerEntrypoint} from 'cloudflare:workers';
 import {Container} from '@cloudflare/containers';
-import {repositoryServiceFetch,repositoryBinding,prepareRepositoryExecution,providerAuthorization,repositoryCapabilities} from '../../src/repository-service.mjs';
+import {repositoryServiceFetch,repositoryBinding,prepareRepositoryExecution,providerAuthorization,repositoryCapabilities,issueRepositoryCapability} from '../../src/repository-service.mjs';
 import {startArtifactsDelivery} from '../cloud/artifacts-delivery.mjs';
 import {stopContainerAndConfirm} from '../cloud/container-task.mjs';
 export class RepositoryPublisher extends Container {
@@ -30,6 +32,12 @@ export class RepositoryPublisher extends Container {
           taskId:crypto.randomUUID(),repository:config.source.repository,deadline:Date.now()+420_000,
         }};
       }else auth=await providerAuthorization(this.env,config,true);
+      if(config.machineReview){
+        const reviewBranch=await reviewBranchFor(command.claims.logicalTaskId);
+        const token=await issueRepositoryCapability(this.env,{...command.claims,purpose:cabinitronReviewPurpose,reviewBranch});
+        config.reviewTransport={origin:this.env.REPOSITORY_PUBLIC_ORIGIN+'/v1/repositories/'+config.binding+'/native-review',token};
+        delete config.session;
+      }
       phase='startup';
       await this.startAndWaitForPorts({ports:8080,startOptions:{envVars:{METIS_PUBLISHER_CONFIG:JSON.stringify({...config,...auth})}},cancellationOptions:{instanceGetTimeoutMS:60000,portReadyTimeoutMS:30000}});
       phase='request';

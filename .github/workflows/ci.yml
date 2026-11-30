@@ -123,7 +123,17 @@ jobs:
       - name: Apply D1 migrations
         run: npm run db:migrate:production
       - name: Deploy repository proxy and publisher
-        run: npm run deploy:repository:production
+        env:
+          CABINITRON_ARTIFACTS_REMOTE: ${{ secrets.CABINITRON_ARTIFACTS_REMOTE }}
+        run: |
+          if [[ -z "$CABINITRON_ARTIFACTS_REMOTE" ]]; then
+            npm run deploy:repository:production
+            exit
+          fi
+          secret_file="$(mktemp)"
+          trap 'rm -f "$secret_file"' EXIT
+          node -e 'process.stdout.write(JSON.stringify({CABINITRON_ARTIFACTS_REMOTE:process.env.CABINITRON_ARTIFACTS_REMOTE}))' > "$secret_file"
+          npm run deploy:repository:production -- --secrets-file "$secret_file"
       - name: Deploy private Codex container runtime
         run: npm run deploy:codex:production
       - name: Deploy control-plane Worker

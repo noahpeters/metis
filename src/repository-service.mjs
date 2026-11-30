@@ -1,3 +1,4 @@
+import {cabinitronRepository,cabinitronReviewOrigin,cabinitronReviewPurpose,cabinitronReviewRequest} from '../runtime/repositories/cabinitron-review.mjs';
 import {createGithubAppJwt} from './github.mjs';
 import {repositoryLeaseSeconds,repositoryCapabilitySeconds} from '../runtime/repositories/deadline.mjs';
 const uuid=/^[a-f0-9-]{36}$/;
@@ -25,7 +26,19 @@ export async function verifyRepositoryCapability(env,token,now=Math.floor(Date.n
   const claims=JSON.parse(new TextDecoder().decode(decode(parts[0]))),config=repositoryBinding(env,claims.binding);requireAuthority(claims.repositoryAuthority,config);requireValue((claims.readOnlyDiagnostic===true)===(config.readOnlyDiagnostic===true)&&Number.isInteger(claims.expires)&&claims.expires>now&&claims.expires<=now+repositoryCapabilitySeconds(config)&&/^[a-z][a-z0-9_-]{0,63}$/.test(claims.binding)&&uuid.test(claims.taskId)&&uuid.test(claims.logicalTaskId)&&uuid.test(claims.executionId));return claims;
 }
 export function repositoryBinding(env,binding){
-  const bindings=JSON.parse(env.REPOSITORY_PROVIDERS_JSON??'{}');requireValue(Object.hasOwn(bindings,binding));const config=bindings[binding],url=new URL(config.remote);
+  const bindings=JSON.parse(env.REPOSITORY_PROVIDERS_JSON??'{}');
+  let config=Object.hasOwn(bindings,binding)?bindings[binding]:undefined;
+  if(binding==='cabinitron'&&env.CABINITRON_ARTIFACTS_REMOTE&&env.CABINITRON_REVIEWS?.fetch){
+    // The existing enrollments identify the shared private D1 bridge. Refuse
+    // to inherit a bridge if the enrollments disagree about its destination.
+    const stores=new Map(Object.values(bindings).flatMap(row=>row?.store?.origin&&row.store.token?
+      [[JSON.stringify([row.store.origin,row.store.token]),row.store]]:[]));
+    requireValue(stores.size===1);
+    config={...config,source:{adapter:'artifacts',repository:cabinitronRepository,ref:'main'},
+      remote:env.CABINITRON_ARTIFACTS_REMOTE,origin:cabinitronReviewOrigin,store:stores.values().next().value,
+      machineReview:true,readOnlyDiagnostic:false};
+  }
+  requireValue(config);const url=new URL(config.remote);
   requireValue(['github','artifacts'].includes(config.source?.adapter)&&url.protocol==='https:'&&!url.username&&!url.password&&!url.search&&!url.hash&&config.store?.origin&&config.store?.token);
   if(config.source.adapter==='github')requireValue(url.origin==='https://github.com'&&url.pathname==='/'+config.source.repository+'.git');
   else requireValue(/^[a-f0-9]{32}\.artifacts\.cloudflare\.net$/.test(url.hostname)&&url.href==='https://'+url.hostname+'/git/'+config.source.repository+'.git');
@@ -43,7 +56,7 @@ export async function prepareRepositoryExecution(env,binding,task){
   return {source:config.source,remote:artifacts?config.remote:prefix+'/git',...(artifacts?{artifactsCredential:true}:{authorization:'Bearer '+token}),broker:{origin:prefix+'/commands',token},store:{origin:prefix+'/store',token},reviewOrigin:config.origin,executionTimeoutMs:config.executionTimeoutMs,readOnlyDiagnostic:config.readOnlyDiagnostic===true,setupCommands:config.setupCommands,capture:config.capture,captureCommandOutput:config.captureCommandOutput===true,taskUiOrigin:config.taskUiOrigin};
 }
 export function repositoryCapabilities(env,binding){
-  try{const c=repositoryBinding(env,binding);const app=!!(env.GITHUB_APP_PRIVATE_KEY&&env.GITHUB_APP_ID&&env.GITHUB_APP_INSTALLATION_ID);const read=c.source.adapter==='github'?(app||c.readToken):true;const write=c.source.adapter==='github'?(app||c.token):c.session;return {configured:c.readOnlyDiagnostic!==true&&!!(read&&write&&env.REPOSITORY_CAPABILITY_KEY&&env.REPOSITORY_PUBLIC_ORIGIN),canRework:c.source.adapter==='github',hasCapture:!!c.capture,hasMedia:!!(c.media||c.artifactsMedia||c.allowPublicMediaBranch),...(c.source.adapter==='artifacts'?{repositoryAuthority:{source:c.source,remote:c.remote}}:{})};}catch{return {configured:false};}
+  try{const c=repositoryBinding(env,binding);const app=!!(env.GITHUB_APP_PRIVATE_KEY&&env.GITHUB_APP_ID&&env.GITHUB_APP_INSTALLATION_ID);const read=c.source.adapter==='github'?(app||c.readToken):true;const write=c.source.adapter==='github'?(app||c.token):(c.session||c.machineReview===true);return {configured:c.readOnlyDiagnostic!==true&&!!(read&&write&&env.REPOSITORY_CAPABILITY_KEY&&env.REPOSITORY_PUBLIC_ORIGIN),canRework:c.source.adapter==='github',hasCapture:!!c.capture,hasMedia:!!(c.media||c.artifactsMedia||c.allowPublicMediaBranch),...(c.source.adapter==='artifacts'?{repositoryAuthority:{source:c.source,remote:c.remote}}:{})};}catch{return {configured:false};}
 }
 export async function providerAuthorization(env,config,write=false,fetchImpl=fetch){
   requireValue(!write||config.readOnlyDiagnostic!==true);
@@ -65,8 +78,14 @@ async function requireGrantedContent(env,scope,value){
 }
 export async function repositoryServiceFetch(request,env,{fetchImpl=fetch,publish=command=>env.PUBLISHER.getByName('publisher').run(command)}={}){
   try{
-    const url=new URL(request.url),match=/^\/v1\/repositories\/([a-z][a-z0-9_-]{0,63})\/(git(?:\/.*)?|store|commands)$/.exec(url.pathname);if(!match)return json({error:'not_found'},404);
+    const url=new URL(request.url),match=/^\/v1\/repositories\/([a-z][a-z0-9_-]{0,63})\/(git(?:\/.*)?|store|commands|native-review)$/.exec(url.pathname);if(!match)return json({error:'not_found'},404);
     const claims=await verifyRepositoryCapability(env,(request.headers.get('authorization')??'').replace(/^Bearer /,''));requireValue(claims.binding===match[1]);const config=repositoryBinding(env,claims.binding),route=match[2];requireValue(claims.source?.adapter===config.source.adapter&&claims.source?.repository===config.source.repository&&claims.source?.ref===config.source.ref);
+    if(route==='native-review'){
+      requireValue(request.method==='POST'&&!url.search&&config.machineReview===true&&
+        config.source.repository===cabinitronRepository&&claims.purpose===cabinitronReviewPurpose);
+      return await cabinitronReviewRequest(env.CABINITRON_REVIEWS,claims.reviewBranch,await boundedJSON(request));
+    }
+    requireValue(claims.purpose===undefined);
     if(route==='git'||route.startsWith('git/')){
       requireValue(route.startsWith('git/')&&config.source.adapter==='github');
       const suffix=route.slice(3),query=[...url.searchParams.entries()];
