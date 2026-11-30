@@ -2,7 +2,7 @@ import { workspaceShell } from './workspace-shell.mjs';
 import { authenticate } from "./auth.mjs";
 import { proxyApi } from "./api.mjs";
 
-const assetPaths = new Set(["/app.css", "/app.js", "/pacing.js", "/build/assets/workspaces.js", "/build/assets/stylex.css"]);
+const assetPaths = new Set(["/build/assets/workspaces.js", "/build/assets/stylex.css"]);
 
 export default { async fetch(request, env) {
   const url = new URL(request.url);
@@ -15,7 +15,7 @@ export default { async fetch(request, env) {
     const nonce = crypto.randomUUID();
     const page = url.pathname === "/" ? "operations" : url.pathname === "/repositories" ? "repositories" : "tasks";
     const csp = `default-src 'self'; style-src 'self' 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'`;
-    return new Response(workspaceShell(page, identity.email, nonce), {
+    return new Response(workspaceShell(page, nonce), {
       headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "content-security-policy": csp },
     });
   } catch {

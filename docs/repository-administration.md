@@ -2,8 +2,6 @@
 
 Open **Repositories** in Métis to see native task aliases, branches, and
 credential bindings. Existing protected registrations appear automatically.
-The GitHub issue-intake section lists repositories enrolled in the separate
-Issues and Projects scheduler.
 
 ## Add a native task repository
 
@@ -29,14 +27,11 @@ GitHub App installation, Artifacts broker enrollment, and private review
 credentials are provisioned separately. The page offers existing bindings and
 stores their names alongside repository settings.
 
-## Codex Cloud and issue intake
+## Codex execution
 
-The optional **Codex Cloud environment URL** is a setup reference. Native tasks
-use the hosted Métis runner and its existing Codex credential broker binding.
-For GitHub issue dispatch, create and share the matching environment in Codex
-Cloud. The GitHub integration resolves the environment for the repository.
-Follow [Add a repository to Metis](new-repository-setup.md) to enable issue
-intake and verify dispatch.
+Native tasks use the hosted Métis runner and its Codex credential broker
+binding. An optional Codex Cloud environment URL remains a reference link.
+GitHub Issues and Projects do not create or update Métis tasks.
 
 ## Administration access
 

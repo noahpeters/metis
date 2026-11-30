@@ -7,6 +7,10 @@ const fail = (message,status=400)=>json({error:{message}},status);
 const attemptsSQL = `SELECT a.*,s.state,s.error,s.created_at AS queued_at,s.execution_started_at,s.updated_at,s.result_json,p.value AS progress_json,p.updated_at AS progress_updated_at,(SELECT j.state FROM repository_publication_jobs j WHERE j.attempt_id=a.id ORDER BY j.created_at DESC,j.rowid DESC LIMIT 1) AS publication_job_state FROM native_task_attempts a JOIN standalone_tasks s ON s.id=a.id LEFT JOIN repository_records p ON p.key='progress:'||a.id`;
 const latestSQL = `(SELECT a.id FROM native_task_attempts a WHERE a.task_id=t.id ORDER BY a.created_at DESC,a.rowid DESC LIMIT 1)`;
 const tasksSQL = `SELECT t.*,s.state AS execution_state,s.error,s.id AS attempt_id FROM native_tasks t LEFT JOIN standalone_tasks s ON s.id=${latestSQL}`;
+const bindingSQL = "NULLIF(CASE WHEN json_type(t.data_json,'$.repositoryBinding')='text' THEN json_extract(t.data_json,'$.repositoryBinding') END,'')";
+const bindingPattern = /^[a-z][a-z0-9_-]{0,63}$/;
+const taskLimit = 200;
+
 function taskView(row) {
   const {data_json,mutation_token,...task}=row;
   return {...task,data:JSON.parse(data_json),state:task.execution_state??task.phase};
@@ -18,7 +22,7 @@ function attemptView(row) {
   const observed_progress=progress?{...progress,updated_at:progress_updated_at,running:row.state==='running'}:null;
   return {...attempt,result,observed_progress,thread_id:result?.threadId??observed_progress?.threadId??null,url:`/tasks/${row.task_id}/attempts/${row.id}`};
 }
-export async function nativeTasksForIdentity(email,method,path,body,env) {
+export async function nativeTasksForIdentity(email,method,path,body,env,repositoryBinding=null) {
   if (!emailAllowed(email)) return fail('A verified from-trees.com identity is required',403);
   email=email.trim().toLowerCase();
   const parts=path.split('/').filter(Boolean);
@@ -27,8 +31,15 @@ export async function nativeTasksForIdentity(email,method,path,body,env) {
   if(id&&!uuid.test(id)) return fail('Invalid task ID',400);
   if(method==='GET'&&!action) {
     if(!id) {
-      const rows=await env.DB.prepare(tasksSQL+' ORDER BY t.created_at DESC,t.rowid DESC LIMIT 200').all();
-      return json({tasks:rows.results.map(taskView),limit:200});
+      if (repositoryBinding !== null && repositoryBinding !== '-' && (typeof repositoryBinding !== 'string' || !bindingPattern.test(repositoryBinding)))
+        return fail('Invalid repository binding filter');
+      const where = repositoryBinding === null ? '' : repositoryBinding === '-' ? ` WHERE ${bindingSQL} IS NULL` : ` WHERE ${bindingSQL}=?`;
+      const args = repositoryBinding !== null && repositoryBinding !== '-' ? [repositoryBinding] : [];
+      const [rows, bindings] = await env.DB.batch([
+        env.DB.prepare(tasksSQL + where + ' ORDER BY t.created_at DESC,t.rowid DESC LIMIT ?').bind(...args, taskLimit),
+        env.DB.prepare(`SELECT DISTINCT ${bindingSQL} AS binding FROM native_tasks t WHERE ${bindingSQL} IS NOT NULL ORDER BY binding`),
+      ]);
+      return json({ tasks: rows.results.map(taskView), limit: taskLimit, bindings: bindings.results.map(row => row.binding).filter(binding => bindingPattern.test(binding)) });
     }
     const row=await env.DB.prepare(tasksSQL+' WHERE t.id=?').bind(id).first();
     if(!row)return fail('Task not found',404);

@@ -8,7 +8,7 @@ import {proxyApi} from '../src/ui/api.mjs';
 function fixture(t){
   const sql=new DatabaseSync(':memory:');t.after(()=>sql.close());
   for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql'])sql.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
-  const DB={prepare(query){let args=[];return {bind(...v){args=v;return this;},async first(){return sql.prepare(query).get(...args)??null;},async all(){return {results:sql.prepare(query).all(...args)};},async run(){return {meta:{changes:Number(sql.prepare(query).run(...args).changes)}};}};},async batch(statements){sql.exec('BEGIN');try{const out=[];for(const s of statements)out.push(await s.run());sql.exec('COMMIT');return out;}catch(e){sql.exec('ROLLBACK');throw e;}}};
+  const DB={prepare(query){let args=[];return {bind(...v){args=v;return this;},async first(){return sql.prepare(query).get(...args)??null;},async all(){return {results:sql.prepare(query).all(...args)};},async run(){return {meta:{changes:Number(sql.prepare(query).run(...args).changes)}};},async batchResult(){return query.startsWith('SELECT') ? this.all() : this.run();}};},async batch(statements){sql.exec('BEGIN');try{const out=[];for(const s of statements)out.push(await s.batchResult());sql.exec('COMMIT');return out;}catch(e){sql.exec('ROLLBACK');throw e;}}};
   const env={DB,STANDALONE_CODEX_ENABLED:'true',CODEX_RUNTIME:{async execute(task){return {state:'completed',result:{operation:'codex_exec',taskId:task.taskId,billingMode:'included_subscription',exitCode:0,turnCompleted:true,threadId:'real-thread-test',commandCount:2,containerStopped:true}};}},DISPATCH_QUEUE:{sent:[],async send(body){this.sent.push(body);}}};
   const request=(method,path='',body,email='tester@from-trees.com')=>nativeTasksForIdentity(email,method,'/api/tasks'+path,body,env);
   async function create(title='Task'){const id=crypto.randomUUID();assert.equal((await request('POST','',{id,title,instructions:'Write and execute code',data:{project:'example'}})).status,201);return id;}
@@ -176,4 +176,39 @@ test('native Artifacts assignments pin the trusted source rather than accepting 
   const detail=await f.get(id);
   assert.equal(detail.task.state,'completed');
   assert.equal(detail.attempts[0].repository_authority_json,undefined);
+});
+
+
+test('binding filter is applied before the latest-task limit and includes standalone tasks',async t=>{
+  const f=fixture(t);
+  const old=crypto.randomUUID();
+  f.sql.prepare("INSERT INTO native_tasks(id,title,instructions,data_json,created_by,created_at) VALUES (?,'Older binding','Run',?,'tester@from-trees.com',1)")
+    .run(old,JSON.stringify({repositoryBinding:'retired-alias'}));
+  for(let i=0;i<201;i++)await f.create('Standalone '+i);
+  const list=async filter=>(await (await nativeTasksForIdentity('tester@from-trees.com','GET','/api/tasks',null,f.env,filter)).json());
+  assert.deepEqual((await list(null)).bindings,['retired-alias']);
+  assert.equal((await list(null)).tasks.some(task=>task.id===old),false);
+  assert.deepEqual((await list('retired-alias')).tasks.map(task=>task.id),[old]);
+  assert.equal((await list('-')).tasks.length,200);
+  assert.equal((await nativeTasksForIdentity('tester@from-trees.com','GET','/api/tasks',null,f.env,'bad/binding')).status,400);
+});
+
+test('the scheduled Worker drains native outboxes and discards old GitHub queue messages',async t=>{
+  const f=fixture(t);
+  for(const url of ['/webhooks/github','/callbacks/codex']){
+    assert.equal((await worker.fetch(new Request('https://metis.example'+url,{method:'POST'}),f.env)).status,404);
+  }
+  let acknowledgements=0;
+  await worker.queue({messages:['intake','dispatch','revision'].map(type=>({
+    body:{type,taskId:'old-issue'},ack(){acknowledgements++;},retry(){assert.fail('retired intake should not retry');},
+  }))},{});
+  assert.equal(acknowledgements,3);
+  const id=await f.create();
+  await f.action(id,'ready');
+  const run=crypto.randomUUID();
+  await f.action(id,'start',{attempt_id:run});
+  f.env.DISPATCH_QUEUE.sent.length=0;
+  f.sql.prepare('UPDATE native_task_attempts SET sent_at=NULL WHERE id=?').run(run);
+  await worker.scheduled(null,f.env);
+  assert.deepEqual(f.env.DISPATCH_QUEUE.sent,[{type:'native_codex',taskId:run}]);
 });

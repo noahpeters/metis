@@ -1,5 +1,7 @@
 # Add a repository to Metis
 
+> Historical reference. The GitHub Issues and Projects scheduler has been retired. For current operation, see [Native task workspace](native-task-workspace.md) and [Repository administration](repository-administration.md).
+
 For native Métis tasks, use [Repository administration](repository-administration.md).
 This runbook covers the GitHub Issues and Projects scheduler.
 

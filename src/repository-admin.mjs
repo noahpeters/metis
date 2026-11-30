@@ -11,8 +11,7 @@ export async function repositoryAdministration(email,method,body,env,taskChoices
     if(method==='GET'){
       const catalog=await env.CODEX_RUNTIME.repositoryCatalog();
       if(taskChoices)return json({repositories:catalog.repositories.filter(repo=>repo.configured).map(({binding,repository,ref})=>({binding,repository,ref}))});
-      const issueTargets=String(env.ALLOWED_REPOSITORIES??'').split(',').map(repo=>repo.trim()).filter(Boolean);
-      return json({...catalog,canManage,issueTargets});
+      return json({...catalog,canManage});
     }
     if(method!=='POST')return fail('Method not allowed.',405);
     if(!canManage)return fail('Repository administrator access is required.',403);

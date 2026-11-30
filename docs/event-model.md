@@ -1,5 +1,7 @@
 # Event model
 
+> Historical reference. The GitHub Issues and Projects scheduler has been retired. For current operation, see [Native task workspace](native-task-workspace.md) and [Repository administration](repository-administration.md).
+
 ## GitHub intake
 
 Metis receives native GitHub App webhooks at `POST /webhooks/github`. `X-GitHub-Delivery` is the idempotency key. Before lifecycle handling, Metis stores the normalized event in D1 and advances its delivery through `received`, `queued`, `processing`, `completed`, or `failed`. A retry is considered a duplicate only after completion; incomplete deliveries are resumed on retry and bounded scheduled restart reconciliation. Lifecycle handlers remain idempotent against stable task, PR, SHA, workflow, and transition identities.
