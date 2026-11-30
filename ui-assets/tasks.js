@@ -1,5 +1,8 @@
+import {createTaskRepositoryPicker} from '/build/assets/repositories.js';
+
 const $=selector=>document.querySelector(selector);
-let taskRepositories=[];
+const renderRepositoryPicker=createTaskRepositoryPicker($('#task-repository-picker'));
+let taskRepositories=[],repositoryBinding='',repositoryError='';
 let tasks=[],selected=null,detail=null,editing=false,busy=false,refreshing=false;
 const el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n;};
 const date=value=>value?new Date(value*1000).toLocaleString():'—';
@@ -76,20 +79,18 @@ function renderDetail(){
     panel.append(article);
   }
 }
-function showRepositoryChoices(binding=''){
-  const select=$('#task-repository');
-  select.replaceChildren(new Option('Standalone task',''));
-  for(const row of taskRepositories)select.add(new Option(row.repository+' · '+row.binding,row.binding));
-  if(binding&&!taskRepositories.some(row=>row.binding===binding))select.add(new Option(binding,binding));
-  select.value=binding;
+function showRepositoryChoices(binding=repositoryBinding){
+  repositoryBinding=binding;
+  renderRepositoryPicker({binding,choices:taskRepositories,onChange:chooseRepository,error:repositoryError});
 }
 async function loadRepositoryChoices(form){
   try{
     const response=await fetch('/api/task-repositories');
-    if(!response.ok)return;
+    if(!response.ok)throw Error();
     taskRepositories=(await response.json()).repositories;
-    if(form.open)showRepositoryChoices($('#task-repository').value);
-  }catch{}
+    repositoryError='';
+  }catch{repositoryError='Could not load registered repositories.';}
+  if(form.open)showRepositoryChoices();
 }
 function openForm(task){
   editing=!!task;
@@ -103,19 +104,20 @@ function openForm(task){
   form.showModal();
   void loadRepositoryChoices(form);
 }
-$('#task-repository').onchange=()=>{
+function chooseRepository(binding){
   try{
-    const field=$('#task-data'),data=JSON.parse(field.value),binding=$('#task-repository').value;
+    const field=$('#task-data'),data=JSON.parse(field.value);
     if(!data||typeof data!=='object'||Array.isArray(data))throw Error();
     if(binding)data.repositoryBinding=binding;
     else delete data.repositoryBinding;
     field.value=JSON.stringify(data,null,2);
     $('#task-form-error').textContent='';
+    showRepositoryChoices(binding);
   }catch{
     showRepositoryChoices();
     $('#task-form-error').textContent='Fix the task data before choosing a repository.';
   }
-};
+}
 $('#task-data').oninput=()=>{
   try{
     const binding=JSON.parse($('#task-data').value)?.repositoryBinding;
