@@ -38,6 +38,7 @@
     ]
   },
   "vars": {
+    "NATIVE_CODEX_CAPACITY": "3",
     "ALLOWED_REPOSITORIES": "noahpeters/metis-sandbox,noahpeters/metis,noahpeters/from-trees-studio,noahpeters/H2",
     "CODEX_DISPATCH_MODE": "github_integration",
     "CODEX_GITHUB_INTEGRATION_ENABLED": "true",
