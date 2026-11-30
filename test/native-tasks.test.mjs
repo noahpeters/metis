@@ -84,6 +84,21 @@ test('three-slot admission counts an ambiguous shutdown as one slot and preserve
   assert.equal((await f.action(c,'start',{attempt_id:crypto.randomUUID()})).status,409);
   assert.equal((await f.get(old)).attempts[0].error,'unconfirmed shutdown');
 });
+test('cancelled native and standalone Codex records ignore late queue deliveries',async t=>{
+  const f=fixture(t),id=await f.create();
+  await f.action(id,'ready');
+  const nativeId=crypto.randomUUID(),standaloneId=crypto.randomUUID();
+  assert.equal((await f.action(id,'start',{attempt_id:nativeId})).status,202);
+  f.sql.prepare("UPDATE standalone_tasks SET state='cancelled' WHERE id=?").run(nativeId);
+  f.sql.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor) VALUES (?,'old','cancelled','codex')").run(standaloneId);
+  f.env.CODEX_RUNTIME.execute=async()=>assert.fail('cancelled task must never reach Codex');
+  const messages=[{type:'native_codex',taskId:nativeId},{type:'standalone_codex',taskId:standaloneId}];
+  let acknowledgements=0;
+  await worker.queue({messages:messages.map(body=>({body,attempts:1,ack(){acknowledgements++;},retry(){assert.fail('cancelled task retried');}}))},f.env);
+  assert.equal(acknowledgements,2);
+  assert.equal((await f.get(id)).task.state,'cancelled');
+  assert.equal(f.sql.prepare('SELECT state FROM standalone_tasks WHERE id=?').get(standaloneId).state,'cancelled');
+});
 test('native UI proxy forwards verified identity and rejects cross-origin writes and oversized bodies',async()=>{
   let call;const env={CONTROL_PLANE:{async nativeTasks(...args){call=args;return {status:200,body:'{}'};}}};
   const identity={email:'tester@from-trees.com'};

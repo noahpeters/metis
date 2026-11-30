@@ -2,7 +2,7 @@
 // control-plane isolate. The runtime durably deduplicates execution by task ID.
 export async function executeStandaloneCodex(env,id,attempts=1,repositoryTask=null) {
   const row=await env.DB.prepare("SELECT id,instructions,state,verification FROM standalone_tasks WHERE id=? AND executor='codex'").bind(id).first();
-  if (!row || ['completed','failed','blocked'].includes(row.state)) return;
+  if (!row || !['queued','running'].includes(row.state)) return;
   if (env.STANDALONE_CODEX_ENABLED!=='true' || !env.CODEX_RUNTIME) {
     await env.DB.prepare("UPDATE standalone_tasks SET state='blocked',error='Cloud Codex runtime is disabled or unavailable',updated_at=unixepoch() WHERE id=? AND state IN ('queued','running')").bind(id).run();
     return;
