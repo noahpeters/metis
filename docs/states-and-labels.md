@@ -1,5 +1,7 @@
 # States and labels
 
+> Historical reference. The GitHub Issues and Projects scheduler has been retired. For current operation, see [Native task workspace](native-task-workspace.md) and [Repository administration](repository-administration.md).
+
 GitHub labels are visible task state; D1 stores finer runtime state.
 
 | State | Label | Meaning |

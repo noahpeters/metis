@@ -152,11 +152,32 @@ export async function validateRepositoryRegistration(env,input,fetchImpl=fetch){
 }
 export async function providerAuthorization(env,config,write=false,fetchImpl=fetch){
   requireValue(!write||config.readOnlyDiagnostic!==true);
+  const permissions=write?{contents:'write',pull_requests:'write',issues:'write'}:{contents:'read'};
+  return githubAuthorization(env,config,permissions,write?config.token:config.readToken,fetchImpl);
+}
+
+export async function providerObservationAuthorization(env,config,fetchImpl=fetch){
+  const permissions={pull_requests:'read'};
+  if(config.requiredDeploymentWorkflows?.length)permissions.actions='read';
+  if(config.requiredChecks?.length)Object.assign(permissions,{checks:'read',statuses:'read'});
+  return githubAuthorization(env,config,permissions,config.token??config.readToken,fetchImpl);
+}
+
+async function githubAuthorization(env,config,permissions,token,fetchImpl){
   requireValue(config.source.adapter==='github');
-  if(env.GITHUB_APP_ID&&env.GITHUB_APP_INSTALLATION_ID&&env.GITHUB_APP_PRIVATE_KEY){
-    const jwt=await createGithubAppJwt(env.GITHUB_APP_ID,env.GITHUB_APP_PRIVATE_KEY),r=await fetchImpl('https://api.github.com/app/installations/'+env.GITHUB_APP_INSTALLATION_ID+'/access_tokens',{method:'POST',redirect:'manual',headers:{authorization:'Bearer '+jwt,'content-type':'application/json','user-agent':'metis-repository-service','x-github-api-version':'2022-11-28'},body:JSON.stringify({repositories:[config.source.repository.split('/')[1]],permissions:write?{contents:'write',pull_requests:'write',issues:'write'}:{contents:'read'}}),signal:AbortSignal.timeout(30000)});requireValue(r.ok);const d=await r.json();requireValue(d.token);return {token:d.token,authorization:'Basic '+btoa('x-access-token:'+d.token)};
+  if(githubAppConfigured(env)){
+    const jwt=await createGithubAppJwt(env.GITHUB_APP_ID,env.GITHUB_APP_PRIVATE_KEY);
+    const response=await fetchImpl('https://api.github.com/app/installations/'+env.GITHUB_APP_INSTALLATION_ID+'/access_tokens',{
+      method:'POST',redirect:'manual',
+      headers:{authorization:'Bearer '+jwt,'content-type':'application/json','user-agent':'metis-repository-service','x-github-api-version':'2022-11-28'},
+      body:JSON.stringify({repositories:[config.source.repository.split('/')[1]],permissions}),
+      signal:AbortSignal.timeout(30000),
+    });
+    requireValue(response.ok);
+    ({token}=await response.json());
   }
-  const token=write?config.token:config.readToken;requireValue(token);return {token,authorization:'Basic '+btoa('x-access-token:'+token)};
+  requireValue(token);
+  return {token,authorization:'Basic '+btoa('x-access-token:'+token)};
 }
 async function boundedJSON(request,max=1024*1024){const reader=request.body?.getReader();requireValue(reader);let count=0;const chunks=[];try{while(true){const {done,value}=await reader.read();if(done)break;count+=value.length;requireValue(count<=max);chunks.push(value);}}catch(e){await reader.cancel().catch(()=>{});throw e;}const bytes=new Uint8Array(count);let at=0;for(const chunk of chunks){bytes.set(chunk,at);at+=chunk.length;}return JSON.parse(new TextDecoder().decode(bytes));}
 async function storeCall(env,config,body){requireValue(env.REPOSITORY_STORE?.fetch);const r=await env.REPOSITORY_STORE.fetch(config.store.origin,{method:'POST',redirect:'manual',headers:{authorization:'Bearer '+config.store.token,'content-type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(60000)});requireValue(r.ok);return r.json();}

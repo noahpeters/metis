@@ -1,5 +1,7 @@
 # Architecture
 
+> Historical reference. The GitHub Issues and Projects scheduler has been retired. For current operation, see [Native task workspace](native-task-workspace.md) and [Repository administration](repository-administration.md).
+
 ## Authoritative lifecycle reconciliation
 
 GitHub issue and pull-request identities, the exact `Metis-Task: owner/repo#issue`

@@ -25,7 +25,7 @@ export const styles = stylex.create({
 });
 
 export function Workspace({ page, children }) {
-  return <ThemeProvider>
+  return <ThemeProvider theme="dark">
     <div {...stylex.props(styles.shell)}>
       <a href="#workspace-main" {...stylex.props(styles.link, styles.skip)}>Skip to content</a>
       <WorkspaceLayout title="Métis" groups={navigation} activeId={page}>

@@ -1,5 +1,7 @@
 # Codex dispatch adapter
 
+> Historical reference. The GitHub Issues and Projects scheduler has been retired. For current operation, see [Native task workspace](native-task-workspace.md) and [Repository administration](repository-administration.md).
+
 Metis requires an explicit adapter because generic OpenAI API calls are separately metered and are not assumed to consume ChatGPT/Codex subscription capacity.
 
 Before every launch Metis calls `GET /v1/capabilities`. The adapter must authenticate the request and return:

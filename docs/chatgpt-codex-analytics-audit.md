@@ -1,5 +1,7 @@
 # ChatGPT and Codex analytics signal audit
 
+> Historical reference. The GitHub Issues and Projects scheduler has been retired. For current operation, see [Native task workspace](native-task-workspace.md) and [Repository administration](repository-administration.md).
+
 _Evidence reviewed 2026-08-31. This is a capability audit, not a record of workspace usage._
 
 ## Decision

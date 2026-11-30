@@ -102,7 +102,7 @@ function RepositoryDialog({ selection, credentials, canManage, onClose, onSaved 
           type="number" min={1} max={600} required readOnly={readOnly} />
       </div>
       <TextInput label="Codex Cloud environment URL" {...field('codexEnvironment')} type="url" maxLength={300}
-        readOnly={readOnly} help="Reference for GitHub issue dispatch. Native tasks use the hosted Métis runner." />
+        readOnly={readOnly} help="Optional reference. Tasks run on the hosted Métis runner." />
       {initial.codexEnvironment && <a href={initial.codexEnvironment} {...stylex.props(workspace.link)}>Open environment</a>}
       <Section title="Checks and deployment tracking" collapsible>
         <div {...stylex.props(layout.stack, gap.md)}>
@@ -119,7 +119,6 @@ function RepositoryDialog({ selection, credentials, canManage, onClose, onSaved 
   </Dialog>;
 }
 
-const issueColumns = [{ id: 'repository', label: 'Repository', kind: 'text', fillWidth: true, sortable: true, value: row => row }];
 
 export function Repositories() {
   const [data, setData] = useState(null);
@@ -162,10 +161,6 @@ export function Repositories() {
           icon: 'settings', onAction: () => setDialog({ selection: row }),
         }]} />
     </Panel>
-    {!!data?.issueTargets.length && <Panel title="GitHub issue intake">
-      <InventoryTable label="GitHub issue intake" columns={issueColumns} rows={[...new Set(data.issueTargets)]}
-        getRowId={row => row} getRowLabel={row => row} />
-    </Panel>}
     {dialog && <RepositoryDialog selection={dialog.selection} credentials={data.credentials} canManage={data.canManage}
       onClose={() => setDialog(null)} onSaved={binding => {
         setDialog(null);

@@ -7,7 +7,6 @@ import { chromium } from "playwright";
 
 const root = new URL("../..", import.meta.url).pathname;
 const artifacts = join(root, "output", "full-stack");
-const policy = JSON.stringify({ global: { maxConcurrentTasks: 1, maxEstimatedWorkloadUnitsPerWindow: 8, maxTasksPerWindow: 4, maxRetries: 2 }, providers: { codex_included: { enabled: true }, paid_api: { enabled: false }, perplexity: { enabled: false } } });
 
 async function migrate(db) {
   for (const name of (await readdir(join(root, "migrations"))).filter((name) => name.endsWith(".sql")).sort()) {
@@ -20,10 +19,6 @@ async function migrate(db) {
   }
 }
 
-async function sql(db, statements) {
-  for (const statement of statements) await db.prepare(statement).run();
-}
-
 async function modulesFor(entrypoint) {
   const paths = (await readdir(join(root, "src"), { recursive: true }))
     .filter((name) => name.endsWith(".mjs"))
@@ -32,22 +27,7 @@ async function modulesFor(entrypoint) {
   return [entry, ...paths.filter((path) => path !== entry)].map((path) => ({ type: "ESModule", path }));
 }
 
-async function seed(db, { starts = 1, taskState = null, reconciled = true, provider = 1, exhausted = false, completed = [] } = {}) {
-  await sql(db, [
-    "DELETE FROM usage_events", "DELETE FROM dependencies", "DELETE FROM tasks", "DELETE FROM project_reconciliation_checkpoint",
-    `UPDATE pacing_windows SET tasks_started=${starts} WHERE window_key=(SELECT current_window_id FROM pacing_window_control WHERE singleton=1)`,
-    `UPDATE provider_capacity SET available=${provider}, metadata_json='${exhausted ? '{"outcome":"exhausted","limit_reason":"weekly limit"}' : '{}'}', updated_at=unixepoch(), resets_at=unixepoch()+3600 WHERE provider='codex_included'`,
-  ]);
-  if (reconciled) await db.prepare("INSERT INTO project_reconciliation_checkpoint(project_id,last_successful_at,updated_at) VALUES ('full-stack',?,unixepoch())").bind(Math.floor(Date.now() / 1000)).run();
-  if (taskState) await db.prepare("INSERT INTO tasks(id,repository,issue_number,title,state,estimated_workload_units,budget_approved,dependencies_json,created_at,updated_at) VALUES ('round-trip','noahpeters/example',72,'Seeded through D1',?,1,1,'[]',unixepoch(),unixepoch())").bind(taskState).run();
-  for (const [index, points] of completed.entries()) {
-    const id = `completed-${index}`;
-    await db.prepare("INSERT INTO tasks(id,repository,issue_number,title,state,estimated_workload_units,budget_approved,dependencies_json,created_at,updated_at) VALUES (?, 'noahpeters/example', ?, 'Completed work', 'awaiting_pr_creation', ?, 1, '[]', unixepoch(), unixepoch())").bind(id, 100 + index, points).run();
-    await db.prepare("INSERT INTO usage_events(task_id,provider,operation,legacy_estimated_workload_units,metadata_json,created_at) VALUES (?,'codex_included','coding_prepared',0,'{}',unixepoch())").bind(id).run();
-  }
-}
-
-test("D1 observations round-trip through control-plane RPC and the rendered UI", { timeout: 120_000 }, async (t) => {
+test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI", { timeout: 120_000 }, async (t) => {
   await mkdir(artifacts, { recursive: true });
   // Miniflare 5's constructor uses its new configuration model. Keep the
   // concise programmatic v4 options for this isolated test and convert them
@@ -57,7 +37,7 @@ test("D1 observations round-trip through control-plane RPC and the rendered UI",
   const mf = new Miniflare(convertV4MiniflareOptions({
     compatibilityDate: "2026-08-30", cf: false, log: new Log(LogLevel.WARN),
     workers: [
-      { name: "control-plane", compatibilityFlags: ["rpc"], modules: controlPlaneModules, modulesRoot: root, d1Databases: { DB: "round-trip" }, bindings: { METIS_POLICY_JSON: policy, DEPLOYMENT_VERSION: "full-stack-test", REPOSITORY_ADMIN_EMAILS: "tester@from-trees.com" }, serviceBindings: { CODEX_RUNTIME: "repository-fixture" } },
+      { name: "control-plane", compatibilityFlags: ["rpc"], modules: controlPlaneModules, modulesRoot: root, d1Databases: { DB: "round-trip" }, bindings: { STANDALONE_CODEX_ENABLED: "true", NATIVE_CODEX_CAPACITY: "3", REPOSITORY_ADMIN_EMAILS: "tester@from-trees.com" }, serviceBindings: { CODEX_RUNTIME: "repository-fixture" } },
       { name: "repository-fixture", compatibilityFlags: ["rpc"], d1Databases: { DB: "round-trip" },
         modules: [{ type: "ESModule", path: "repository-fixture.mjs", contents: `
           import { WorkerEntrypoint } from "cloudflare:workers";
@@ -92,10 +72,6 @@ test("D1 observations round-trip through control-plane RPC and the rendered UI",
   page.on("pageerror", (error) => diagnostics.push(`[pageerror] ${error.stack || error.message}`));
   t.after(() => writeFile(join(artifacts, "diagnostics.log"), diagnostics.join("\n")));
 
-  async function open(state) {
-    await seed(db, state);
-    await page.goto("https://localhost/");
-  }
   // Route Chromium through the real Miniflare fetcher rather than an HTTP mock.
   await page.route("https://localhost/**", async (route) => {
     const request = route.request();
@@ -110,43 +86,23 @@ test("D1 observations round-trip through control-plane RPC and the rendered UI",
     }
   });
 
-  await open({ starts: 1, taskState: "running", completed: [2, 5] });
-  await page.getByRole("heading", { name: "Actively implementing" }).waitFor();
-  assert.deepEqual(await page.locator(".completion-grid dd").allInnerTexts(), ["7", "7", "7"]);
-  assert.equal(await page.locator("#pacing-card").getAttribute("data-state"), "active");
-
-  await open({ starts: 1 });
-  await page.getByRole("heading", { name: "Status unknown" }).waitFor();
-  assert.equal(await page.locator("#pacing-card").getAttribute("data-state"), "unknown");
-
-  await open({ provider: 0, exhausted: true });
-  await page.getByRole("heading", { name: "Codex capacity exhausted" }).waitFor();
-  assert.equal(await page.locator("#pacing-card").getAttribute("data-state"), "exhausted");
-  assert.match(await page.locator(".reset-time").innerText(), /Expected availability/);
-  await page.screenshot({ path: join(artifacts, "capacity-exhausted.png"), fullPage: true });
-  const reenergizeResponse = page.waitForResponse((response) => response.url().endsWith("/api/capacity/reenergize"));
-  await page.getByRole("button", { name: "Reenergize" }).click();
-  assert.equal((await reenergizeResponse).status(), 200);
-  await page.getByRole("heading", { name: "Status unknown" }).waitFor();
-  assert.equal((await db.prepare("SELECT available FROM provider_capacity WHERE provider='codex_included'").first()).available, 1);
-  assert.equal((await db.prepare("SELECT mode,actor FROM capacity_reenergizations ORDER BY created_at DESC LIMIT 1").first()).mode, "operator");
-
-  await open({ reconciled: false });
-  await page.getByRole("heading", { name: "Status unknown" }).waitFor();
-
-  assert.equal(await page.getByRole("button", { name: "Reset budget" }).count(), 0);
-
-  const unauthorized = await unauthorizedUi.fetch("https://localhost/");
-  assert.equal(unauthorized.status, 401);
+  await page.goto("https://localhost/");
+  await page.getByRole("heading", { name: "Operations", exact: true }).waitFor();
+  assert.equal(await page.locator("#workspace [data-theme]").getAttribute("data-theme"),"dark");
+  assert.deepEqual(await page.getByRole("region",{name:"Task board"}).getByRole("heading").allTextContents(),
+    ["Ready","In progress","Needs human attention","Completed"]);
+  assert.equal(await page.getByRole("link", { name: "Operations",exact:true }).getAttribute("aria-current"), "page");
+  assert.equal((await unauthorizedUi.fetch("https://localhost/")).status, 401);
   const binding = (await mf.getBindings("ui")).CONTROL_PLANE;
-  const boundary = await binding.pacingOverview("attacker@example.com");
-  assert.equal(boundary.status, 401, "authorization must be enforced by control-plane RPC, without shared secrets or CF-Worker headers");
+  assert.equal((await binding.uiStatus("attacker@example.com")).status, 401);
+  assert.equal((await ui.fetch("https://localhost/api/repositories")).status, 404);
 
   // Native task capture uses the real authenticated UI -> RPC -> D1 boundary.
   assert.equal((await unauthorizedUi.fetch("https://localhost/tasks")).status,401);
   assert.equal((await binding.nativeTasks("attacker@example.com","GET","/api/tasks",null)).status,403);
   await page.getByRole("link",{name:"Tasks",exact:true}).click();
   assert.equal(await page.getByRole("link",{name:"Tasks",exact:true}).getAttribute("aria-current"),"page");
+  assert.equal(await page.locator("#workspace [data-theme]").getAttribute("data-theme"),"dark");
   await page.getByRole("button",{name:"New task",exact:true}).click();
   await page.getByLabel("Title",{exact:true}).fill("Prepare task context");
   await page.getByRole("textbox",{name:"Instructions",exact:true}).fill("Create a context manifest and verify it.");
@@ -174,7 +130,7 @@ test("D1 observations round-trip through control-plane RPC and the rendered UI",
   await page.screenshot({path:join(artifacts,"native-tasks-mobile.png"),fullPage:true});
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
   await page.setViewportSize({width:1280,height:900});
-  await page.getByRole("link",{name:"All tasks",exact:true}).click();
+  await page.getByRole("button",{name:"All tasks",exact:true}).click();
   await page.getByRole("row",{name:/Execute dependent task/}).waitFor();
   await page.screenshot({path:join(artifacts,"task-queue-desktop.png"),fullPage:true});
   await page.getByRole("button",{name:"Status filter",exact:true}).click();
@@ -187,10 +143,11 @@ test("D1 observations round-trip through control-plane RPC and the rendered UI",
   await page.getByRole("searchbox",{name:"Search Tasks"}).press("Enter");
   await page.getByRole("row",{name:/Prepare task context/}).waitFor();
   assert.equal(await page.getByRole("row",{name:/Execute dependent task/}).count(),0);
-  await page.getByRole("button",{name:"Prepare task context actions"}).click();
-  await page.getByRole("menuitem",{name:"Open",exact:true}).click();
+  await page.getByRole("row",{name:/Prepare task context/}).getByText("Prepare task context",{exact:true}).click();
   await page.getByRole("heading",{name:"Prepare task context",exact:true}).waitFor();
   assert.equal(new URL(page.url()).pathname,'/tasks/'+parentId);
+  await page.getByRole("dialog",{name:"Prepare task context"}).waitFor();
+  assert.equal(await page.getByRole("heading",{name:"Task queue",includeHidden:true}).isVisible(),true);
   // Seed a provider receipt to verify the actual retained attempt deep link.
   const attemptId=crypto.randomUUID();
   await db.prepare("UPDATE native_tasks SET phase='ready' WHERE id=?").bind(parentId).run();
@@ -210,6 +167,7 @@ test("D1 observations round-trip through control-plane RPC and the rendered UI",
   assert.equal((await rejectedRework).status(),503);
   await page.getByRole('dialog',{name:'Rework submitted change'}).getByText('Repository binding is not configured',{exact:true}).waitFor();
   await page.getByRole('dialog',{name:'Rework submitted change'}).getByRole('button',{name:'Cancel',exact:true}).click();
+  await page.getByRole("button",{name:"All tasks",exact:true}).click();
 
   assert.equal((await unauthorizedUi.fetch("https://localhost/repositories")).status, 401);
   const crossOrigin = await ui.fetch("https://localhost/api/repository-registrations", {
@@ -217,6 +175,8 @@ test("D1 observations round-trip through control-plane RPC and the rendered UI",
   });
   assert.equal(crossOrigin.status,403);
   await page.getByRole("link",{name:"Repositories",exact:true}).click();
+  assert.equal(await page.getByRole("heading",{name:"GitHub issue intake"}).count(),0);
+  assert.equal(await page.locator("#workspace [data-theme]").getAttribute("data-theme"),"dark");
   await page.getByRole("button",{name:"Add repository"}).click();
   await page.getByRole("dialog",{name:"Add repository"}).waitFor();
   await page.screenshot({path:join(artifacts,"repository-registration-dialog.png"),fullPage:true});
@@ -248,16 +208,41 @@ test("D1 observations round-trip through control-plane RPC and the rendered UI",
   await page.getByLabel("Repository",{exact:true}).selectOption("browser-test");
   assert.equal(JSON.parse(await page.getByLabel("Task data (JSON object)").inputValue()).repositoryBinding,"browser-test");
 
-  await page.getByRole("dialog",{name:"New task"}).getByRole("button",{name:"Cancel",exact:true}).click();
+  await page.getByRole("textbox",{name:"Title",exact:true}).fill("Registered repository task");
+  await page.getByRole("textbox",{name:"Instructions",exact:true}).fill("Read the registered repository.");
+  await page.getByRole("button",{name:"Save task",exact:true}).click();
+  await page.getByRole("heading",{name:"Registered repository task",exact:true}).waitFor();
+  await page.getByRole("button",{name:"All tasks",exact:true}).click();
+  await page.getByLabel("Filter by repository binding").selectOption("browser-test");
+  await page.getByRole("row",{name:/Registered repository task/}).waitFor();
+  assert.equal(await page.getByRole("row",{name:/Execute dependent task/}).count(),0);
+  await page.getByLabel("Filter by repository binding").selectOption("-");
+  await page.getByRole("row",{name:/Execute dependent task/}).waitFor();
+  assert.equal(await page.getByRole("row",{name:/Registered repository task/}).count(),0);
+  assert.equal((await ui.fetch("https://localhost/api/tasks?repositoryBinding=one&repositoryBinding=two")).status,400);
   await page.getByRole("button",{name:"Open workspace navigation"}).click();
   await page.getByRole("link",{name:"Operations",exact:true}).click();
   await page.getByRole("button",{name:"Open workspace navigation"}).click();
   assert.equal(await page.getByRole("link",{name:"Operations",exact:true}).getAttribute("aria-current"),"page");
   await page.getByRole("link",{name:"Operations",exact:true}).click();
 
-  await db.exec("DROP TABLE pacing_window_control");
-  await page.reload();
-  await page.getByRole("heading", { name: "Status unknown" }).waitFor();
-  await page.screenshot({ path: join(artifacts, "upstream-failure.png"), fullPage: true });
+  await page.getByRole("heading", { name: "Operations", exact: true }).waitFor();
+  assert.deepEqual(await page.getByRole("region",{name:"Task board"}).getByRole("heading").allTextContents(),
+    ["Ready","In progress","Needs human attention","Completed"]);
+  const completed = page.getByRole("region",{name:"Completed",exact:true});
+  const card = completed.getByRole("link",{name:"Prepare task context example"});
+  await card.waitFor();
+  assert.equal(await card.innerText(),"Prepare task context\nexample");
+  await card.click();
+  const drawer = page.getByRole("dialog",{name:"Prepare task context"});
+  assert.equal(await drawer.evaluate(node=>getComputedStyle(node).colorScheme),"dark");
+  await drawer.getByRole("heading",{name:"Task details",exact:true}).waitFor();
+  await drawer.getByRole("link",{name:"Open submitted change"}).waitFor();
+  assert.equal(new URL(page.url()).pathname,"/");
+  await drawer.getByRole("button",{name:"Close Prepare task context"}).click();
+  await page.getByRole("dialog").waitFor({state:"hidden"});
+  await db.prepare(`UPDATE standalone_tasks SET result_json=json_set(result_json,'$.repository.publication.observation',json(?)) WHERE id=?`)
+    .bind(JSON.stringify({review:{state:'integrated'},integration:{state:'integrated',revision:'landed'},deployment:{state:'succeeded',revision:'landed'}}),attemptId).run();
+  await card.waitFor({state:"hidden",timeout:10000});
   assert.equal(diagnostics.filter((line) => line.startsWith("[pageerror]")).length, 0);
 });

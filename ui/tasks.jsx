@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { Badge, Button, Panel, Section, Select, Status, WorkspaceHeader, gap, layout } from '@from-trees/ui';
+import { Badge, Button, Panel, Section, Select, SidePanel, Status, WorkspaceHeader, gap, layout } from '@from-trees/ui';
 import { dateTime, InventoryTable, styles, Workspace } from './workspace.jsx';
 import { TaskDialog, ReworkDialog } from './task-dialogs.jsx';
 import { AttemptPanel } from './task-attempt.jsx';
+import { TaskBoard } from './task-board.jsx';
 
 const states = ['draft', 'ready', 'queued', 'running', 'completed', 'blocked', 'failed', 'cancelled'];
 const stateTone = state => ({ completed: 'success', blocked: 'warning', failed: 'danger' })[state] ?? 'neutral';
@@ -30,10 +31,13 @@ async function request(path = '', { body, signal } = {}) {
   return data;
 }
 
-export function Tasks() {
+export function Tasks({ page = 'tasks' }) {
+  const isBoard = page === 'operations';
   const [path, setPath] = useState(location.pathname);
   const [, , taskId, , attemptId] = path.split('/');
   const [snapshot, setSnapshot] = useState(null);
+  const [queueSnapshot, setQueueSnapshot] = useState(null);
+  const [repositoryFilter, setRepositoryFilter] = useState('');
   const [refreshKey, setRefreshKey] = useState(0);
   const [loadError, setLoadError] = useState('');
   const [actionError, setActionError] = useState('');
@@ -49,6 +53,7 @@ export function Tasks() {
   }, []);
 
   useEffect(() => {
+    if (isBoard && !taskId) return;
     const controller = new AbortController();
     let loading = false;
     const run = async () => {
@@ -56,9 +61,12 @@ export function Tasks() {
       loading = true;
       try {
         const options = { signal: controller.signal };
-        const [{ tasks, limit }, detail] = await Promise.all([request('', options), taskId ? request('/' + taskId, options) : null]);
+        const binding = taskId ? '' : repositoryFilter;
+        const query = binding ? '?repositoryBinding=' + encodeURIComponent(binding) : '';
+        const [{ tasks, limit, bindings }, detail] = await Promise.all([request(query, options), taskId ? request('/' + taskId, options) : null]);
         if (!controller.signal.aborted) {
-          setSnapshot({ tasks, limit, detail });
+          setSnapshot({ tasks, detail });
+          if (!isBoard && (!taskId || !repositoryFilter)) setQueueSnapshot({ tasks, limit, bindings, binding });
           setLoadError('');
         }
       } catch (error) {
@@ -68,7 +76,7 @@ export function Tasks() {
     void run();
     const timer = setInterval(() => { if (!document.hidden) void run(); }, 5000);
     return () => { clearInterval(timer); controller.abort(); };
-  }, [taskId, refreshKey]);
+  }, [taskId, repositoryFilter, refreshKey, isBoard]);
 
   const detail = snapshot?.detail?.task.id === taskId ? snapshot?.detail : null;
   const selectedAttempt = detail?.attempts.find(attempt => attempt.id === attemptId) ?? (!attemptId ? detail?.attempts[0] : null);
@@ -78,7 +86,7 @@ export function Tasks() {
   }, [attemptId, selectedAttempt?.id]);
 
   function navigate(next) {
-    if (location.pathname !== next) history.pushState({}, '', next);
+    if (!isBoard && location.pathname !== next) history.pushState({}, '', next);
     setPath(next);
     setLoadError('');
     setActionError('');
@@ -97,38 +105,48 @@ export function Tasks() {
   const post = (action, extra = {}) => request(`/${task.id}/${action}`, { body: { version: task.version, ...extra } });
   const act = (action, extra) => mutate(() => post(action, extra)).catch(error => setActionError(error.message));
 
-  return <Workspace page="tasks">
-    <WorkspaceHeader title={task?.title ?? 'Tasks'} label="Task actions" level={1}
-      primary={{ id: 'new', label: 'New task', onAction: () => setDialog({ kind: 'new' }) }}>
-      {taskId && <a href="/tasks" {...stylex.props(styles.link)} onClick={event => {
-        if (!event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
-          event.preventDefault();
-          navigate('/tasks');
-        }
-      }}>All tasks</a>}
-    </WorkspaceHeader>
-    {actionError && <Status tone="danger">{actionError}</Status>}
-    {taskId && loadError && <Status tone="danger">{loadError} <Button onPress={refresh}>Retry</Button></Status>}
-    <div hidden={!!taskId}><Panel title="Task queue">
-      <InventoryTable label="Tasks" columns={taskColumns} rows={snapshot?.tasks} filters={stateFilter}
-        error={loadError || undefined} onRetry={refresh} getRowId={row => row.id}
-        getRowLabel={row => row.title} onOpenRow={row => navigate('/tasks/' + row.id)} />
-      {snapshot?.tasks.length >= snapshot?.limit && <p>Showing the latest {snapshot.limit} tasks.</p>}
-    </Panel></div>
-    {taskId && !detail && !loadError && <Status>Loading task…</Status>}
-    {detail && <>
-      <TaskOverview detail={detail} busy={busy} onEdit={() => setDialog({ kind: 'edit', task })} act={act} />
-      <Dependencies key={task.id + ':' + task.version} detail={detail} tasks={snapshot.tasks} busy={busy} act={act} />
-      <Panel title="Execution attempts">
-        {detail.attempts.length ? <InventoryTable label="Execution attempts" columns={attemptColumns} rows={detail.attempts}
-          getRowId={row => row.id} getRowLabel={row => 'Attempt ' + row.id} onOpenRow={row => navigate(row.url)} />
-          : <p {...stylex.props(styles.text)}>No execution attempts yet.</p>}
-      </Panel>
-      {attemptId && !selectedAttempt && <Status tone="warning">This execution attempt is unavailable.</Status>}
-      {selectedAttempt && <AttemptPanel key={selectedAttempt.id} attempt={selectedAttempt}
-        events={detail.events.filter(event => event.task_id === selectedAttempt.id)} latest={selectedAttempt === detail.attempts[0]}
-        busy={busy} post={act} onRework={() => setDialog({ kind: 'rework', task })} />}
-    </>}
+  const createTask = () => setDialog({ kind: 'new' });
+  const closeTask = () => navigate(isBoard ? '/' : '/tasks');
+  return <Workspace page={page}>
+    <WorkspaceHeader title={isBoard ? "Operations" : "Tasks"} label="Task actions" level={1}
+      primary={!isBoard && !taskId ? { id: 'new', label: 'New task', onAction: createTask } : undefined} />
+    {isBoard && <TaskBoard onOpenTask={id => navigate('/tasks/' + id)} />}
+    {!isBoard && <Panel title="Task queue">
+      <div {...stylex.props(layout.stack, gap.md)}>
+        <Select label="Filter by repository binding" value={repositoryFilter} onChange={event => setRepositoryFilter(event.target.value)}>
+          <option value="">All repository bindings</option>
+          <option value="-">Standalone tasks</option>
+          {(queueSnapshot?.bindings ?? []).map(binding => <option key={binding} value={binding}>{binding}</option>)}
+        </Select>
+        <InventoryTable label="Tasks" columns={taskColumns} rows={queueSnapshot?.binding === repositoryFilter ? queueSnapshot.tasks : null} filters={stateFilter}
+          error={!taskId ? loadError || undefined : undefined} onRetry={refresh} getRowId={row => row.id}
+          getRowLabel={row => row.title} onOpenRow={row => navigate('/tasks/' + row.id)} />
+        {queueSnapshot?.binding === repositoryFilter && queueSnapshot.tasks.length >= queueSnapshot.limit && <p>Showing the latest {queueSnapshot.limit} matching tasks.</p>}
+      </div>
+    </Panel>}
+    {taskId && <SidePanel title={task?.title ?? 'Task'} size="workflow" open
+      onOpenChange={open => { if (!open) closeTask(); }}
+      headerActions={!isBoard && <Button onPress={createTask}>New task</Button>}>
+      <div {...stylex.props(layout.stack, gap.lg)}>
+        {!isBoard && <div><Button onPress={closeTask}>All tasks</Button></div>}
+        {actionError && <Status tone="danger">{actionError}</Status>}
+        {loadError && <Status tone="danger">{loadError} <Button onPress={refresh}>Retry</Button></Status>}
+        {!detail && !loadError && <Status>Loading task…</Status>}
+        {detail && <>
+        <TaskOverview detail={detail} busy={busy} onEdit={() => setDialog({ kind: 'edit', task })} act={act} />
+        <Dependencies key={task.id + ':' + task.version} detail={detail} tasks={snapshot.tasks} busy={busy} act={act} />
+        <Panel title="Execution attempts">
+          {detail.attempts.length ? <InventoryTable label="Execution attempts" columns={attemptColumns} rows={detail.attempts}
+            getRowId={row => row.id} getRowLabel={row => 'Attempt ' + row.id} onOpenRow={row => navigate(row.url)} />
+            : <p {...stylex.props(styles.text)}>No execution attempts yet.</p>}
+        </Panel>
+        {attemptId && !selectedAttempt && <Status tone="warning">This execution attempt is unavailable.</Status>}
+        {selectedAttempt && <AttemptPanel key={selectedAttempt.id} attempt={selectedAttempt}
+          events={detail.events.filter(event => event.task_id === selectedAttempt.id)} latest={selectedAttempt === detail.attempts[0]}
+          busy={busy} post={act} onRework={() => setDialog({ kind: 'rework', task })} />}
+        </>}
+      </div>
+    </SidePanel>}
     {dialog?.kind === 'rework' && <ReworkDialog onClose={() => setDialog(null)} onSave={fields => mutate(async () => {
       await request('/' + dialog.task.id + '/rework', { body: { ...fields, attempt_id: crypto.randomUUID(), version: dialog.task.version } });
       setDialog(null);

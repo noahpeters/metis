@@ -1,8 +1,8 @@
 # Native task workspace
 
-Metis owns these tasks independently of GitHub Issues. `/tasks` is an additive,
-Cloudflare Access protected workspace alongside the existing operations page.
-The GitHub issue scheduler and its task tables keep their existing behavior.
+Métis owns and runs tasks through the Cloudflare Access-protected **Tasks** page.
+Use **Filter by repository binding** to see the latest tasks for a repository
+alias or standalone work. Historical task bindings remain available.
 
 ## Available workflow
 
@@ -26,6 +26,20 @@ Task data is not silently injected into the model prompt. A configured
 publication; see [repository adapter operations](repository-adapters-operations.md).
 Tasks without that field retain the standalone execution behavior.
 
+## Operations board
+
+- **Ready** shows tasks marked ready.
+- **In progress** shows queued and running attempts.
+- **Needs human attention** shows blocked or failed attempts and explicit review, publication, check, or deployment problems.
+- **Completed** shows published PRs and diffs awaiting review or deployment. Drafts, cancelled tasks, and completed runs with no submitted change stay in Tasks history.
+
+Cards and task rows open the same task drawer. Métis refreshes published reviews
+through the existing repository adapter on the ten-minute schedule. Verified
+deployment of the exact integrated revision removes the card. For GitHub
+repositories, configure required deployment workflows and grant the installed
+GitHub App Actions read access so Métis can verify the deployment. A missing
+deployment signal keeps the review visible.
+
 ## Records and execution
 
 Migration 0023 adds `native_tasks`, `native_task_dependencies`, and
@@ -37,16 +51,14 @@ remain authoritative; API reads join them instead of copying completion flags.
 
 A D1 transaction checks dependencies, task version, prior attempts, and the
 configured native execution capacity before creating an attempt and standalone row.
-It also observes existing queued/running standalone Codex work. Legacy dispatch
-and the standalone experiment API remain independent admission paths; this is
-not yet a unified capacity scheduler for all Metis work.
+It also counts queued or running work from the authenticated standalone diagnostic API.
 
 Queue messages use `native_codex`, invoking the existing subscription-only
 executor, receipt validation, retry, and Durable Object deduplication path.
 A committed attempt is an outbox record: initial queue-send failure leaves it
 queued. The existing ten-minute cron resends unsent/still-queued attempts with
 the same UUID. A crash between send and recording `sent_at` can redeliver safely.
-Outbox failures do not abort legacy scheduled reconciliation.
+The task and publication outboxes retry independently.
 
 Tasks without repository bindings require no additional infrastructure or secrets.
 Repository-backed tasks require the separate read proxy/publisher service and

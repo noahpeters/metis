@@ -39,7 +39,7 @@ test("administration API uses capability-bound service RPC", () => {
   const uiApi = readFileSync("src/ui/api.mjs", "utf8");
   assert.match(controlPlane, /"main": "src\/control-plane-entrypoint\.mjs"/);
   assert.match(entrypoint, /extends WorkerEntrypoint/);
-  assert.match(uiApi, /CONTROL_PLANE\.pacingOverview/);
+  assert.match(uiApi, /CONTROL_PLANE\.uiStatus/);
   assert.doesNotMatch(uiApi, /CONTROL_PLANE\.fetch|UI_BINDING_TOKEN|X-Metis-UI-Binding/);
 });
 
