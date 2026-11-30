@@ -37,7 +37,7 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   const mf = new Miniflare(convertV4MiniflareOptions({
     compatibilityDate: "2026-08-30", cf: false, log: new Log(LogLevel.WARN),
     workers: [
-      { name: "control-plane", compatibilityFlags: ["rpc"], modules: controlPlaneModules, modulesRoot: root, d1Databases: { DB: "round-trip" }, bindings: { STANDALONE_CODEX_ENABLED: "true", NATIVE_CODEX_CAPACITY: "3", REPOSITORY_ADMIN_EMAILS: "tester@from-trees.com" }, serviceBindings: { CODEX_RUNTIME: "repository-fixture" } },
+      { name: "control-plane", compatibilityFlags: ["rpc"], modules: controlPlaneModules, modulesRoot: root, d1Databases: { DB: "round-trip" }, bindings: { STANDALONE_CODEX_ENABLED: "true", NATIVE_CODEX_CAPACITY: "3", REPOSITORY_ADMIN_EMAILS: "tester@from-trees.com", METIS_CHATGPT_OPERATOR_EMAIL: "tester@from-trees.com", METIS_CHATGPT_TOKEN: "f".repeat(64) }, serviceBindings: { CODEX_RUNTIME: "repository-fixture" } },
       { name: "repository-fixture", compatibilityFlags: ["rpc"], d1Databases: { DB: "round-trip" },
         modules: [{ type: "ESModule", path: "repository-fixture.mjs", contents: `
           import { WorkerEntrypoint } from "cloudflare:workers";
@@ -65,6 +65,21 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   t.after(() => mf.dispose());
   const db = await mf.getD1Database("DB", "control-plane");
   await migrate(db);
+  const mcp = await mf.getWorker("control-plane");
+  const chatRequest = (method, params, token = "f".repeat(64)) => mcp.fetch("https://test.invalid/v1/chatgpt/mcp", {
+    method: "POST", headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  });
+  assert.equal((await chatRequest("tools/list", null, "invalid")).status, 401);
+  const chatTaskId = crypto.randomUUID();
+  const chatCreated = await chatRequest("tools/call", { name: "create_task", arguments: {
+    title: "Synthetic ChatGPT task", instructions: "Check ready capture.", initial_state: "ready", request_id: chatTaskId,
+  } });
+  const chatResult = (await chatCreated.json()).result.structuredContent;
+  assert.equal(chatResult.phase, "ready");
+  assert.equal(chatResult.id, chatTaskId);
+  assert.equal((await db.prepare("SELECT COUNT(*) AS count FROM native_task_attempts WHERE task_id=?").bind(chatTaskId).first()).count, 0);
+  await db.prepare("DELETE FROM native_tasks WHERE id=?").bind(chatTaskId).run();
   const ui = await mf.getWorker("ui");
   const unauthorizedUi = await mf.getWorker("unauthorized-ui");
   const browser = await chromium.launch({ headless: true });

@@ -1,3 +1,4 @@
+import { chatgptMcp, chatgptMcpPath } from './chatgpt-mcp.mjs';
 import { scheduleBoardObservations } from './native-task-board.mjs';
 import { executeNativeAttempt, flushNativeOutbox } from './native-tasks.mjs';
 import { executeRepositoryPublication, flushRepositoryPublications } from './repository-publication.mjs';
@@ -16,6 +17,7 @@ const retiredMessageTypes = new Set(['intake', 'dispatch', 'revision']);
 export default {
   async fetch(request, env) {
     const { pathname } = new URL(request.url);
+    if (request.method === 'POST' && pathname === chatgptMcpPath) return chatgptMcp(request, env);
     if (request.method === 'POST' && pathname === '/v1/repositories/store') return repositoryStore(request, env);
     if (request.method === 'POST' && pathname === '/v1/standalone/tasks') return submitStandalone(request, env);
     if (request.method === 'GET' && /^\/v1\/standalone\/tasks\/[0-9a-f-]+$/.test(pathname)) {
