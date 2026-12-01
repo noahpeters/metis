@@ -1,9 +1,11 @@
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { npmRegistrySandboxOverrides } from '../../runtime/container/execute.mjs';
 
+const playwrightPath=createRequire(import.meta.url).resolve('playwright');
 const root=mkdtempSync(join(tmpdir(),'metis-registry-'));
 const [initial,restored]=['initial','restored'].map(name=>join(root,name));
 const npmOptions='--no-audit --no-fund --fetch-retries=0 --fetch-timeout=15000';
@@ -58,7 +60,7 @@ try{
     const assert=require('node:assert/strict');
     const {once}=require('node:events');
     const {createServer}=require('node:http');
-    const {chromium}=require('/usr/local/lib/node_modules/playwright');
+    const {chromium}=require(${JSON.stringify(playwrightPath)});
     const isNumber=require('is-number');
     async function check(){
       const server=createServer((_req,res)=>res.end(String(isNumber(7))));
