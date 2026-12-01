@@ -20,3 +20,47 @@ resource "cloudflare_zero_trust_access_application" "metis_ui" {
     uri  = "metis.from-trees.com/*"
   }]
 }
+
+locals {
+  metis_mcp_hostname = "metis-mcp.from-trees.com"
+  metis_mcp_issuer   = "https://from-trees.cloudflareaccess.com"
+  metis_mcp_operator = "noah@from-trees.com"
+}
+
+resource "cloudflare_zero_trust_access_application" "metis_mcp" {
+  account_id           = var.cloudflare_account_id
+  name                 = "Metis MCP"
+  domain               = local.metis_mcp_hostname
+  type                 = "self_hosted"
+  session_duration     = "8h"
+  app_launcher_visible = false
+
+  policies = [{
+    name       = "Métis MCP operator"
+    precedence = 1
+    decision   = "allow"
+    include    = [{ email = { email = local.metis_mcp_operator } }]
+  }]
+
+  destinations = [{
+    type = "public"
+    uri  = local.metis_mcp_hostname
+  }]
+
+  oauth_configuration = {
+    enabled = true
+    dynamic_client_registration = {
+      enabled                = true
+      allow_any_on_localhost = false
+      allow_any_on_loopback  = false
+      allowed_uris = [
+        "https://chatgpt.com/connector_platform_oauth_redirect",
+        "https://chatgpt.com/connector/oauth/*",
+      ]
+    }
+    grant = {
+      access_token_lifetime = "15m"
+      session_duration      = "8h"
+    }
+  }
+}

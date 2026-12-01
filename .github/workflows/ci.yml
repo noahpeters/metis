@@ -70,7 +70,7 @@ jobs:
         run: terraform -chdir=infra/production fmt -check
       - name: Initialize Terraform
         run: terraform -chdir=infra/production init
-      - name: Discover existing Access application
+      - name: Discover existing Access applications
         run: node infra/production/import-existing-access.mjs
       - name: Validate infrastructure
         run: terraform -chdir=infra/production validate
@@ -87,18 +87,33 @@ jobs:
     needs: terraform-plan
     runs-on: ubuntu-latest
     environment: production
+    outputs:
+      mcp_issuer: ${{ steps.mcp.outputs.issuer }}
+      mcp_audience: ${{ steps.mcp.outputs.audience }}
+      mcp_operator: ${{ steps.mcp.outputs.operator }}
     steps:
       - uses: actions/checkout@v4
       - uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: 1.16.0
+          terraform_wrapper: false
       - run: terraform -chdir=infra/production init
-      - name: Discover existing Access application
+      - name: Discover existing Access applications
         run: node infra/production/import-existing-access.mjs
       - name: Plan exact merge SHA
         run: terraform -chdir=infra/production plan -out=/tmp/production.tfplan
       - name: Apply reviewed infrastructure
         run: terraform -chdir=infra/production apply -auto-approve /tmp/production.tfplan
+      - name: Export the applied MCP identity settings
+        id: mcp
+        run: |
+          issuer=$(terraform -chdir=infra/production output -raw metis_mcp_access_issuer)
+          audience=$(terraform -chdir=infra/production output -raw metis_mcp_access_audience)
+          operator=$(terraform -chdir=infra/production output -raw metis_mcp_operator_email)
+          [[ "$issuer" =~ ^https://[a-z0-9-]+\.cloudflareaccess\.com$ ]]
+          [[ "$audience" =~ ^[a-f0-9]{64}$ ]]
+          [[ "$operator" =~ ^[a-z0-9._+-]+@from-trees\.com$ ]]
+          printf 'issuer=%s\naudience=%s\noperator=%s\n' "$issuer" "$audience" "$operator" >> "$GITHUB_OUTPUT"
       - name: Record apply
         run: |
           echo "### Terraform production apply" >> "$GITHUB_STEP_SUMMARY"
@@ -146,16 +161,53 @@ jobs:
           node -e 'process.stdout.write(JSON.stringify({REPOSITORY_ADMIN_EMAILS:process.env.REPOSITORY_ADMIN_EMAILS || "disabled"}))' > "$secret_file"
           npm run deploy:production -- --secrets-file "$secret_file" | tee /tmp/control-plane-deploy.log
       - name: Deploy administration UI Worker
-        run: >-
-          npm run deploy:ui:production --
-          --var ENVIRONMENT:production
-          --var LOCAL_AUTH_ENABLED:false
-          | tee /tmp/ui-deploy.log
+        env:
+          METIS_MCP_ACCESS_ISSUER: ${{ needs.terraform-apply.outputs.mcp_issuer }}
+          METIS_MCP_ACCESS_AUDIENCE: ${{ needs.terraform-apply.outputs.mcp_audience }}
+          METIS_MCP_OPERATOR_EMAIL: ${{ needs.terraform-apply.outputs.mcp_operator }}
+        run: |
+          set -o pipefail
+          : "${METIS_MCP_ACCESS_ISSUER:?Missing Access issuer}"
+          : "${METIS_MCP_ACCESS_AUDIENCE:?Missing Access audience}"
+          : "${METIS_MCP_OPERATOR_EMAIL:?Missing MCP operator}"
+          npm run deploy:ui:production -- \
+            --var ENVIRONMENT:production \
+            --var LOCAL_AUTH_ENABLED:false \
+            --var "METIS_MCP_ACCESS_ISSUER:$METIS_MCP_ACCESS_ISSUER" \
+            --var "METIS_MCP_ACCESS_AUDIENCE:$METIS_MCP_ACCESS_AUDIENCE" \
+            --var "METIS_MCP_OPERATOR_EMAIL:$METIS_MCP_OPERATOR_EMAIL" \
+            | tee /tmp/ui-deploy.log
       - name: Verify public endpoints
         run: |
           curl --fail --silent --show-error --retry 12 --retry-all-errors --retry-delay 5 --connect-timeout 10 --max-time 15 https://metis-control-plane.gr4gwzrfq2.workers.dev/health >/dev/null
           status=$(curl --silent --show-error --retry 12 --retry-all-errors --retry-delay 5 --connect-timeout 10 --max-time 15 --output /dev/null --write-out '%{http_code}' https://metis.from-trees.com/)
           test "$status" = 302 || test "$status" = 403
+      - name: Verify MCP OAuth discovery
+        run: |
+          set -o pipefail
+          metadata=$(mktemp)
+          headers=$(mktemp)
+          trap 'rm -f "$metadata" "$headers"' EXIT
+          curl --fail --silent --show-error --retry 12 --retry-all-errors --retry-delay 5 --connect-timeout 10 --max-time 15 \
+            --output "$metadata" https://metis-mcp.from-trees.com/.well-known/oauth-authorization-server
+          node --input-type=module - "$metadata" <<'NODE'
+          import { readFileSync } from "node:fs";
+
+          const metadata = JSON.parse(readFileSync(process.argv[2], "utf8"));
+          for (const key of ["issuer", "authorization_endpoint", "token_endpoint", "registration_endpoint"]) {
+            if (typeof metadata[key] !== "string" || new URL(metadata[key]).protocol !== "https:") {
+              throw new Error("Missing HTTPS OAuth field " + key);
+            }
+          }
+          if (!metadata.code_challenge_methods_supported?.includes("S256")) {
+            throw new Error("OAuth server does not advertise S256");
+          }
+          NODE
+          status=$(curl --silent --show-error --connect-timeout 10 --max-time 15 --dump-header "$headers" --output /dev/null --write-out '%{http_code}' \
+            --header 'Content-Type: application/json' --header 'Accept: application/json, text/event-stream' \
+            --data '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' https://metis-mcp.from-trees.com/mcp)
+          test "$status" = 401
+          grep -qi '^www-authenticate: *Bearer' "$headers"
       - name: Record deployment evidence
         if: always()
         run: |
