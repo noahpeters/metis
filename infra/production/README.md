@@ -1,6 +1,6 @@
 # Production infrastructure
 
-Terraform manages Cloudflare Access for the Métis administration site. Wrangler
+Terraform manages Cloudflare Access for the Métis administration site and the\ndedicated MCP hostname. The production UI Worker receives its MCP audience,\nissuer and operator from the applied Terraform configuration. Wrangler
 configuration describes the control-plane Worker, UI, private Codex runtime,
 repository service, existing D1 database, and native task queue.
 
