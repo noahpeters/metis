@@ -331,3 +331,47 @@ test('ChatGPT MCP exposes the operator workflows and keeps Ready separate from e
   assert.equal((await call('discover_repository_tracking',repo)).result.structuredContent.repository,'owner/repo');
   assert.equal((await call('save_repository_registration',{...repo,binding:'repo',executionTimeoutMs:120000,version:0})).result.structuredContent.binding,'repo');
 });
+
+
+test('queue hands repository attempts to one durable Workflow and continues on the same attempt',async t=>{
+  const {runRepositoryExecution}=await import('../src/repository-execution-workflow.mjs');
+  const f=fixture(t),id=crypto.randomUUID(),attempt=crypto.randomUUID();
+  f.env.CODEX_RUNTIME.repositoryCapabilities=async()=>({configured:true});
+  const created=new Map();
+  f.env.REPOSITORY_EXECUTION={
+    async create(input){
+      if(created.has(input.id))throw Error('duplicate');
+      created.set(input.id,input.params);
+    },
+    async get(id){return {status:async()=>({status:created.has(id)?'running':'unknown'})};},
+  };
+  assert.equal((await f.request('POST','',{id,title:'Long repository task',instructions:'Make a change',data:{repositoryBinding:'example'}})).status,201);
+  await f.action(id,'ready');
+  assert.equal((await f.action(id,'start',{attempt_id:attempt})).status,202);
+  const slices=[];
+  f.env.CODEX_RUNTIME.execute=async task=>{
+    assert.equal(task.taskId,attempt);
+    slices.push(task.executionSlice);
+    if(task.executionSlice===0)return {state:'continuing',reason:'execution_timeout',
+      result:{containerStopped:true,credentialCheckin:'confirmed'}};
+    return {state:'failed',reason:'execution_timeout',result:{containerStopped:true}};
+  };
+  const delivery={body:f.env.DISPATCH_QUEUE.sent[0],attempts:1,ack(){},retry(){assert.fail('workflow handoff failed');}};
+  await worker.queue({messages:[delivery,delivery]},f.env);
+  assert.deepEqual([...created],[[attempt,{id:attempt}]]);
+  assert.deepEqual(slices,[]);
+  assert.equal((await f.get(id)).task.state,'queued');
+  const results=new Map();
+  const step={async do(name,options,callback){
+    if(!results.has(name))results.set(name,await callback());
+    return results.get(name);
+  }};
+  await runRepositoryExecution(f.env,attempt,step);
+  await runRepositoryExecution(f.env,attempt,step);
+  assert.deepEqual(slices,[0,1]);
+  const record=await f.get(id);
+  assert.equal(record.task.state,'failed');
+  assert.equal(record.attempts.length,1);
+  assert.equal(record.attempts[0].error,'Cloud runtime: execution_timeout');
+  assert.equal((await f.action(id,'start',{attempt_id:crypto.randomUUID()})).status,202);
+});

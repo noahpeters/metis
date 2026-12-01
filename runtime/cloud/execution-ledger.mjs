@@ -1,8 +1,10 @@
 // Persist acceptance before launching arbitrary side effects. A process crash
 // after acceptance is ambiguous: never automatically launch the task again.
 export async function executeOnce(storage,task,run,lock=fn=>fn()) {
-  const key=`task:${task.taskId}`;
-  const identity=JSON.stringify(task);
+  const {executionSlice,...originalTask}=task;
+  // Slice zero retains the original key and identity across a rolling deploy.
+  const key=`task:${task.taskId}${executionSlice>0?':'+executionSlice:''}`;
+  const identity=JSON.stringify(originalTask);
   const previous=await lock(async()=>{
     const row=await storage.get(key);
     if (row) return row;

@@ -46,7 +46,7 @@ export async function executeContainerTask(container,task,auth,repositoryConfig,
     if(broker)pollTimer=setInterval(()=>{
       if(!pendingUpdate)pendingUpdate=sendCheckpoint().catch(()=>{}).finally(()=>{pendingUpdate=null;});
     },1000);
-    const response=await container.containerFetch(new Request('http://container/execute',{method:'POST',headers:{'content-type':'application/json',...delivery?.headers},body:JSON.stringify(task),signal:AbortSignal.timeout(repositoryConfig?repositoryRequestTimeoutMs(repositoryConfig):120000)}));
+    const response=await container.containerFetch(new Request('http://container/execute',{method:'POST',headers:{'content-type':'application/json',...delivery?.headers},body:JSON.stringify(task),signal:AbortSignal.timeout(repositoryConfig?repositoryRequestTimeoutMs(repositoryConfig,task.executionSlice!=null):120000)}));
     phase='response';
     if(response.ok){
       const value=await response.json();
@@ -81,6 +81,9 @@ export async function executeContainerTask(container,task,auth,repositoryConfig,
   if(artifactsRevocation){
     receipt.result??={};
     receipt.result.artifactsCredentialRevocation=artifactsRevocation;
+  }
+  if(receipt.state==='continuing'&&(receipt.result?.containerStopped!==true||receipt.result?.credentialCheckin!=='confirmed'||artifactsRevocation==='pending')){
+    return {...receipt,state:'blocked',reason:'checkpoint_cleanup_unconfirmed'};
   }
   return receipt;
 }

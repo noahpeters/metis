@@ -144,11 +144,22 @@ export async function flushNativeOutbox(env) {
   const rows=await env.DB.prepare("SELECT a.id FROM native_task_attempts a JOIN standalone_tasks s ON s.id=a.id WHERE s.state='queued' AND (a.sent_at IS NULL OR a.sent_at<unixepoch()-60) LIMIT 10").all();
   for(const row of rows.results)await sendNativeAttempt(env,row.id);
 }
-export async function executeNativeAttempt(env,id,attempts) {
+export async function executeNativeAttempt(env,id,attempts,executionSlice) {
   const row=await env.DB.prepare('SELECT a.id,a.task_id,a.rework_reason,a.repository_authority_json,t.title,t.data_json FROM native_task_attempts a JOIN native_tasks t ON t.id=a.task_id WHERE a.id=?').bind(id).first();
   if(row) {
     const data=JSON.parse(row.data_json);
     const repositoryTask=data.repositoryBinding?{repositoryBinding:data.repositoryBinding,logicalTaskId:row.task_id,reworkReason:row.rework_reason??null,repositoryAuthority:JSON.parse(row.repository_authority_json??'null'),review:{title:row.title,description:typeof data.reviewDescription==='string'?data.reviewDescription:row.title}}:null;
-    await executeStandaloneCodex(env,id,attempts,repositoryTask);
+    if(repositoryTask&&executionSlice===undefined&&env.REPOSITORY_EXECUTION){
+      const task=await env.DB.prepare("SELECT state FROM standalone_tasks WHERE id=?").bind(id).first();
+      if(!['queued','running'].includes(task?.state))return;
+      try {await env.REPOSITORY_EXECUTION.create({id,params:{id}});}
+      catch(error){
+        const instance=await env.REPOSITORY_EXECUTION.get(id).catch(()=>null);
+        const status=await instance?.status().catch(()=>null);
+        if(!status?.status||status.status==='unknown')throw error;
+      }
+      return;
+    }
+    return executeStandaloneCodex(env,id,attempts,repositoryTask&&executionSlice!==undefined?{...repositoryTask,executionSlice}:repositoryTask);
   }
 }

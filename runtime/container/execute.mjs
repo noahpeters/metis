@@ -30,7 +30,7 @@ export function parseEvents(output) {
 // Only fixed hints, counters, timing and a validated thread UUID may survive
 // interruption. Command text, output, diagnostics and item IDs stay in memory.
 export function createExecutionProgress(credentials=[],clock=Date.now,{captureCommandOutput=false}={}) {
-  const started=clock(),completed=new Set(),commands=[];let pending='',threadId=null,count=0,last=null,lastActivity=started,lastEvent=null,commandsTruncated=0;
+  const started=clock(),completed=new Set(),activeCommands=new Set(),commands=[];let pending='',threadId=null,count=0,last=null,lastActivity=started,lastEvent=null,commandsTruncated=0;
   const duration=from=>Math.max(0,Math.min(86400000,Math.round(clock()-from)));
   const scrub=text=>{
     if(typeof text!=='string')return '';
@@ -66,10 +66,12 @@ export function createExecutionProgress(credentials=[],clock=Date.now,{captureCo
         if(item?.type!=='command_execution')continue;
         const id=typeof item.id==='string'&&item.id.length<=128?item.id:null;
         if(event.type==='item.started'){
+          if(id)activeCommands.add(id);
           last={id,hint:hint(item.command),status:'running',started:clock(),finished:null};commands.push(last);
           if(commands.length>32){commands.shift();commandsTruncated++;}
         }
         if(event.type==='item.completed'){
+          activeCommands.delete(id);
           if(id&&completed.has(id))continue;
           if(item.status==='completed'&&item.exit_code===0)count=Math.min(10000,count+1);if(id)completed.add(id);
           let entry=id?commands.find(c=>c.id===id&&c.finished===null):null;
@@ -82,6 +84,8 @@ export function createExecutionProgress(credentials=[],clock=Date.now,{captureCo
         }
       }
     },
+    hasRunningCommand:()=>activeCommands.size>0,
+    idleMs:()=>duration(lastActivity),
     snapshot(){const timing=c=>({hint:c.hint,status:c.status,elapsedMs:Math.max(0,Math.min(86400000,(c.finished??clock())-c.started))});return {threadId:threadId&&!credentials.some(v=>typeof v==='string'&&v.length>=8&&(threadId.includes(v)||v.includes(threadId)))?threadId:null,commandCount:count,executionProgress:{elapsedMs:duration(started),idleMs:duration(lastActivity),lastEvent,commandsTruncated,commands:commands.map(c=>({...timing(c),startedMs:Math.max(0,Math.min(86400000,c.started-started)),...(c.outputTail?{outputTail:scrub(c.outputTail)}:{})})),lastCommand:last?timing(last):null}};}
   };
 }
@@ -113,7 +117,7 @@ async function verifySolution(workspace) {
   return {kind:'numeric_summary_v1',passed,cases};
 }
 
-export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=90000,workspacePath,onProgress,onCredentialSnapshot,captureCommandOutput=false}={}) {
+export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=90000,idleTimeoutMs,workspacePath,onProgress,onCredentialSnapshot,captureCommandOutput=false}={}) {
   let auth;
   try {auth=validateSubscriptionAuth(rawAuth);} catch {return {state:'blocked',reason:'subscription_auth_required'};}
   const root=await mkdtemp('/tmp/metis-codex-');
@@ -150,6 +154,9 @@ export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=90000,
     const child=spawnProcess('codex',args,{cwd:workspace,env:cliEnvironment(authDir),stdio:['pipe','pipe','pipe'],detached:true});
     const kill=reason=>{if(terminationReason)return;terminationReason=reason;try{process.kill(-child.pid,'SIGKILL');}catch{child.kill('SIGKILL');}};
     const timer=setTimeout(()=>kill('execution_timeout'),timeoutMs);
+    const idleTimer=idleTimeoutMs==null?null:setInterval(()=>{
+      if(!progress.hasRunningCommand()&&progress.idleMs()>=idleTimeoutMs)kill('execution_timeout');
+    },Math.min(idleTimeoutMs,1000));
     child.stdout.on('data',chunk=>{bytes+=chunk.length;if(bytes>1_000_000)kill('execution_output_limit');else {output+=chunk;progress.push(chunk);}});
     // Raw diagnostics stay in memory only. Persist a fixed category, never text.
     child.stderr.on('data',chunk=>{if(diagnostic.length<16000)diagnostic+=chunk.toString().slice(0,16000-diagnostic.length);});
@@ -167,6 +174,7 @@ export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=90000,
     let exitCode;
     try {exitCode=await exited;} finally {
       clearTimeout(timer);
+      if(idleTimer)clearInterval(idleTimer);
       if(progressTimer)clearInterval(progressTimer);
       if(credentialTimer)clearInterval(credentialTimer);
       await pendingProgress;
@@ -175,7 +183,7 @@ export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=90000,
     }
     if(terminationReason){
       try{credentialValues.push(...Object.values(validateSubscriptionAuth(await readFile(join(authDir,'auth.json'),'utf8')).tokens));}catch{}
-      return {state:'blocked',reason:terminationReason,result:progress.snapshot()};
+      return {state:idleTimeoutMs!=null&&terminationReason==='execution_timeout'?'failed':'blocked',reason:terminationReason,result:progress.snapshot()};
     }
     try {
       const refreshed=validateSubscriptionAuth(await readFile(join(authDir,'auth.json'),'utf8'));

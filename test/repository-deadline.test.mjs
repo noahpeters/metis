@@ -10,6 +10,8 @@ test('binding deadlines preserve defaults, accept a ten-minute opt-in and stay w
   }
   assert.equal(repositoryRequestTimeoutMs({executionTimeoutMs:600000}),780000);
   assert.equal(repositorySleepAfter({executionTimeoutMs:600000}),'15m');
+  assert.equal(repositoryRequestTimeoutMs({executionTimeoutMs:90000},true),780000);
+  assert.equal(repositorySleepAfter({executionTimeoutMs:90000},true),'15m');
 });
 
 

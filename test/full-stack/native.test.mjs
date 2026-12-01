@@ -41,7 +41,10 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   const mf = new Miniflare(convertV4MiniflareOptions({
     compatibilityDate: "2026-08-30", cf: false, log: new Log(LogLevel.WARN),
     workers: [
-      { name: "control-plane", compatibilityFlags: ["rpc"], modules: controlPlaneModules, modulesRoot: root, d1Databases: { DB: "round-trip" }, bindings: { STANDALONE_CODEX_ENABLED: "true", NATIVE_CODEX_CAPACITY: "3", REPOSITORY_ADMIN_EMAILS: "tester@from-trees.com" }, serviceBindings: { CODEX_RUNTIME: "repository-fixture" } },
+      { name: "control-plane", compatibilityFlags: ["rpc"], modules: controlPlaneModules, modulesRoot: root, d1Databases: { DB: "round-trip" }, bindings: { STANDALONE_CODEX_ENABLED: "true", NATIVE_CODEX_CAPACITY: "3", REPOSITORY_ADMIN_EMAILS: "tester@from-trees.com" }, serviceBindings: { CODEX_RUNTIME: "repository-fixture" },
+        queueProducers: { DISPATCH_QUEUE: "repository-dispatch" },
+        queueConsumers: { "repository-dispatch": { maxBatchTimeout: 0, retryDelay: 0 } },
+        workflows: { REPOSITORY_EXECUTION: { name: "test-repository-execution", className: "RepositoryExecution" } } },
       { name: "repository-fixture", compatibilityFlags: ["rpc"], d1Databases: { DB: "round-trip" },
         modules: [{ type: "ESModule", path: "repository-fixture.mjs", contents: `
           import { WorkerEntrypoint } from "cloudflare:workers";
@@ -59,7 +62,16 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
                 ? {ok:false,message:'Add the repository to the GitHub App installation.',setupUrl:'https://github.com/organizations/example/settings/installations/555'}
                 : {ok:true,checks:['verify'],workflows:['Publish catalog'],checksAvailable:true,workflowsAvailable:true};
             }
-            repositoryCapabilities() { return {configured:false}; }
+            repositoryCapabilities(binding) { return {configured:binding==="continuation-test"}; }
+            execute(task) {
+              if(task.repositoryBinding!=="continuation-test")throw Error("unexpected binding");
+              if(task.executionSlice===0)return {state:"continuing",reason:"execution_timeout",
+                result:{containerStopped:true,credentialCheckin:"confirmed"}};
+              if(task.executionSlice!==1)throw Error("unexpected slice");
+              return {state:"completed",result:{operation:"codex_exec",taskId:task.taskId,
+                billingMode:"included_subscription",exitCode:0,turnCompleted:true,
+                threadId:"continued-through-workflow",commandCount:1,containerStopped:true}};
+            }
           }
         ` }] },
       { name: "ui", compatibilityFlags: ["rpc"], modules: uiModules, modulesRoot: root, serviceBindings: { CONTROL_PLANE: "control-plane" }, assets: { directory: join(root, "ui-assets"), binding: "ASSETS", run_worker_first: true }, bindings: { ENVIRONMENT: "local", LOCAL_AUTH_ENABLED: "true", LOCAL_AUTH_EMAIL: "tester@from-trees.com", UI_STREAM_INTERVAL_MS: "100", UI_STREAM_LIFETIME_MS: "300" } },
@@ -223,7 +235,7 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   await page.getByRole("menuitem",{name:"Configure"}).click();
   assert.equal(await page.getByLabel("Required check names",{exact:true}).inputValue(),"verify");
   assert.equal(await page.getByLabel("Deployment workflow names",{exact:true}).inputValue(),"Publish catalog");
-  await page.getByLabel("Execution timeout (seconds)").fill("120");
+  await page.getByLabel("Inactivity timeout (seconds)").fill("120");
   const saveResponse=page.waitForResponse(response=>response.url().endsWith("/api/repository-registrations")&&response.request().method()==="POST");
   await page.getByRole("button",{name:"Save repository"}).click();
   const saved=await saveResponse;
@@ -277,4 +289,30 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
     .bind(JSON.stringify({review:{state:'integrated'},integration:{state:'integrated',revision:'landed'},deployment:{state:'succeeded',revision:'landed'}}),attemptId).run();
   await card.waitFor({state:"hidden",timeout:10000});
   assert.equal(diagnostics.filter((line) => line.startsWith("[pageerror]")).length, 0);
+
+  const continuationTask=crypto.randomUUID(),run=crypto.randomUUID(),email="tester@from-trees.com";
+  const created=await mcp.nativeTasks(email,"POST","/api/tasks",{
+    id:continuationTask,title:"Workflow continuation",instructions:"Exercise two repository slices.",
+    data:{repositoryBinding:"continuation-test"}
+  });
+  assert.equal(created.status,201,created.body);
+  const ready=await mcp.nativeTasks(email,"POST","/api/tasks/"+continuationTask+"/ready",{version:1});
+  assert.equal(ready.status,200,ready.body);
+  const queued=await mcp.nativeTasks(email,"POST",`/api/tasks/${continuationTask}/start`,{version:2,attempt_id:run});
+  assert.equal(queued.status,202,queued.body);
+  await expectContinued();
+
+  async function expectContinued(){
+    const deadline=Date.now()+10_000;
+    while(Date.now()<deadline){
+      const row=await db.prepare("SELECT state,result_json FROM standalone_tasks WHERE id=?").bind(run).first();
+      if(row?.state==="completed"){
+        assert.equal(JSON.parse(row.result_json).threadId,"continued-through-workflow");
+        return;
+      }
+      assert.ok(["queued","running"].includes(row?.state),JSON.stringify(row));
+      await new Promise(resolve=>setTimeout(resolve,100));
+    }
+    assert.fail("The local Queue and Workflow did not complete both repository slices");
+  }
 });

@@ -67,7 +67,7 @@ export function createRepositoryAdapter({source,remote,store,authorization,retai
   const adapter=defineRepositoryAdapter({id:source.adapter,version:'git-v1',
     async resolve({source:requested}){check(requested.adapter===source.adapter&&requested.repository===source.repository&&requested.ref===source.ref,'repository_not_configured');if(provider.assertRepository)await provider.assertRepository();return git.snapshot(await git.head());},
     async prepare({snapshot,workspaceHandle}){bound(snapshot);return git.prepare(snapshot,workspaceHandle);},
-    async collect({snapshot,workspaceHandle,excludePaths=[]}){bound(snapshot);for(const path of conflictPaths.get(workspaceHandle)??[]){const file=await git.readWorkspace(workspaceHandle,path);if(file)check(!/^(<<<<<<< |=======\r?$|>>>>>>> )/m.test(file.bytes.toString('utf8')),'rework_conflicts_unresolved');}return {changeSet:await git.collect(snapshot,workspaceHandle,excludePaths),evidence:[]};},
+    async collect({snapshot,workspaceHandle,excludePaths=[],resumedConflictPaths,checkpoint=false}){bound(snapshot);for(const path of checkpoint?[]:(resumedConflictPaths??conflictPaths.get(workspaceHandle)??[])){const file=await git.readWorkspace(workspaceHandle,path);if(file)check(!/^(<<<<<<< |=======\r?$|>>>>>>> )/m.test(file.bytes.toString('utf8')),'rework_conflicts_unresolved');}return {changeSet:await git.collect(snapshot,workspaceHandle,excludePaths),evidence:[]};},
     publish:({intent})=>{check(intent.operation==='create','create_intent_required');return publish(intent);},
     readChange:({publication})=>read(publication),
     async prepareRework({snapshot,submittedChange,reason,workspaceHandle}){

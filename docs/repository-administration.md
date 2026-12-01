@@ -14,7 +14,7 @@ credential bindings. Existing protected registrations appear automatically.
    - **Protected** bindings come from existing enrollments. Cloudflare
      Artifacts bindings retain their authoritative repository, target branch,
      broker policy, and native review destination.
-2. Set a task alias and target branch. You can adjust the runner timeout and
+2. Set a task alias and target branch. You can adjust the runner inactivity timeout and
    select the checks and deployment workflows that Métis loads from GitHub.
    Enter names manually if a check has not run yet or GitHub cannot provide the list.
 3. Save, then select the alias in **Tasks → New task → Repository**. To change

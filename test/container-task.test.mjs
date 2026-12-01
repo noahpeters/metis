@@ -67,3 +67,26 @@ test('broker receives a private in-flight credential event and final check-in af
   assert.equal(receipt.result.authSource,'credential_broker');
   assert.doesNotMatch(JSON.stringify(receipt),/synthetic|lease/);
 });
+
+
+test('repository continuation requires container shutdown and credential checkin',async()=>{
+  const request={...task,executionSlice:0};
+  const config={executionTimeoutMs:90000};
+  const grant={slot:1,leaseId:'lease'};
+  const response=()=>Response.json({
+    receipt:{state:'continuing',reason:'execution_timeout',result:{}},
+    credential:{sequence:0,auth:'auth'}
+  });
+  const run=(checkin,cleanup={})=>executeContainerTask(controller({containerFetch:async()=>response(),...cleanup}),
+    request,'auth',config,{grant,broker:{checkin:async()=>checkin}});
+  const safe=await run(true);
+  assert.equal(safe.state,'continuing');
+  assert.equal(safe.result.containerStopped,true);
+  assert.equal(safe.result.credentialCheckin,'confirmed');
+  const missingCheckin=await run(false);
+  assert.equal(missingCheckin.state,'blocked');
+  assert.equal(missingCheckin.reason,'checkpoint_cleanup_unconfirmed');
+  const unknownShutdown=await run(true,{stop:async()=>{throw Error('stopped?');},destroy:async()=>{throw Error('unknown');}});
+  assert.equal(unknownShutdown.state,'blocked');
+  assert.equal(unknownShutdown.result.containerStopped,undefined);
+});
