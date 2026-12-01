@@ -38,6 +38,21 @@ jobs:
           docker run --rm metis-codex-runtime:test node -e 'const {chromium}=require("/usr/local/lib/node_modules/playwright"); (async()=>{const browser=await chromium.launch({headless:true});const page=await browser.newPage();await page.setContent("<h1>Capture smoke test</h1>");const image=await page.screenshot();if(image[0]!==137||image[1]!==80)throw Error("PNG required");await browser.close();})().catch(()=>process.exit(1));'
       - name: Install browser
         run: npx playwright install --with-deps chromium
+      - name: Verify npm registry and browser access inside the pinned Linux sandbox
+        run: |
+          codex_package=$(sed -nE 's/.*(@openai\/codex@[0-9.]+).*/\1/p' runtime/container/Dockerfile)
+          test -n "$codex_package"
+          npm install --prefix "$RUNNER_TEMP/metis-cli" --no-audit --no-fund "$codex_package"
+          # Run on the disposable Linux worker instead of nesting bubblewrap
+          # inside Docker. Ubuntu can restrict unprivileged user namespaces.
+          if ! unshare --user --map-root-user true 2>/dev/null; then
+            flag=kernel.apparmor_restrict_unprivileged_userns
+            original=$(sysctl -n "$flag")
+            trap 'sudo sysctl -q -w "$flag=$original"' EXIT
+            sudo sysctl -q -w "$flag=0"
+          fi
+          env -i PATH="$RUNNER_TEMP/metis-cli/node_modules/.bin:$PATH" \
+            PLAYWRIGHT_BROWSERS_PATH="$HOME/.cache/ms-playwright" node test/real-runtime/package-registry.mjs
       - name: Verify rendered administration UI
         run: npm run test:ui:visual
       - name: Verify D1-to-UI round trips

@@ -9,7 +9,7 @@ const auth=JSON.stringify({auth_mode:'chatgpt',OPENAI_API_KEY:null,tokens:{acces
 const events=[{type:'thread.started',thread_id:'codex-thread'},{type:'item.completed',item:{type:'command_execution',status:'completed',exit_code:0}},{type:'item.completed',item:{type:'agent_message',text:'Implemented and tested'}},{type:'turn.completed',usage:{input_tokens:1,output_tokens:1}}];
 function fakeSpawn({exit=0,stream=events,stderr='',action=async()=>{}}={}) {
   return (bin,args,options)=>{
-    assert.equal(bin,'codex');assert.ok(args.includes('workspace-write'));assert.ok(args.includes('forced_login_method="chatgpt"'));
+    assert.equal(bin,'codex');assert.ok(args.includes('workspace-write')||args.some(arg=>arg.startsWith('default_permissions=')));assert.ok(args.includes('forced_login_method="chatgpt"'));
     assert.ok(!Object.keys(options.env).some(name=>/API_KEY|DISPATCH_TOKEN|GITHUB|CLOUDFLARE/.test(name)));
     const child=new EventEmitter();child.stdout=new PassThrough();child.stderr=new PassThrough();child.stdin=new PassThrough();
     child.kill=()=>{child.emit('close',-1);return true;};
@@ -220,4 +220,37 @@ test('a silent repository turn fails at the configured inactivity threshold',asy
   assert.equal(receipt.state,'failed');
   assert.equal(receipt.reason,'execution_timeout');
   assert.equal(receipt.result.executionProgress.elapsedMs,90000);
+});
+
+
+test('the trusted npm policy grants only registry proxy access to repository commands',async()=>{
+ const task={taskId:'repo-npm',instructions:'work',repositoryBinding:'metis',packageRegistry:'npm'};
+ const stream=events.map(event=>event.item?.type==='agent_message'?{
+   ...event,item:{...event.item,text:JSON.stringify({status:'completed',summary:'Verified',blockers:[]})}
+ }:event);
+ const networkOverrides=(args)=>args.filter(arg=>arg.startsWith('default_permissions=')||arg.startsWith('features.network_proxy=')||arg.startsWith('permissions.metis-npm='));
+ const capture=(verify)=>(bin,args,options)=>{
+   const configured=networkOverrides(args);
+   verify(configured);
+   assert.equal(args.includes('--sandbox'),configured.length===0);
+   if(configured.length){
+     assert.ok(args.some(arg=>arg.startsWith('projects.')&&arg.endsWith('.trust_level="untrusted"')));
+     assert.equal(options.env.npm_config_cache,join(options.env.CODEX_HOME,'..','npm-cache'));
+   }else assert.equal(options.env.npm_config_cache,undefined);
+   assert.ok(args.includes('--ignore-user-config'));
+   return fakeSpawn({stream})(bin,args,options);
+ };
+ const result=await runCodex(task,auth,{packageRegistry:'npm',spawnProcess:capture(args=>{
+   assert.deepEqual(args,[
+     'default_permissions="metis-npm"',
+     'features.network_proxy=true',
+     'permissions.metis-npm={ extends = ":workspace", network = { enabled = true, mode = "full", allow_local_binding = false, allow_upstream_proxy = false, enable_socks5 = false, domains = { "registry.npmjs.org" = "allow" } } }',
+   ]);
+ })});
+ assert.equal(result.state,'completed');
+ const offline=await runCodex(task,auth,{spawnProcess:capture(args=>assert.deepEqual(args,[]))});
+ assert.equal(offline.state,'completed');
+ await runCodex({taskId:task.taskId,instructions:task.instructions},auth,{
+   packageRegistry:'npm',spawnProcess:capture(args=>assert.deepEqual(args,[]))
+ });
 });

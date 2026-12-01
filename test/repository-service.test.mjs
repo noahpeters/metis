@@ -319,3 +319,19 @@ test('Artifacts registrations keep the protected source and require broker enrol
  assert.equal(execution.artifactsCredential,true);
  assert.ok(!JSON.stringify(execution).includes('secret-native-review-session'));
 });
+
+
+test('npm registry access is selected by the approved repository and binding, outside task data',async t=>{
+ const f=fixture(t),source={adapter:'github',repository:'noahpeters/metis',ref:'main'};
+ const enrolled={...f.config,source,remote:'https://github.com/noahpeters/metis.git'};
+ const task={...claims,packageRegistry:'npm'};
+ f.env.REPOSITORY_PROVIDERS_JSON=JSON.stringify({metis:enrolled,example:f.config,alias:enrolled});
+ assert.equal((await prepareRepositoryExecution(f.env,'metis',task)).packageRegistry,'npm');
+ assert.equal((await prepareRepositoryExecution(f.env,'example',task)).packageRegistry,undefined);
+ assert.equal((await prepareRepositoryExecution(f.env,'alias',task)).packageRegistry,undefined);
+ f.env.REPOSITORY_PROVIDERS_JSON=JSON.stringify({metis:f.config});
+ assert.equal((await prepareRepositoryExecution(f.env,'metis',task)).packageRegistry,undefined);
+ f.env.REPOSITORY_PROVIDERS_JSON=JSON.stringify({metis:{...enrolled,readOnlyDiagnostic:true}});
+ const diagnostic=await prepareRepositoryExecution(f.env,'metis',{...task,readOnlyDiagnostic:true});
+ assert.equal(diagnostic.packageRegistry,undefined);
+});
