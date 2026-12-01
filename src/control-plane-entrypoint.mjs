@@ -1,12 +1,17 @@
-import { WorkerEntrypoint } from 'cloudflare:workers';
+import { WorkerEntrypoint, WorkflowEntrypoint } from 'cloudflare:workers';
 import worker from './index.mjs';
 import { chatgptMcp } from './chatgpt-mcp.mjs';
 import { nativeTasksForIdentity } from './native-tasks.mjs';
 import { repositoryAdministration } from './repository-admin.mjs';
+import { runRepositoryExecution } from './repository-execution-workflow.mjs';
 import { emailAllowed } from './ui/auth.mjs';
 
 async function rpcResult(response) {
   return { status: response.status, body: await response.text() };
+}
+
+export class RepositoryExecution extends WorkflowEntrypoint {
+  run(event,step) { return runRepositoryExecution(this.env,event.payload.id,step); }
 }
 
 export default class MetisControlPlane extends WorkerEntrypoint {

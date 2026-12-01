@@ -170,3 +170,54 @@ test('slow progress storage coalesces heartbeat writes instead of building a bac
  const pending=runCodex({taskId:'coalesce',instructions:'work'},auth,{spawnProcess:()=>{child=new EventEmitter();child.stdout=new PassThrough();child.stderr=new PassThrough();child.stdin=new PassThrough();return child;},onProgress:async()=>{calls++;started();await held;}});
  await writing;t.mock.timers.tick(20000);assert.equal(calls,1);child.emit('close',1);release();await pending;t.mock.timers.tick(20000);await new Promise(r=>setImmediate(r));assert.equal(calls,1);
 });
+
+
+test('repository inactivity allows quiet commands and recent activity, while the hard deadline still applies',async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout','setInterval']});
+  let ready;const spawned=new Promise(resolve=>{ready=resolve;});
+  const spawnProcess=()=>{
+    const child=new EventEmitter();
+    child.stdout=new PassThrough();child.stderr=new PassThrough();child.stdin=new PassThrough();
+    child.kill=()=>{child.emit('close',-1);return true;};
+    ready(child);
+    return child;
+  };
+  const pending=runCodex({taskId:'repository',repositoryBinding:'example',instructions:'work'},auth,
+    {spawnProcess,timeoutMs:600000,idleTimeoutMs:90000});
+  const child=await spawned;
+  const emit=(type,item)=>child.stdout.write(JSON.stringify({type,item})+'\n');
+  t.mock.timers.tick(80000);
+  emit('item.completed',{type:'reasoning'});
+  t.mock.timers.tick(80000);
+  emit('item.started',{type:'command_execution',id:'slow-test',command:'pnpm test'});
+  t.mock.timers.tick(350000);
+  emit('item.completed',{type:'command_execution',id:'slow-test',status:'completed',exit_code:0});
+  emit('item.started',{type:'command_execution',id:'next-test',command:'pnpm test'});
+  t.mock.timers.tick(90000);
+  const receipt=await pending;
+  assert.equal(receipt.state,'failed');
+  assert.equal(receipt.reason,'execution_timeout');
+  assert.equal(receipt.result.executionProgress.elapsedMs,600000);
+  assert.equal(receipt.result.commandCount,1);
+  assert.equal(receipt.result.executionProgress.lastCommand.status,'running');
+});
+
+test('a silent repository turn fails at the configured inactivity threshold',async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout','setInterval']});
+  let ready;const spawned=new Promise(resolve=>{ready=resolve;});
+  const spawnProcess=()=>{
+    const child=new EventEmitter();
+    child.stdout=new PassThrough();child.stderr=new PassThrough();child.stdin=new PassThrough();
+    child.kill=()=>{child.emit('close',-1);return true;};
+    ready();
+    return child;
+  };
+  const pending=runCodex({taskId:'repository',repositoryBinding:'example',instructions:'work'},auth,
+    {spawnProcess,timeoutMs:600000,idleTimeoutMs:90000});
+  await spawned;
+  t.mock.timers.tick(90000);
+  const receipt=await pending;
+  assert.equal(receipt.state,'failed');
+  assert.equal(receipt.reason,'execution_timeout');
+  assert.equal(receipt.result.executionProgress.elapsedMs,90000);
+});

@@ -66,9 +66,13 @@ test('durable runtime ledger never launches accepted work twice after restart',a
   const task={taskId:'123',instructions:'do real work'};let calls=0;
   const run=async()=>{calls++;return {state:'completed',result:{some:'evidence'}};};
   const result=await executeOnce(storage,task,run);assert.deepEqual(await executeOnce(storage,task,run),result);assert.equal(calls,1);
+  assert.deepEqual(await executeOnce(storage,{...task,executionSlice:0},run),result);
+  const next=await executeOnce(storage,{...task,executionSlice:1},run);
+  assert.deepEqual(await executeOnce(storage,{...task,executionSlice:1},run),next);
+  assert.equal(calls,2);
   assert.equal((await executeOnce(storage,{...task,instructions:'different'},run)).reason,'task_identity_conflict');
   data.set('task:123',{identity:JSON.stringify(task)});
-  assert.equal((await executeOnce(storage,task,run)).reason,'execution_acceptance_ambiguous');assert.equal(calls,1);
+  assert.equal((await executeOnce(storage,task,run)).reason,'execution_acceptance_ambiguous');assert.equal(calls,2);
 });
 test('ambiguous runtime transport does not trigger a second execution',async()=>{
   const data=new Map();const storage={get:async k=>data.get(k),put:async(k,v)=>data.set(k,v)};let calls=0;

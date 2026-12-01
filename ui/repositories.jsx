@@ -137,7 +137,7 @@ function RepositoryDialog({ selection, credentials, canManage, onClose, onSaved 
           pattern={'[a-z][a-z0-9_\\-]{0,63}'} required readOnly={existing} />
         <TextInput label="Target branch" {...field('ref')} value={ref} maxLength={200}
           required readOnly={readOnly || credential?.adapter === 'artifacts' || initial.adapter === 'artifacts'} />
-        <TextInput label="Execution timeout (seconds)" {...field('executionSeconds')}
+        <TextInput label="Inactivity timeout (seconds)" {...field('executionSeconds')}
           type="number" min={1} max={600} required readOnly={readOnly} />
       </div>
       {isGithub && <Section title="Checks and deployment tracking" collapsible defaultOpen>
@@ -202,7 +202,7 @@ export function Repositories() {
     { id: 'status', label: 'Status', kind: 'status', sortable: true, value: row => row.configured
       ? { label: 'Configured', tone: 'success' } : { label: 'Setup required', tone: 'warning' } },
     { id: 'credential', label: 'Credential binding', kind: 'text', sortable: true, value: row => credentialLabel(row.credentialBinding, data.credentials) },
-    { id: 'timeout', label: 'Timeout (s)', kind: 'number', sortable: true, value: row => row.executionTimeoutMs / 1000 },
+    { id: 'timeout', label: 'Inactivity (s)', kind: 'number', sortable: true, value: row => row.executionTimeoutMs / 1000 },
   ];
 
   return <Workspace page="repositories">

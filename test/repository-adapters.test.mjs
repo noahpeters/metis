@@ -216,3 +216,53 @@ test('failed setup removes its private home and cache without invoking Codex',as
  const {lstat}=await import('node:fs/promises');await assert.rejects(lstat(home),{code:'ENOENT'});
  assert.equal(f.createCalls,0);
 });
+
+
+test('repository timeout checkpoints binary files, modes and deletions before continuing on the pinned base',async t=>{
+  const f=await fixture(t);
+  const task={taskId:'checkpoint-attempt',logicalTaskId:'checkpoint-task',repositoryBinding:'example',
+    instructions:'Implement the change',review:{title:'Title',description:'Description'},executionSlice:0};
+  const firstReceipt={state:'failed',reason:'execution_timeout',result:{commandCount:6}};
+  const options={store:f.store,adapter:f.adapter,async execute(task,auth,{workspacePath,timeoutMs,idleTimeoutMs}){
+    assert.equal(timeoutMs,600000);
+    assert.equal(idleTimeoutMs,90000);
+    await writeFile(join(workspacePath,'app.txt'),'first slice');
+    await writeFile(join(workspacePath,'binary.bin'),Buffer.from([0,255,1]),{mode:0o755});
+    await rm(join(workspacePath,'AGENTS.md'));
+    return firstReceipt;
+  }};
+  const initial=await runRepositoryTask(task,'{}',f.config,options);
+  assert.equal(initial.state,'continuing');
+  assert.equal(f.createCalls,0);
+  const saved=await f.store.read('execution:'+task.taskId);
+  assert.equal(saved.state,'checkpointed');
+  const duplicate=await runRepositoryTask(task,'{}',f.config,{...options,execute:()=>assert.fail('duplicate slice')});
+  assert.deepEqual(duplicate,initial);
+  const result=await runRepositoryTask({...task,executionSlice:1},'{}',f.config,{...options,async execute(task,auth,{workspacePath}){
+    assert.match(task.instructions,/restored workspace edits/);
+    assert.equal(await readFile(join(workspacePath,'app.txt'),'utf8'),'first slice');
+    assert.deepEqual(await readFile(join(workspacePath,'binary.bin')),Buffer.from([0,255,1]));
+    const {stat}=await import('node:fs/promises');
+    assert.ok((await stat(join(workspacePath,'binary.bin'))).mode&0o111);
+    await assert.rejects(readFile(join(workspacePath,'AGENTS.md')),{code:'ENOENT'});
+    await writeFile(join(workspacePath,'app.txt'),'finished');
+    return {state:'completed',result:{taskId:task.taskId,threadId:'finished-thread',commandCount:1}};
+  }});
+  assert.equal(result.state,'completed');
+  assert.equal(result.result.repository.publication.state,'published');
+  assert.equal(result.result.repository.publication.receipt.baseRevision,saved.snapshot.revision);
+  assert.equal(f.createCalls,1);
+});
+
+test('repeated timeout without source progress ends as a failed execution with retained evidence',async t=>{
+  const f=await fixture(t);
+  const task={taskId:'stalled-attempt',logicalTaskId:'stalled-task',repositoryBinding:'example',
+    instructions:'Implement the change',review:{title:'Title',description:'Description'},executionSlice:0};
+  const result={threadId:'stalled-thread',commandCount:6};
+  const options={store:f.store,adapter:f.adapter,execute:async()=>({state:'failed',reason:'execution_timeout',result})};
+  assert.equal((await runRepositoryTask(task,'{}',f.config,options)).state,'continuing');
+  assert.deepEqual(await runRepositoryTask({...task,executionSlice:1},'{}',f.config,options),
+    {state:'failed',reason:'execution_timeout',result});
+  assert.equal((await f.store.read('execution:'+task.taskId)).state,'failed');
+  assert.equal(f.createCalls,0);
+});

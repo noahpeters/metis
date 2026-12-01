@@ -176,26 +176,35 @@ CLI event type, and time since that event. Overlapping command durations are
 tracked independently. This is an observed CLI timeline, not a transcript or
 proof that project verification passed. No reasoning text is retained.
 
-`executionTimeoutMs` is opt-in per trusted repository binding: the default stays
-90 seconds; integer values are bounded to 1 second through 10 minutes. Existing
-five-minute bindings stay at five minutes until explicitly changed. The outer
-container request allows at least 10 minutes, or execution plus 3 minutes for
-preparation/capture, whichever is longer. The container idle limit exceeds that
-request by 2 minutes. The maximum request is 13 minutes, below the existing
-20-minute repository lease and 30-minute capability lifetime. Startup and
-shutdown have room within the Queue consumer 15-minute wall-clock limit
-([Cloudflare limits](https://developers.cloudflare.com/queues/platform/limits/)).
-Use one controlled task for this experiment; a batch of long tasks is not a
-validated scheduling configuration. These are finite
-budgets; unusually long preparation can still exhaust the outer request.
+Native repository dispatch starts a Cloudflare Workflow keyed by attempt UUID.
+The queue acknowledges the Workflow handoff. Credential wait, container work,
+and continuation run in durable Workflow steps, outside the queue invocation's
+15-minute limit. Each step uses the same attempt UUID and a distinct execution
+slice. Retrying transport reads the slice's durable receipt or reports ambiguity.
 
-For a controlled diagnostic retry, deploy the exact merged commit first, then
-temporarily set only the test binding to `executionTimeoutMs:600000`. Run one
-fresh no-op attempt after independently confirming the previous container is
-stopped. Compare API and D1 results, command timeline/idle time on interruption,
-and provider review output on success. Confirm shutdown independently and remove
-temporary provider enrollment afterward. Do not publish incomplete work or
-interpret a larger deadline as a demonstrated fix for a stalled Codex turn.
+`executionTimeoutMs` controls Codex inactivity for these tasks. It defaults to
+90 seconds and keeps the existing 1–600 second API range. Observable Codex
+events count as activity. A running shell command can continue without output.
+Each slice allows up to 10 minutes of Codex execution, with a 13-minute
+container request for preparation, capture and publication. Private read-only
+diagnostics keep their separate wall-clock budget.
+
+A timed-out slice saves source edits against the pinned base using the existing
+binary-safe change manifest. Once container shutdown and credential return are
+confirmed, the next turn reconstructs the workspace and continues the same
+attempt. Each turn uses a new ephemeral Codex session and reruns setup. Source
+checkpoints exclude ignored files, package caches, and the previous conversation.
+Only a completed and verified turn can submit the review. Repeated timeout
+without source progress surfaces as Failed and preserves the last checkpoint.
+A new manual attempt starts with a fresh workspace. Ambiguous cleanup keeps
+the attempt Blocked for inspection.
+
+For a controlled verification after deployment, start a test repository task
+that stays active beyond its inactivity setting and another that crosses a
+slice boundary. Confirm that the second resumes with the same attempt and base,
+retains its source edits, and submits only one review after verification. Check
+the stopped-runner and credential-return receipts. Existing terminal attempts
+retain their history and can be retried through the normal Start action.
 
 ## Change package and limits
 

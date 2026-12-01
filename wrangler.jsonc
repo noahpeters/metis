@@ -29,6 +29,13 @@
       }
     ]
   },
+  "workflows": [
+    {
+      "name": "metis-repository-execution",
+      "binding": "REPOSITORY_EXECUTION",
+      "class_name": "RepositoryExecution"
+    }
+  ],
   "triggers": {
     "crons": [
       "*/10 * * * *"
