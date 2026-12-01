@@ -45,7 +45,7 @@ try{
   run(initial,[
     'npm install --save-exact '+npmOptions+' is-number@6.0.0',
     assertVersion('6.0.0'),
-    'npm pkg set dependencies.is-number=^7.0.0',
+    'npm pkg set dependencies.is-number=7.0.0',
     'npm update '+npmOptions+' is-number',
     assertVersion('7.0.0'),
     'node assert-proxy.cjs',
