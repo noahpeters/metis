@@ -235,6 +235,17 @@ not grant access to the previous repository's blobs. The publisher uses the priv
 for publication records. Raw credentials, capability tokens, source archives,
 provider error bodies and model prompts are not logged.
 
+## Package registry access
+
+The `metis` binding for `noahpeters/metis` gives Codex shell commands access to
+`registry.npmjs.org` through the pinned CLI's network proxy. Task inputs and
+repository registrations cannot edit this policy. The allowlist excludes the
+container's own endpoints and other public hosts.
+
+Tasks can install and update packages in their workspace. Checkpoints retain
+manifest and lockfile edits. A resumed turn can run `npm ci` from the restored
+lockfile to recreate its ignored `node_modules` directory before verification.
+
 ## UI capture, media and rework
 
 Trusted `setupCommands` are bounded argument arrays. They share a private

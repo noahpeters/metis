@@ -117,7 +117,16 @@ async function verifySolution(workspace) {
   return {kind:'numeric_summary_v1',passed,cases};
 }
 
-export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=90000,idleTimeoutMs,workspacePath,onProgress,onCredentialSnapshot,captureCommandOutput=false}={}) {
+// Only the enrolled repository service can select this policy. The Linux
+// sandbox routes external connections through the proxy. The container's own
+// loopback endpoints, upstream proxies, and SOCKS are outside this policy.
+export const npmRegistrySandboxOverrides=Object.freeze([
+  'default_permissions="metis-npm"',
+  'features.network_proxy=true',
+  'permissions.metis-npm={ extends = ":workspace", network = { enabled = true, mode = "full", allow_local_binding = false, allow_upstream_proxy = false, enable_socks5 = false, domains = { "registry.npmjs.org" = "allow" } } }',
+]);
+
+export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=90000,idleTimeoutMs,workspacePath,onProgress,onCredentialSnapshot,captureCommandOutput=false,packageRegistry}={}) {
   let auth;
   try {auth=validateSubscriptionAuth(rawAuth);} catch {return {state:'blocked',reason:'subscription_auth_required'};}
   const root=await mkdtemp('/tmp/metis-codex-');
@@ -145,13 +154,19 @@ export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=90000,
       } finally {await handle?.close();}
     };
     const startedAt=new Date().toISOString();
-    const args=['exec','--json','--ephemeral','--ignore-user-config','--skip-git-repo-check','--sandbox','workspace-write','-c','approval_policy="never"','-c','forced_login_method="chatgpt"','-C',workspace];
+    const args=['exec','--json','--ephemeral','--ignore-user-config','--skip-git-repo-check','-c','approval_policy="never"','-c','forced_login_method="chatgpt"','-C',workspace];
+    const environment=cliEnvironment(authDir);
+    if(task.repositoryBinding&&packageRegistry==='npm'){
+      environment.npm_config_cache=join(root,'npm-cache');
+      args.push(...npmRegistrySandboxOverrides.flatMap(value=>['-c',value]),
+        '-c','projects.'+JSON.stringify(workspace)+'.trust_level="untrusted"');
+    }else args.push('--sandbox','workspace-write');
     if(task.repositoryBinding){const schema=join(root,'outcome.schema.json');await writeFile(schema,JSON.stringify({type:'object',properties:{status:{type:'string',enum:['completed','blocked'],description:'Choose blocked if work is incomplete or project instructions require unresolved human input or approval.'},summary:{type:'string'},blockers:{type:'array',items:{type:'string'}}},required:['status','summary','blockers'],additionalProperties:false}),{mode:0o600});args.push('--output-schema',schema);}
     args.push('-');
     let output='';let diagnostic='';let bytes=0;let terminationReason=null;
     const credentialValues=Object.values(auth.tokens).filter(value=>typeof value==='string'&&value.length>=8),progress=createExecutionProgress(credentialValues,Date.now,{captureCommandOutput});
     const refreshCredentials=async()=>{try{for(const v of Object.values(validateSubscriptionAuth(await readFile(join(authDir,'auth.json'),'utf8')).tokens))if(typeof v==='string'&&v.length>=8&&!credentialValues.includes(v))credentialValues.push(v);}catch{}};
-    const child=spawnProcess('codex',args,{cwd:workspace,env:cliEnvironment(authDir),stdio:['pipe','pipe','pipe'],detached:true});
+    const child=spawnProcess('codex',args,{cwd:workspace,env:environment,stdio:['pipe','pipe','pipe'],detached:true});
     const kill=reason=>{if(terminationReason)return;terminationReason=reason;try{process.kill(-child.pid,'SIGKILL');}catch{child.kill('SIGKILL');}};
     const timer=setTimeout(()=>kill('execution_timeout'),timeoutMs);
     const idleTimer=idleTimeoutMs==null?null:setInterval(()=>{

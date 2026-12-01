@@ -266,3 +266,32 @@ test('repeated timeout without source progress ends as a failed execution with r
   assert.equal((await f.store.read('execution:'+task.taskId)).state,'failed');
   assert.equal(f.createCalls,0);
 });
+
+
+test('the resumed repository turn receives the npm policy and the edited dependency manifests',async t=>{
+ const f=await fixture(t);
+ const task={taskId:'dependency-attempt',logicalTaskId:'dependency-task',repositoryBinding:'metis',
+   instructions:'Add and update a dependency',review:{title:'Dependency change',description:'Description'},executionSlice:0};
+ const config={...f.config,packageRegistry:'npm'};
+ const packageJson=JSON.stringify({name:'fixture',version:'1.0.0',dependencies:{'is-number':'7.0.0'}});
+ const lockfile=JSON.stringify({name:'fixture',version:'1.0.0',lockfileVersion:3,
+   packages:{'':{dependencies:{'is-number':'7.0.0'}},'node_modules/is-number':{version:'7.0.0'}}});
+ const base={store:f.store,adapter:f.adapter};
+ const checkpoint=await runRepositoryTask(task,'{}',config,{...base,async execute(task,auth,options){
+   assert.equal(options.packageRegistry,'npm');
+   await writeFile(join(options.workspacePath,'package.json'),packageJson);
+   await writeFile(join(options.workspacePath,'package-lock.json'),lockfile);
+   return {state:'failed',reason:'execution_timeout',result:{commandCount:1}};
+ }});
+ assert.equal(checkpoint.state,'continuing');
+ assert.equal(f.createCalls,0);
+ const resumed=await runRepositoryTask({...task,executionSlice:1},'{}',config,{...base,async execute(task,auth,options){
+   assert.equal(options.packageRegistry,'npm');
+   assert.match(task.instructions,/reinstall workspace dependencies from the restored lockfile/);
+   assert.equal(await readFile(join(options.workspacePath,'package.json'),'utf8'),packageJson);
+   assert.equal(await readFile(join(options.workspacePath,'package-lock.json'),'utf8'),lockfile);
+   return {state:'completed',result:{taskId:task.taskId,threadId:'dependency-continuation',commandCount:1}};
+ }});
+ assert.equal(resumed.state,'completed');
+ assert.equal(resumed.result.repository.publication.state,'published');
+});

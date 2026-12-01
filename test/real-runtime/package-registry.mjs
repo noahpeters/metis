@@ -1,0 +1,80 @@
+import { spawnSync } from 'node:child_process';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { npmRegistrySandboxOverrides } from '../../runtime/container/execute.mjs';
+
+const root=mkdtempSync(join(tmpdir(),'metis-registry-'));
+const [initial,restored]=['initial','restored'].map(name=>join(root,name));
+const npmOptions='--no-audit --no-fund --fetch-retries=0 --fetch-timeout=15000';
+
+function run(cwd,commands){
+  const home=mkdtempSync(join(root,'home-'));
+  const overrides=[...npmRegistrySandboxOverrides,'projects.'+JSON.stringify(cwd)+'.trust_level="untrusted"'];
+  const args=['sandbox','--permission-profile','metis-npm',...overrides.flatMap(value=>['-c',value]),
+    '-C',cwd,'--','/bin/sh','-ceu',commands.join('\n')];
+  const result=spawnSync('codex',args,{cwd,env:{
+    PATH:process.env.PATH,HOME:home,CODEX_HOME:home,npm_config_cache:join(home,'..','cache-'+cwd.split('/').at(-1)),
+    PLAYWRIGHT_BROWSERS_PATH:process.env.PLAYWRIGHT_BROWSERS_PATH
+  },stdio:'inherit',timeout:90000});
+  if(result.error)throw result.error;
+  if(result.status!==0)throw Error('Pinned CLI registry smoke test failed in '+cwd.split('/').at(-1));
+}
+
+const assertVersion=version=>'node -e \'require("node:assert/strict").equal(require("is-number/package.json").version,"'+version+'")\'';
+
+try{
+  mkdirSync(initial);mkdirSync(restored);
+  writeFileSync(join(initial,'package.json'),JSON.stringify({name:'metis-registry-test',version:'1.0.0',private:true}));
+  writeFileSync(join(initial,'assert-proxy.cjs'),`
+    const assert=require('node:assert/strict');
+    const http=require('node:http');
+    const proxy=new URL(process.env.HTTPS_PROXY);
+    for(const target of ['example.com:443','127.0.0.1:8080']){
+      const request=http.request({
+        hostname:proxy.hostname,port:proxy.port,method:'CONNECT',path:target,agent:false
+      });
+      request.once('connect',(response,socket)=>{
+        socket.destroy();
+        assert.equal(response.statusCode,403,target);
+      });
+      request.setTimeout(5000,()=>request.destroy(new Error('Timed out testing the proxy')));
+      request.end();
+    }
+  `);
+  run(initial,[
+    'npm install --save-exact '+npmOptions+' is-number@6.0.0',
+    assertVersion('6.0.0'),
+    'npm pkg set dependencies.is-number=^7.0.0',
+    'npm update '+npmOptions+' is-number',
+    assertVersion('7.0.0'),
+    'node assert-proxy.cjs',
+  ]);
+
+  // A resumed run gets the same manifests in a fresh workspace, without its
+  // original node_modules or npm cache.
+  for(const file of ['package.json','package-lock.json'])copyFileSync(join(initial,file),join(restored,file));
+  writeFileSync(join(restored,'check-browser.cjs'),`
+    const assert=require('node:assert/strict');
+    const {once}=require('node:events');
+    const {createServer}=require('node:http');
+    const {chromium}=require('/usr/local/lib/node_modules/playwright');
+    const isNumber=require('is-number');
+    async function check(){
+      const server=createServer((_req,res)=>res.end(String(isNumber(7))));
+      server.listen(0,'127.0.0.1');
+      await once(server,'listening');
+      try{
+        const browser=await chromium.launch({headless:true});
+        try{
+          const page=await browser.newPage();
+          await page.goto('http://127.0.0.1:'+server.address().port+'/');
+          assert.equal(await page.locator('body').innerText(),'true');
+        }finally{await browser.close();}
+      }finally{server.close();}
+    }
+    check().catch(error=>{ console.error(error); process.exitCode=1; });
+  `);
+  run(restored,['npm ci '+npmOptions,assertVersion('7.0.0'),'node check-browser.cjs']);
+  console.log('Pinned CLI installed and updated a package, denied other hosts, and rebuilt dependencies for a browser check.');
+}finally{rmSync(root,{recursive:true,force:true});}
