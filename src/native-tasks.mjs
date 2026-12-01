@@ -21,7 +21,7 @@ function attemptView(row) {
   const observed_progress=progress?{...progress,updated_at:progress_updated_at,running:row.state==='running'}:null;
   return {...attempt,result,observed_progress,thread_id:result?.threadId??observed_progress?.threadId??null,url:`/tasks/${row.task_id}/attempts/${row.id}`};
 }
-export async function nativeTasksForIdentity(email,method,path,body,env,repositoryBinding=null) {
+export async function nativeTasksForIdentity(email,method,path,body,env,repositoryBinding=null,{initialPhase='draft',includeCreationState=false}={}) {
   if (!emailAllowed(email)) return fail('A verified from-trees.com identity is required',403);
   email=email.trim().toLowerCase();
   const parts=path.split('/').filter(Boolean);
@@ -57,10 +57,11 @@ export async function nativeTasksForIdentity(email,method,path,body,env,reposito
     const data=JSON.stringify(body.data);
     if(new TextEncoder().encode(data).length>16000)return fail('Task data exceeds 16 KB');
     if(!id) {
-      await env.DB.prepare('INSERT OR IGNORE INTO native_tasks(id,title,instructions,data_json,created_by) VALUES (?,?,?,?,?)').bind(body.id,title,body.instructions,data,email).run();
+      if(!['draft','ready'].includes(initialPhase))return fail('Invalid initial task phase');
+      await env.DB.prepare('INSERT OR IGNORE INTO native_tasks(id,title,instructions,data_json,created_by,phase) VALUES (?,?,?,?,?,?)').bind(body.id,title,body.instructions,data,email,initialPhase).run();
       const existing=await env.DB.prepare('SELECT * FROM native_tasks WHERE id=?').bind(body.id).first();
       if(existing.title!==title||existing.instructions!==body.instructions||existing.data_json!==data||existing.created_by!==email)return fail('Task ID already exists with different content',409);
-      return json({id:body.id},201);
+      return json({id:body.id,...(includeCreationState&&{phase:existing.phase,version:existing.version})},201);
     }
     const changed=await env.DB.prepare("UPDATE native_tasks SET title=?,instructions=?,data_json=?,version=version+1,updated_at=unixepoch() WHERE id=? AND version=? AND phase='draft'").bind(title,body.instructions,data,id,body.version??0).run();
     return changed.meta.changes?json({id}):fail('Task changed or is no longer a draft',409);

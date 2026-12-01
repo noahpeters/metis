@@ -7,6 +7,7 @@ review. **Operations** shows the native task board. Published reviews stay
 visible until Métis verifies integration and deployment.
 
 - [Native task workspace](docs/native-task-workspace.md)
+- [Métis in ChatGPT](docs/chatgpt-plugin.md)
 - [Repository administration](docs/repository-administration.md)
 - [Repository adapters](docs/repository-adapters.md)
 - [Production operations](infra/production/README.md)

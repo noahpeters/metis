@@ -4,10 +4,11 @@ import {DatabaseSync} from 'node:sqlite';
 import {readFileSync} from 'node:fs';
 import {nativeTasksForIdentity,flushNativeOutbox} from '../src/native-tasks.mjs';
 import worker from '../src/index.mjs';
+import {chatgptMcp} from '../src/chatgpt-mcp.mjs';
 import {proxyApi} from '../src/ui/api.mjs';
 function fixture(t){
   const sql=new DatabaseSync(':memory:');t.after(()=>sql.close());
-  for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql'])sql.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
+  for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql','0027_repository_registrations.sql'])sql.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
   const DB={prepare(query){let args=[];return {bind(...v){args=v;return this;},async first(){return sql.prepare(query).get(...args)??null;},async all(){return {results:sql.prepare(query).all(...args)};},async run(){return {meta:{changes:Number(sql.prepare(query).run(...args).changes)}};},async batchResult(){return query.startsWith('SELECT') ? this.all() : this.run();}};},async batch(statements){sql.exec('BEGIN');try{const out=[];for(const s of statements)out.push(await s.batchResult());sql.exec('COMMIT');return out;}catch(e){sql.exec('ROLLBACK');throw e;}}};
   const env={DB,STANDALONE_CODEX_ENABLED:'true',CODEX_RUNTIME:{async execute(task){return {state:'completed',result:{operation:'codex_exec',taskId:task.taskId,billingMode:'included_subscription',exitCode:0,turnCompleted:true,threadId:'real-thread-test',commandCount:2,containerStopped:true}};}},DISPATCH_QUEUE:{sent:[],async send(body){this.sent.push(body);}}};
   const request=(method,path='',body,email='tester@from-trees.com')=>nativeTasksForIdentity(email,method,'/api/tasks'+path,body,env);
@@ -258,4 +259,75 @@ test('Operations tracks only active tasks and published reviews until exact depl
     ack(){},retry(){assert.fail('observation retried');}}]},f.env);
   assert.equal((await read()).some(row=>row.title==='Awaiting deployment'),false);
   assert.equal((await f.request('GET','')).status,200);
+});
+
+test('ChatGPT MCP exposes the operator workflows and keeps Ready separate from execution',async t=>{
+  const f=fixture(t);
+  const rpc=(method,params,email='tester@from-trees.com')=>chatgptMcp(email,{jsonrpc:'2.0',id:4,method,params},f.env);
+  const call=async(name,args)=>(await rpc('tools/call',{name,arguments:args})).json();
+  assert.equal((await rpc('tools/list',null,'outside@example.com')).status,401);
+  assert.equal((await worker.fetch(new Request('https://metis.test/v1/chatgpt/mcp',{method:'POST'}),f.env)).status,404);
+  assert.equal((await (await rpc('initialize',{protocolVersion:'2025-06-18'})).json()).result.protocolVersion,'2025-06-18');
+  assert.equal((await (await rpc('server/discover')).json()).result.supportedVersions[0],'2026-07-28');
+  const {result:{tools}}=await (await rpc('tools/list')).json();
+  assert.equal(tools.length,18);
+  assert.equal(tools.find(tool=>tool.name==='get_execution_attempt').annotations.readOnlyHint,true);
+  assert.equal(tools.find(tool=>tool.name==='start_task_execution').annotations.destructiveHint,true);
+  assert.equal((await call('get_status')).result.structuredContent.status,'operational');
+  assert.equal((await call('create_task',{title:'Missing fields'})).error.code,-32602);
+  assert.equal((await call('merge_pull_request',{})).error.code,-32601);
+  const args={request_id:crypto.randomUUID(),title:'Chat capture',instructions:'Keep this Ready for later.',initial_state:'ready'};
+  const {id,phase,version,url}=(await call('create_task',args)).result.structuredContent;
+  assert.equal(phase,'ready');
+  assert.equal(url,'https://metis.from-trees.com/tasks/'+id);
+  assert.deepEqual((await call('create_task',args)).result.structuredContent,{id,phase,version,url});
+  assert.equal((await call('create_task',{...args,instructions:'Conflict'})).result.isError,true);
+  assert.equal((await f.get(id)).attempts.length,0);
+  assert.equal(f.env.DISPATCH_QUEUE.sent.length,0);
+  assert.equal((await call('list_tasks',{repository_binding:'-'})).result.structuredContent.tasks[0].id,id);
+  assert.equal((await call('get_operations_board')).result.structuredContent.lanes.ready[0].id,id);
+  assert.equal((await call('get_task',{task_id:id})).result.structuredContent.task.instructions,args.instructions);
+
+  const start={task_id:id,version,request_id:crypto.randomUUID()};
+  const result=(await call('start_task_execution',start)).result.structuredContent;
+  assert.equal(result.attempt_id,start.request_id);
+  assert.equal((await call('start_task_execution',start)).result.structuredContent.attempt_id,start.request_id);
+  assert.equal(f.env.DISPATCH_QUEUE.sent.length,1);
+  assert.equal((await call('get_execution_attempt',{task_id:id,attempt_id:start.request_id})).result.structuredContent.state,'queued');
+  assert.equal((await call('cancel_unexecuted_task',{task_id:id,version:version+1})).result.isError,true);
+
+  const draft=(await call('create_task',{...args,request_id:crypto.randomUUID(),initial_state:'draft'})).result.structuredContent;
+  const target={task_id:draft.id,version:draft.version};
+  assert.equal((await call('edit_task_draft',{...target,title:'Revised',instructions:'New brief.',data:{}})).result.isError,undefined);
+  assert.equal((await call('set_task_dependencies',{...target,version:target.version+1,dependencies:[id]})).result.isError,undefined);
+  assert.equal((await call('mark_task_ready',{...target,version:target.version+2})).result.isError,undefined);
+  assert.equal((await call('cancel_unexecuted_task',{...target,version:target.version+3})).result.isError,undefined);
+  assert.equal((await f.get(draft.id)).task.state,'cancelled');
+  const run={task_id:id,version:version+1,attempt_id:start.request_id,request_id:crypto.randomUUID()};
+  assert.equal((await call('retry_review_publication',run)).result.isError,true);
+  assert.equal((await call('refresh_review_status',run)).result.isError,true);
+  assert.equal((await call('rework_submitted_change',{task_id:id,version:version+1,request_id:crypto.randomUUID(),reason:'fix_issues',instructions:'Revise the change.'})).result.isError,true);
+
+  const setPublication=publication=>f.sql.prepare("UPDATE standalone_tasks SET state='completed',result_json=? WHERE id=?")
+    .run(JSON.stringify({repository:{canRework:true,publication}}),start.request_id);
+  setPublication({state:'blocked',retryable:true});
+  assert.equal((await call('retry_review_publication',run)).result.structuredContent.publication_id,run.request_id);
+  f.sql.prepare("UPDATE repository_publication_jobs SET state='completed' WHERE id=?").run(run.request_id);
+  setPublication({state:'published',receipt:{review:{url:'https://example.test/review/1'}}});
+  const refresh={...run,request_id:crypto.randomUUID()};
+  assert.equal((await call('refresh_review_status',refresh)).result.structuredContent.publication_id,refresh.request_id);
+  const rework={task_id:id,version:version+1,request_id:crypto.randomUUID(),reason:'fix_issues',instructions:'Revise the change.'};
+  assert.equal((await call('rework_submitted_change',rework)).result.structuredContent.attempt_id,rework.request_id);
+
+  f.env.CODEX_RUNTIME.repositoryCatalog=async()=>({credentials:[],repositories:[{binding:'repo',repository:'owner/repo',ref:'main',configured:true}]});
+  const repo={repository:'owner/repo',credentialBinding:'github-app',ref:'main'};
+  assert.deepEqual((await call('list_task_repositories')).result.structuredContent.repositories,[{binding:'repo',repository:'owner/repo',ref:'main'}]);
+  assert.equal((await call('list_repository_registrations')).result.structuredContent.canManage,false);
+  assert.equal((await call('discover_repository_tracking',repo)).result.isError,true);
+  assert.equal((await call('save_repository_registration',{...repo,binding:'repo',executionTimeoutMs:120000,version:0})).result.isError,true);
+  f.env.REPOSITORY_ADMIN_EMAILS='tester@from-trees.com';
+  f.env.CODEX_RUNTIME.discoverRepositoryTrackingOptions=async settings=>({ok:true,repository:settings.repository});
+  f.env.CODEX_RUNTIME.validateRepositoryRegistration=async()=>({ok:true});
+  assert.equal((await call('discover_repository_tracking',repo)).result.structuredContent.repository,'owner/repo');
+  assert.equal((await call('save_repository_registration',{...repo,binding:'repo',executionTimeoutMs:120000,version:0})).result.structuredContent.binding,'repo');
 });

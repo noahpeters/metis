@@ -4,6 +4,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { Miniflare, Log, LogLevel, convertV4MiniflareOptions } from "miniflare";
 import { chromium } from "playwright";
+import { build } from "esbuild";
 
 const root = new URL("../..", import.meta.url).pathname;
 const artifacts = join(root, "output", "full-stack");
@@ -33,7 +34,10 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   // concise programmatic v4 options for this isolated test and convert them
   // explicitly rather than relying on the removed implicit conversion.
   const controlPlaneModules = await modulesFor("src/control-plane-entrypoint.mjs");
-  const uiModules = await modulesFor("src/ui/worker.mjs");
+  const { outputFiles } = await build({
+    entryPoints: [join(root, "src/ui/worker.mjs")], bundle: true, format: "esm", write: false,
+  });
+  const uiModules = [{ type: "ESModule", path: "ui-worker.mjs", contents: outputFiles[0].text }];
   const mf = new Miniflare(convertV4MiniflareOptions({
     compatibilityDate: "2026-08-30", cf: false, log: new Log(LogLevel.WARN),
     workers: [
@@ -65,6 +69,22 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   t.after(() => mf.dispose());
   const db = await mf.getD1Database("DB", "control-plane");
   await migrate(db);
+  const mcp = await mf.getWorker("control-plane");
+  const nativeMcpUi = await mf.getWorker("ui");
+  assert.equal((await nativeMcpUi.fetch("https://metis-mcp.from-trees.com/mcp", { method: "POST" })).status, 401);
+  assert.equal((await nativeMcpUi.fetch("https://metis-mcp.from-trees.com/tasks")).status, 404);
+  assert.equal((await mcp.chatgptMcp("outside@example.com", { jsonrpc: "2.0", id: 1, method: "tools/list" })).status, 401);
+  const chatTaskId = crypto.randomUUID();
+  const chatCreated = await mcp.chatgptMcp("tester@from-trees.com", {
+    jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "create_task", arguments: {
+      title: "Synthetic ChatGPT task", instructions: "Check ready capture.", initial_state: "ready", request_id: chatTaskId,
+    } },
+  });
+  const chatResult = JSON.parse(chatCreated.body).result.structuredContent;
+  assert.equal(chatResult.phase, "ready");
+  assert.equal(chatResult.id, chatTaskId);
+  assert.equal((await db.prepare("SELECT COUNT(*) AS count FROM native_task_attempts WHERE task_id=?").bind(chatTaskId).first()).count, 0);
+  await db.prepare("DELETE FROM native_tasks WHERE id=?").bind(chatTaskId).run();
   const ui = await mf.getWorker("ui");
   const unauthorizedUi = await mf.getWorker("unauthorized-ui");
   const browser = await chromium.launch({ headless: true });

@@ -1,11 +1,13 @@
 import { workspaceShell } from './workspace-shell.mjs';
 import { authenticate } from "./auth.mjs";
 import { proxyApi } from "./api.mjs";
+import { mcpHostname, serveMcp } from "./mcp.mjs";
 
 const assetPaths = new Set(["/build/assets/workspaces.js", "/build/assets/stylex.css"]);
 
 export default { async fetch(request, env) {
   const url = new URL(request.url);
+  if (url.hostname === mcpHostname) return serveMcp(request, env);
   if (assetPaths.has(url.pathname)) return env.ASSETS.fetch(request);
   try {
     const identity = await authenticate(request, env);
