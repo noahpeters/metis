@@ -14,6 +14,34 @@ test('container lifecycle distinguishes startup, request, response and shutdown 
     const receipt=await executeContainerTask(controller(overrides),task,'secret-token');assert.equal(receipt.state,'blocked');assert.equal(receipt.reason,reason);assert.doesNotMatch(JSON.stringify(receipt),/secret-token/);
   }
 });
+test('runner HTTP 500 records a safe disconnect, proxy failure, or application error',async()=>{
+  for(const [body,reason] of [
+    ['Container suddenly disconnected, try again','container_request_connection'],
+    ['Error proxying request to container: connection reset secret-token','container_proxy_connection'],
+    ['Error proxying request to container: out of memory secret-token','container_proxy_memory'],
+    ['Failed to start container: permission denied secret-token','container_proxy_startup_permission'],
+    ['{"state":"blocked","reason":"runtime_request_error"}','runtime_request_error'],
+    ['unrecognized response secret-token','container_http_500'],
+  ]){
+    const receipt=await executeContainerTask(controller({
+      containerFetch:async()=>new Response(body,{status:500}),
+    }),task,'secret-token',{});
+    assert.equal(receipt.reason,reason);
+    assert.doesNotMatch(JSON.stringify(receipt),/secret-token/);
+  }
+});
+test('repository execution requests a keepalive stream and parses the unchanged receipt envelope',async()=>{
+  let headers;
+  const receipt=await executeContainerTask(controller({
+    async containerFetch(request) {
+      headers=request.headers;
+      return new Response(' \n \n{"receipt":{"state":"completed","result":{"taskId":"t"}}}');
+    },
+  }),task,'auth',{});
+  assert.equal(headers.get('x-metis-keepalive'),'1');
+  assert.equal(receipt.state,'completed');
+  assert.equal(receipt.result.containerStopped,true);
+});
 test('cold instance acquisition gets its own bounded window before port readiness',async()=>{
   let options;
   const receipt=await executeContainerTask(controller({startAndWaitForPorts:async value=>{options=value;}}),task,'auth');
