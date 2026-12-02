@@ -1,7 +1,8 @@
 function check(condition,message){if(!condition)throw new Error(message);}
 
 
-export const cabinitronRepository='from-trees/cabinitron';
+import {cabinitronRepository} from '../../src/repository-adapters/ui-evidence.mjs';
+export {cabinitronRepository};
 export const cabinitronReviewOrigin='https://cabinitron.com';
 export const cabinitronReviewPurpose='cabinitron-review-publisher';
 const revision=/^[a-f0-9]{40}$/;

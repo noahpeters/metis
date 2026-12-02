@@ -33,8 +33,8 @@ export class RepositoryPublisher extends Container {
         artifacts={broker:this.env.ARTIFACTS_BROKER,request:{
           taskId:crypto.randomUUID(),repository:config.source.repository,deadline:Date.now()+420_000,
         }};
-      }else auth=command.operation==='observe'
-        ?await providerObservationAuthorization(this.env,config)
+      }else auth=['observe','reconcile'].includes(command.operation)
+        ?await providerObservationAuthorization(env,config,fetch,command.operation==='reconcile')
         :await providerAuthorization(this.env,config,true);
       if(config.machineReview){
         const reviewBranch=await reviewBranchFor(command.claims.logicalTaskId);

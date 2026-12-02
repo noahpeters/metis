@@ -56,10 +56,10 @@ function summarizeAttempt(row) {
     retryAt: row.retry_at, receiptRetryAt: row.rpc_retry_at, retryCount: row.retry_count,
     threadId: row.thread_id, url: metisOrigin + row.url, error: row.error,
     publication: publication && {
-      state: publication.state, reason: publication.reason, retryable: publication.retryable,
+      state: publication.state, reason: publication.reason, retryable: publication.retryable, detail: publication.detail,
       reviewUrl: publication.receipt?.review?.url, reviewState: observation?.review?.state,
       checksState: observation?.checks?.state, deploymentState: observation?.deployment?.state,
-      jobState: row.publication_job_state,
+      jobState: row.publication_job_state, retryAt: row.publication_retry_at,
     },
   };
 }
@@ -151,6 +151,14 @@ define('rework_submitted_change', 'Start a rework attempt against an updateable 
 define('retry_review_publication', 'Queue a retry for blocked review publication. Use only when explicitly requested. Generate a unique request_id and reuse it on retry.',
   publication, ['task_id', 'version', 'request_id', 'attempt_id'],
   (ctx, { request_id, ...args }) => changeTask(ctx, { ...args, publication_id: request_id }, 'publish'), externalWrite);
+define('recover_review_evidence', 'Queue review evidence recovery against the completed attempt. Reuse the same request_id on retry. A successful capture resumes publication.',
+  publication, ['task_id', 'version', 'request_id', 'attempt_id'],
+  (ctx, { request_id, ...args }) => changeTask(ctx, { ...args, publication_id: request_id }, 'recover-evidence'),
+  { ...externalWrite, idempotentHint: true });
+define('reconcile_review_publication', 'Link a blocked GitHub publication to an already merged pull request after verifying its exact tree against the saved change. Does not create or merge a pull request.',
+  { ...publication, review_number: integer(1) }, ['task_id', 'version', 'request_id', 'attempt_id', 'review_number'],
+  (ctx, { request_id, ...args }) => changeTask(ctx, { ...args, publication_id: request_id }, 'reconcile-review'),
+  { ...write, openWorldHint: true, idempotentHint: true });
 define('refresh_review_status', 'Queue a refresh of an already submitted review, its checks and deployment status. Generate a unique request_id and reuse it on retry.',
   publication, ['task_id', 'version', 'request_id', 'attempt_id'],
   (ctx, { request_id, ...args }) => changeTask(ctx, { ...args, publication_id: request_id }, 'observe'), { ...write, openWorldHint: true });

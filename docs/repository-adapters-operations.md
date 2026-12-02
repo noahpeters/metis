@@ -274,10 +274,19 @@ cache are removed after setup, including failure. This prevents package-manager
 metadata caches from becoming source-change candidates; file-size and symlink
 capture protections remain unchanged.
 
-An optional capture config supplies a command, untracked PNG output path,
-scenario, route and viewport.
-The supervisor captures before/after from the actual local interface, validates
-PNG bytes and metadata, and binds images to source/change revisions. Example:
+The Cabinitron Artifacts binding requires at least one paired screenshot for
+changes under `app/`, `public/`, `ui-assets/`, or to CSS, HTML, JSX, or TSX
+files. The execution supervisor tells the agent about the rule before its first
+turn and on resumed turns. GitHub bindings may configure capture for their
+reviews. The runner image provides Playwright and Chromium. Configure
+`setupCommands` for the repository's locked dependencies and a capture command
+that can run against both the base and completed changes using local fixtures.
+Keep generated outputs ignored and choose a fresh, untracked PNG output path.
+
+The capture recipe supplies a command, output path, scenario, route and viewport.
+The supervisor captures the base and completed change in separate workspaces.
+It verifies PNG bytes and metadata and checks the source manifest after capture.
+The following example captures the task list with synthetic records.
 
 ```json
 {
@@ -303,6 +312,63 @@ for an enrolled gateway. Artifacts can use
 bucket. No bucket is created. All before/after mappings must validate before
 source or review writes. Capture/setup child processes receive no provider,
 bridge or publishing credentials.
+
+### Recover review evidence
+
+A completed agent turn, review publication, merge, and deployment have separate
+receipts. The runner first persists the complete change package and report. It
+then tries capture before returning its receipt and retiring the container.
+Screenshots live in content-addressed storage. The intent binds them to the
+base revision, change digest and attempt. A verified baseline survives an
+interruption between captures and is reused only for the same capture recipe,
+base and change digest. Checkpoint retries retain source changes and confirm
+evidence against their own pinned base and final diff.
+
+The maintenance tick schedules an evidence recovery job for incomplete
+capture, including legacy Artifacts blockers with intact change packages.
+A recovery job uses the saved snapshot and changed blobs, retrieves short-lived
+read credentials if needed, and runs setup and capture. It never calls Codex.
+On success it resumes publication using the existing publisher. The outbox
+persists exponential backoff with a maximum interval. Duplicate deliveries share
+a deterministic runtime identity per retry and a storage lock on the attempt.
+New retries preserve the original attempt, including its tests and checkpoints.
+
+Use the attempt detail to inspect the capture stage, base revision, change
+digest, and last error. If automation reports a missing capture command or
+insufficient access to the original source, restore the recipe or access, then
+call `recover_review_evidence` or POST to `/api/tasks/{id}/recover-evidence`
+with the observed task `version`, `attempt_id`, and stable `publication_id`
+(MCP calls it `request_id`). Use `retry_review_publication` or
+`/api/tasks/{id}/publish` to retry a saved publication. A historical receipt
+without a complete change package needs the original verified output recovered
+from storage. An earlier checkpoint or a browser-test summary cannot replace it.
+
+### Reconcile an already merged GitHub review
+
+When the historical UI evidence gate was applied to a GitHub binding, the task
+detail shows the saved comparison count, base and manifest digest if available.
+If the change has already been merged through a GitHub pull request, use
+`reconcile_review_publication` or POST to `/api/tasks/{id}/reconcile-review`.
+Supply the attempt, observed task version, GitHub pull request number and a
+stable request UUID. Métis verifies the canonical repository and target branch,
+the merged PR's immutable head and the complete tree reconstructed from the
+saved base and patch. A mismatch leaves publication blocked with a specific
+reason. Reconciliation records a normal provider receipt and observes the
+existing review. It creates no branch or pull request and cannot mark a
+deployment successful. When no review exists, use normal publication retry.
+
+Task #18 used the obsolete gate before it was limited to Cabinitron. Its
+[completed attempt](https://metis.from-trees.com/tasks/bfe31862-6a92-4f85-9c0c-11a72de11001/attempts/8162da46-fddb-49b8-9027-c21f84f5f6ab)
+was submitted independently using its saved change package in
+[GitHub PR #148](https://github.com/noahpeters/metis/pull/148). After this
+recovery capability is deployed, read task `bfe31862-6a92-4f85-9c0c-11a72de11001`
+for its current version and request reconciliation for attempt
+`8162da46-fddb-49b8-9027-c21f84f5f6ab` with `review_number: 148`. Then check
+the publication receipt and exact integration revision
+`09a78089bab2d98579cf60ea757570a3aef652d9`. Its original
+[required CI run](https://github.com/noahpeters/metis/actions/runs/46830647289)
+was cancelled. A successful run on a later revision cannot satisfy the
+configured deployment gate for this merge.
 
 Task data remains `{ "repositoryBinding":"github-example",
 "reviewDescription":"## Change\n\nMarkdown explanation and validation." }`.

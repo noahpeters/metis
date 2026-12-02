@@ -1,5 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
 import { Button, Panel, Section, Status, gap, layout } from '@from-trees/ui';
+import { uiEvidenceRequired } from '../src/repository-adapters/ui-evidence.mjs';
 import { dateTime, styles } from './workspace.jsx';
 
 const seconds = ms => Math.round(ms / 1000) + 's';
@@ -11,6 +12,7 @@ export function AttemptPanel({ attempt, events, latest, busy, post, onRework }) 
   const reviewUrl = publication?.receipt?.review?.url;
   const hasReview = reviewUrl?.startsWith('https://');
   const observed = publication?.observation;
+  const recoverEvidence = publication?.reason === uiEvidenceRequired && publication.detail?.evidence?.stage;
   const options = () => ({ attempt_id: attempt.id, publication_id: crypto.randomUUID() });
 
   return <Panel title="Attempt details">
@@ -22,12 +24,19 @@ export function AttemptPanel({ attempt, events, latest, busy, post, onRework }) 
       {publication && <>
         <p {...stylex.props(styles.text)}>Repository publication: {publication.state}{publication.reason && ' · ' + publication.reason}</p>
         {observed && <p {...stylex.props(styles.text)}>Review: {observed.review.state} · checks: {observed.checks.state} · deployment: {observed.deployment.state}</p>}
+        {publication.detail && <div {...stylex.props(styles.text)}>
+          <p>{publication.detail.message}</p>
+          {publication.detail.evidence?.code && <p>{[publication.detail.evidence.stage, publication.detail.evidence.code].filter(Boolean).join(' · ')}</p>}
+          {publication.detail.whyAutomationStopped && <p>{publication.detail.whyAutomationStopped}</p>}
+          {publication.detail.requiredAction && <p>{publication.detail.requiredAction}</p>}
+        </div>}
+        {publication.state === 'recovering' && <p {...stylex.props(styles.text)}>Automatic publication recovery</p>}
         {publicationPending && <p {...stylex.props(styles.text)}>Publication retry {attempt.publication_job_state}</p>}
         <div {...stylex.props(layout.row, layout.wrap, layout.alignCenter, gap.sm)}>
           {hasReview && <a href={reviewUrl} {...stylex.props(styles.link)}>Open submitted change</a>}
-          {hasReview && !publicationPending && <Button isDisabled={busy} onPress={() => post('observe', options())}>Refresh review status</Button>}
-          {publication.state === 'blocked' && publication.retryable !== false && !publicationPending &&
-            <Button isDisabled={busy} onPress={() => post('publish', options())}>Retry publication</Button>}
+          {hasReview && latest && !publicationPending && <Button isDisabled={busy} onPress={() => post('observe', options())}>Refresh review status</Button>}
+          {publication.state === 'blocked' && latest && publication.retryable !== false && !publicationPending &&
+            <Button isDisabled={busy} onPress={() => post(recoverEvidence ? 'recover-evidence' : 'publish', options())}>{recoverEvidence ? 'Recover review evidence' : 'Retry publication'}</Button>}
           {publication.state === 'published' && repository.canRework && latest &&
             <Button isDisabled={busy} onPress={onRework}>Rework change</Button>}
         </div>

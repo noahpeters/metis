@@ -44,7 +44,7 @@ export class CodexContainer extends Container {
     if(!reserved) {
       // A delayed checkout may finish after the old attempt was retired.
       // Return its unchanged authorization without starting a container.
-      if(checkout) {
+      if(checkout?.grant) {
         const {broker,grant}=checkout;
         await confirmCredentialReturn(broker,grant.requestId,grant,{auth,sequence:0});
       }
@@ -67,9 +67,15 @@ export class CodexContainer extends Container {
     }
     this.sleepAfter=repositoryConfig?repositorySleepAfter(repositoryConfig,task.executionSlice!=null):'3m';
     return executeOnce(this.ctx.storage,task,async()=>{
-      if(task.executionId)return this.#runContainer(task,'',repositoryConfig);
       const artifactsBroker=this.env.ARTIFACTS_BROKER;
-      if(repositoryConfig?.artifactsCredential&&!artifactsBroker)return {state:'blocked',reason:'artifacts_credential_broker_unconfigured',result:{containerStopped:true}};
+      const needsArtifacts=repositoryConfig?.artifactsCredential&&task.repositoryOperation!=='observe';
+      if(needsArtifacts&&!artifactsBroker)return {state:'blocked',reason:'artifacts_credential_broker_unconfigured',result:{containerStopped:true}};
+      const artifacts=needsArtifacts?{
+        broker:artifactsBroker,
+        request:{taskId:task.taskId,repository:repositoryConfig.source.repository,
+          deadline:Date.now()+repositoryRequestTimeoutMs(repositoryConfig,task.executionSlice!=null)+180_000},
+      }:undefined;
+      if(task.executionId)return this.#runContainer(task,'',repositoryConfig,{artifacts});
       const requestId=await credentialRequestId(task);
       let grant;
       // Replay an interrupted grant reply with the original request identity.
@@ -78,11 +84,6 @@ export class CodexContainer extends Container {
       }
       if(!grant)return {state:'blocked',reason:'credential_broker_unavailable',result:{containerStopped:true}};
       if(grant.kind!=='granted')return {state:'blocked',reason:grant.kind==='validation_failed'?'credential_validation_failed':'credential_reauthorization_required',result:{containerStopped:true}};
-      const artifacts=repositoryConfig?.artifactsCredential?{
-        broker:artifactsBroker,
-        request:{taskId:task.taskId,repository:repositoryConfig.source.repository,
-          deadline:Date.now()+repositoryRequestTimeoutMs(repositoryConfig,task.executionSlice!=null)+180_000},
-      }:undefined;
       return this.#runContainer(task,grant.auth,repositoryConfig,{broker,grant:{...grant,requestId},artifacts});
     },fn=>this.ctx.blockConcurrencyWhile(fn));
   }
