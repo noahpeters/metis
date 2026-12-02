@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { Badge, Button, Panel, Section, Select, SidePanel, Status, TextInput, WorkspaceHeader, gap, layout } from '@from-trees/ui';
 import { dateTime, InventoryTable, styles, Workspace } from './workspace.jsx';
-import { TaskDialog, ReworkDialog, ForceRunDialog } from './task-dialogs.jsx';
+import { TaskDialog, ReworkDialog, ForceRunDialog, UnblockWithInstructionsDialog } from './task-dialogs.jsx';
 import { AttemptPanel } from './task-attempt.jsx';
 import { TaskBoard } from './task-board.jsx';
 
@@ -139,7 +139,8 @@ export function Tasks({ page = 'tasks' }) {
         {loadError && <Status tone="danger">{loadError} <Button onPress={refresh}>Retry</Button></Status>}
         {!detail && !loadError && <Status>Loading task…</Status>}
         {detail && <>
-        <TaskOverview detail={detail} busy={busy} onEdit={() => setDialog({ kind: 'edit', task })} onForceRun={() => setDialog({kind:'force-run',task,attemptId:crypto.randomUUID()})} act={act} />
+        <TaskOverview detail={detail} busy={busy} onEdit={() => setDialog({ kind: 'edit', task })}
+          onRevise={() => setDialog({ kind: 'revise-blocked', task, requestId: crypto.randomUUID() })} onForceRun={() => setDialog({kind:'force-run',task,attemptId:crypto.randomUUID()})} act={act} />
         <Dependencies key={task.id + ':' + task.version} detail={detail} tasks={snapshot.tasks} busy={busy} act={act} />
         <Panel title="Execution attempts">
           {detail.attempts.length ? <InventoryTable label="Execution attempts" columns={attemptColumns} rows={detail.attempts}
@@ -166,6 +167,13 @@ export function Tasks({ page = 'tasks' }) {
       setDialog(null);
       navigate('/tasks/' + dialog.task.id);
     })} />}
+    {dialog?.kind === 'revise-blocked' && <UnblockWithInstructionsDialog task={dialog.task}
+      onClose={() => setDialog(null)} onSave={instructions => mutate(async () => {
+        await request('/' + dialog.task.id + '/unblock', { body: {
+          version: dialog.task.version, request_id: dialog.requestId, instructions,
+        } });
+        setDialog(null);
+      })} />}
     {dialog?.kind === 'force-run' && <ForceRunDialog onClose={() => setDialog(null)} onConfirm={() => mutate(async () => {
       await request('/' + dialog.task.id + '/force-run', {body:{version:dialog.task.version, attempt_id:dialog.attemptId, confirmed:true}});
       setDialog(null);
@@ -179,7 +187,7 @@ export function Tasks({ page = 'tasks' }) {
   </Workspace>;
 }
 
-function TaskOverview({ detail, busy, onEdit, onForceRun, act }) {
+function TaskOverview({ detail, busy, onEdit, onRevise, onForceRun, act }) {
   const { task, attempts, dependencies } = detail;
   const latest = attempts[0];
   const canRetry = ['blocked', 'failed'].includes(latest?.state) && latest?.result?.containerStopped === true;
@@ -194,7 +202,10 @@ function TaskOverview({ detail, busy, onEdit, onForceRun, act }) {
           <Button onPress={onEdit} isDisabled={busy}>Edit task</Button>
           <Button onPress={() => act('ready')} isDisabled={busy}>Mark ready</Button>
         </>}
-        {['blocked','failed'].includes(task.state) && <Button onPress={() => act('unblock', {request_id:crypto.randomUUID()})} isDisabled={busy}>Unblock</Button>}
+        {['blocked','failed'].includes(task.state) && <>
+          <Button onPress={() => act('unblock', {request_id:crypto.randomUUID()})} isDisabled={busy}>Unblock</Button>
+          <Button onPress={onRevise} isDisabled={busy}>Unblock with revised instructions</Button>
+        </>}
         {!latest && task.phase !== 'cancelled' && <Button onPress={() => act('cancel')} isDisabled={busy}>Cancel task</Button>}
         {task.state === 'ready' && <Button onPress={onForceRun} isDisabled={busy}>Force Immediate Run</Button>}
         {task.state === 'ready' && (!latest || canRetry) && <Button variant="primary"

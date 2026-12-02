@@ -113,8 +113,10 @@ export async function prepareRepositoryExecution(env,binding,task){
     ?await priorCheckpointAttempt(env.DB,task):null;
   const token=await issueRepositoryCapability(env,{binding,taskId:task.taskId,logicalTaskId:task.logicalTaskId,executionId:task.executionId??task.taskId,source:config.source,repositoryAuthority:task.repositoryAuthority,...(checkpointAttemptId?{checkpointAttemptId}:{})});const prefix=origin.origin+'/v1/repositories/'+binding;
   const artifacts=config.source.adapter==='artifacts';
-  const npmRegistry=binding==='metis'&&config.source.adapter==='github'&&
-    config.source.repository==='noahpeters/metis'&&config.readOnlyDiagnostic!==true;
+  const npmRegistry=config.readOnlyDiagnostic!==true&&(
+    (binding==='metis'&&!artifacts&&config.source.repository==='noahpeters/metis')||
+    (binding==='cabinitron'&&artifacts&&config.source.repository===cabinitronRepository)
+  );
   return {source:config.source,...(checkpointAttemptId?{checkpointAttemptId}:{}),...(npmRegistry?{packageRegistry:'npm'}:{}),remote:artifacts?config.remote:prefix+'/git',...(artifacts?{artifactsCredential:true}:{authorization:'Bearer '+token}),broker:{origin:prefix+'/commands',token},store:{origin:prefix+'/store',token},reviewOrigin:config.origin,executionTimeoutMs:config.executionTimeoutMs,readOnlyDiagnostic:config.readOnlyDiagnostic===true,setupCommands:config.setupCommands,capture:config.capture,captureCommandOutput:config.captureCommandOutput===true,taskUiOrigin:config.taskUiOrigin};
 }
 export function repositoryCapabilities(env,binding){

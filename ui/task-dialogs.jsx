@@ -75,6 +75,15 @@ export function ReworkDialog({ onClose, onSave }) {
   </TaskForm>;
 }
 
+export function UnblockWithInstructionsDialog({ task, onClose, onSave }) {
+  const [instructions, setInstructions] = useState(task.instructions);
+  return <TaskForm title="Unblock with revised instructions" submitLabel="Save instructions and unblock" onClose={onClose}
+    onSubmit={() => onSave(instructions)}>
+    {() => <TextArea label="Retry instructions" value={instructions} onChange={event => setInstructions(event.target.value)}
+      maxLength={10000} required />}
+  </TaskForm>;
+}
+
 export function ForceRunDialog({ onClose, onConfirm }) {
   return <TaskForm title="Force Immediate Run" submitLabel="Force Immediate Run" onClose={onClose} onSubmit={onConfirm}>
     {() => <p>Start this task immediately, even if another task is running? Force runs can use up to three runners.</p>}

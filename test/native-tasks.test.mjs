@@ -605,6 +605,24 @@ test('persistent blocker survives restart and manual start; authorized idempoten
   const board=await (await f.request('GET','/board')).json();assert.equal(board.cards[0].state,'ready');
   await reconcileNativeTasks(f.env);assert.equal((await f.get(id)).task.state,'queued');assert.equal((await f.get(id)).attempts.length,2);
 });
+test('revised unblock instructions are used by the scheduler while prior attempts keep their brief',async t=>{
+  const f=fixture(t),id=await f.create();
+  await f.action(id,'ready');await reconcileNativeTasks(f.env);
+  const first=(await f.get(id)).attempts[0].id;
+  f.env.CODEX_RUNTIME.execute=async()=>({state:'blocked',reason:'repository_agent_blocked',result:{containerStopped:true}});
+  await deliver(f,first);
+  const blocked=await f.get(id);
+  const request={version:blocked.task.version,request_id:crypto.randomUUID()};
+  assert.equal((await f.request('POST',`/${id}/unblock`,{...request,instructions:' '})).status,400);
+  const instructions='Run repository checks. Client verification is handled separately.';
+  for(let n=0;n<2;n++)assert.equal((await f.request('POST',`/${id}/unblock`,{...request,instructions})).status,200);
+  await reconcileNativeTasks(f.env);
+  const after=await f.get(id);
+  const stored=f.sql.prepare('SELECT instructions FROM standalone_tasks WHERE id=?');
+  assert.equal(stored.get(first).instructions,'Write and execute code');
+  assert.equal(stored.get(after.attempts[0].id).instructions,instructions);
+  assert.equal(after.history.filter(event=>event.kind==='unblocked').length,1);
+});
 test('lost RPC recovers same durable identity after restart and obeys persisted backoff',async t=>{
   const f=fixture(t),id=await f.create();await f.action(id,'ready');await reconcileNativeTasks(f.env);
   const run=(await f.get(id)).attempts[0].id,execute=f.env.CODEX_RUNTIME.execute;let calls=0;

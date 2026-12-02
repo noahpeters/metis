@@ -232,4 +232,9 @@ queued and transient-retry tasks reject the action. Stale versions conflict;
 repeating a recorded request by the same actor is a no-op success. Audit history
 records the attempt, actor, time, previous version and request ID. Concurrent
 unblock, scheduler and manual admission requests cannot create active overlaps.
+Use **Unblock with revised instructions** on a blocked task to replace its brief
+and return it to Ready in one action. The authenticated API and MCP operation
+accept the same optional `instructions` field. Prior attempts retain the brief
+they ran. Audit history records that the brief changed.
+
 The response says Ready, and no additional start confirmation is needed.

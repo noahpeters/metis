@@ -252,14 +252,15 @@ provider error bodies and model prompts are not logged.
 
 ## Package registry access
 
-The `metis` binding for `noahpeters/metis` gives Codex shell commands access to
-`registry.npmjs.org` through the pinned CLI's network proxy. Task inputs and
-repository registrations cannot edit this policy. The allowlist excludes the
-container's own endpoints and other public hosts.
+The canonical Métis GitHub and Cabinitron Artifacts bindings give Codex shell
+commands access to `registry.npmjs.org` through the pinned CLI's network proxy.
+Task inputs and repository registrations cannot edit this policy. The allowlist
+excludes the container's own endpoints and other public hosts.
 
-Tasks can install and update packages in their workspace. Checkpoints retain
-manifest and lockfile edits. A resumed turn can run `npm ci` from the restored
-lockfile to recreate its ignored `node_modules` directory before verification.
+Checkpoints retain manifest and lockfile edits. Before verification, run
+`npm ci` in Métis or `pnpm install --frozen-lockfile` in Cabinitron to recreate
+ignored dependencies from the checkout or restored lockfile. The runner image
+includes the pnpm version pinned by Cabinitron.
 
 ## UI capture, media and rework
 

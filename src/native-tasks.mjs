@@ -92,18 +92,21 @@ export async function nativeTasksForIdentity(email,method,path,body,env,reposito
     const version=body.version??task.version;
     if(!Number.isInteger(version))return fail('A task version is required');
     if(body.request_id&&!uuid.test(body.request_id))return fail('Invalid request ID');
+    const instructions=body.instructions;
+    if(instructions!==undefined&&(typeof instructions!=='string'||!instructions.trim()||instructions.length>10000))
+      return fail('Retry instructions must be 1 to 10000 characters.');
     const token=body.request_id??`unblock:${id}:${version}`;
     const previous=await env.DB.prepare("SELECT actor,evidence_json FROM native_task_history WHERE task_id=? AND kind='unblocked' AND json_extract(evidence_json,'$.request_id')=?").bind(id,token).first();
     if(previous)return previous.actor===email?json({id,state:'ready'}):fail('Unblock request conflict',409);
     const result=await env.DB.batch([
-      env.DB.prepare(`UPDATE native_tasks AS t SET phase='ready',scheduling_blocker_json=NULL,
+      env.DB.prepare(`UPDATE native_tasks AS t SET phase='ready',instructions=COALESCE(?,instructions),scheduling_blocker_json=NULL,
         scheduling_wait=NULL,scheduling_retry_at=NULL,scheduling_failure_since=NULL,scheduling_failures=0,
         mutation_token=?,manual_unblocked_attempt_id=${latestSQL},manual_unblocked_by=?,manual_unblocked_at=unixepoch(),
         version=version+1,updated_at=unixepoch() WHERE t.id=? AND t.version=? AND (t.scheduling_blocker_json IS NOT NULL OR EXISTS (SELECT 1 FROM standalone_tasks s WHERE s.id=${latestSQL} AND s.state IN ('blocked','failed') AND s.id IS NOT t.manual_unblocked_attempt_id AND NOT EXISTS (SELECT 1 FROM native_task_attempts a WHERE a.id=s.id AND a.retry_at IS NOT NULL)))`)
-        .bind(token,email,id,version),
+        .bind(instructions??null,token,email,id,version),
       env.DB.prepare(`INSERT INTO native_task_history(task_id,attempt_id,kind,actor,evidence_json)
-        SELECT id,manual_unblocked_attempt_id,'unblocked',?,json_object('request_id',?,'previous_version',?)
-        FROM native_tasks WHERE id=? AND mutation_token=? AND changes()=1`).bind(email,token,version,id,token)
+        SELECT id,manual_unblocked_attempt_id,'unblocked',?,json_object('request_id',?,'previous_version',?,'instructions_revised',?)
+        FROM native_tasks WHERE id=? AND mutation_token=? AND changes()=1`).bind(email,token,version,Number(instructions!==undefined),id,token)
     ]);
     if(result[0].meta.changes)return json({id,state:'ready'});
     const replay=await env.DB.prepare("SELECT actor FROM native_task_history WHERE task_id=? AND kind='unblocked' AND json_extract(evidence_json,'$.request_id')=?").bind(id,token).first();
@@ -155,7 +158,12 @@ export async function nativeTasksForIdentity(email,method,path,body,env,reposito
   if(action==='start'||action==='rework'||force) {
     if(force&&!env.REPOSITORY_EXECUTION)return fail('Direct execution is unavailable',503);
     const prior=action!=='rework'?await env.DB.prepare('SELECT a.id,a.retry_at,a.recovery_started_at,a.retry_count,a.rework_reason,s.instructions FROM native_task_attempts a JOIN standalone_tasks s ON s.id=a.id WHERE a.task_id=? ORDER BY a.created_at DESC,a.rowid DESC LIMIT 1').bind(id).first():null;
-    if(prior?.rework_reason)body.instructions=prior.instructions;
+    if(prior?.rework_reason){
+      const revised=task.manual_unblocked_attempt_id===prior.id&&await env.DB.prepare(`SELECT 1 FROM native_task_history
+        WHERE task_id=? AND attempt_id=? AND kind='unblocked' AND json_extract(evidence_json,'$.request_id')=?
+          AND json_extract(evidence_json,'$.instructions_revised')=1`).bind(id,prior.id,task.mutation_token).first();
+      body.instructions=revised?task.instructions:prior.instructions;
+    }
     const data=JSON.parse(task.data_json);
     let repositoryAuthority=null;
     if(data.repositoryBinding){
