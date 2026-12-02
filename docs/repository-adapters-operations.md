@@ -260,7 +260,9 @@ excludes the container's own endpoints and other public hosts.
 Checkpoints retain manifest and lockfile edits. Before verification, run
 `npm ci` in Métis or `pnpm install --frozen-lockfile` in Cabinitron to recreate
 ignored dependencies from the checkout or restored lockfile. The runner image
-includes the pnpm version pinned by Cabinitron.
+includes the pnpm version pinned by Cabinitron. Cabinitron's workspace also has
+the pinned source commit as a local Git baseline for `pnpm test:changed`. This
+checkout has no provider remote or Git credentials.
 
 ## UI capture, media and rework
 

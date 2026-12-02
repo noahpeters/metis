@@ -71,6 +71,21 @@ for(const [provider,repository,path,requiresEvidence] of [
     assert.equal(f.createCalls,1);
   }
 });
+test('affected-test Git baseline has the pinned revision and no remote or captured metadata',async t=>{
+  const f=await fixture(t,'artifacts',cabinitronRepository);
+  const adapter=createArtifactsAdapter({...f.config,localBaseline:true});
+  const snapshot=await adapter.resolve({source:f.source});
+  await adapter.prepare({snapshot,workspaceHandle:f.workspace});
+  assert.equal(git(f.workspace,'rev-parse','HEAD'),snapshot.revision);
+  assert.equal(git(f.workspace,'remote'), '');
+  assert.equal(git(f.workspace,'status','--porcelain'), '');
+  await writeFile(join(f.workspace,'ui.css'),'body { color: green; }');
+  assert.equal(git(f.workspace,'ls-files','--others','--exclude-standard'),'ui.css');
+  await writeFile(join(f.workspace,'app.txt'),'changed');
+  assert.equal(git(f.workspace,'diff','--name-only','HEAD'),'app.txt');
+  const {changeSet}=await adapter.collect({snapshot,workspaceHandle:f.workspace});
+  assert.deepEqual(changeSet.changes.map(change=>change.path),['app.txt','ui.css']);
+});
 test('lost GitHub create response reconciles the existing PR without rerunning or duplicate creation',async t=>{
   const f=await fixture(t),snapshot=await f.adapter.resolve({source:f.source});await f.adapter.prepare({snapshot,workspaceHandle:f.workspace});await writeFile(join(f.workspace,'app.txt'),'new\n');const {changeSet}=await f.adapter.collect({snapshot,workspaceHandle:f.workspace});const intent=await publicationIntent({taskId:'t',attemptId:'a',changeId:'c',snapshot,changeSet,title:'Title',description:'Description'});f.loseNextCreate();await assert.rejects(f.adapter.publish({intent}));const receipt=await f.adapter.publish({intent});assert.equal(receipt.review.id,'1');assert.equal(f.createCalls,1);
 });
