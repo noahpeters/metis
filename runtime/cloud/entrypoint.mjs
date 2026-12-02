@@ -1,6 +1,6 @@
 import {WorkerEntrypoint} from 'cloudflare:workers';
 import {Container} from '@cloudflare/containers';
-import {executeOnce} from './execution-ledger.mjs';
+import {executeOnce, retireStoppedRunner, runnerRetirement} from './execution-ledger.mjs';
 import {executeContainerTask} from './container-task.mjs';
 import {repositoryRequestTimeoutMs,repositorySleepAfter} from '../repositories/deadline.mjs';
 
@@ -14,6 +14,33 @@ export class CodexContainer extends Container {
     this.inFlightIdentity=identity;
     this.inFlight=this.#runTask(task).finally(()=>{this.inFlight=null;this.inFlightIdentity=null;});
     return this.inFlight;
+  }
+  async reconcileStoppedRunner(id,reason) {
+    return this.ctx.blockConcurrencyWhile(()=>retireStoppedRunner(this.ctx.storage,id,reason,
+      ()=>!this.runnerActive&&this.ctx.container?.running===false));
+  }
+  fetchRunning(request) {
+    const runner=this.ctx.container;
+    if(runner?.running!==true)throw new Error('container_process_exited');
+    return runner.getTcpPort(this.defaultPort).fetch(request);
+  }
+  async #runContainer(task,auth,repositoryConfig,checkout) {
+    const reserved=await this.ctx.blockConcurrencyWhile(async()=>{
+      if(await runnerRetirement(this.ctx.storage,task.taskId))return false;
+      this.runnerActive=true;
+      return true;
+    });
+    if(!reserved) {
+      // A delayed checkout may finish after the old attempt was retired.
+      // Return its unchanged authorization without starting a container.
+      if(checkout) {
+        const {broker,grant}=checkout;
+        try {await broker.checkin(task.taskId,grant.slot,grant.leaseId,auth,0);}catch{}
+      }
+      return {state:'blocked',reason:'execution_retired'};
+    }
+    try {return await executeContainerTask(this,task,auth,repositoryConfig,checkout);}
+    finally {this.runnerActive=false;}
   }
   async #runTask(task) {
     const broker=this.env.CREDENTIAL_BROKER;
@@ -29,18 +56,19 @@ export class CodexContainer extends Container {
     }
     this.sleepAfter=repositoryConfig?repositorySleepAfter(repositoryConfig,task.executionSlice!=null):'3m';
     return executeOnce(this.ctx.storage,task,async()=>{
-      if(task.executionId)return executeContainerTask(this,task,'',repositoryConfig);
+      if(task.executionId)return this.#runContainer(task,'',repositoryConfig);
       const artifactsBroker=this.env.ARTIFACTS_BROKER;
       if(repositoryConfig?.artifactsCredential&&!artifactsBroker)return {state:'blocked',reason:'artifacts_credential_broker_unconfigured',result:{containerStopped:true}};
       let grant;
-      try {grant=await broker.waitForCredential(task.taskId);}catch{return {state:'blocked',reason:'credential_broker_unavailable'};}
-      if(grant.kind!=='granted')return {state:'blocked',reason:grant.kind==='validation_failed'?'credential_validation_failed':'credential_reauthorization_required'};
+      try {grant=await broker.waitForCredential(task.taskId);}
+      catch{return {state:'blocked',reason:'credential_broker_unavailable',result:{containerStopped:true}};}
+      if(grant.kind!=='granted')return {state:'blocked',reason:grant.kind==='validation_failed'?'credential_validation_failed':'credential_reauthorization_required',result:{containerStopped:true}};
       const artifacts=repositoryConfig?.artifactsCredential?{
         broker:artifactsBroker,
         request:{taskId:task.taskId,repository:repositoryConfig.source.repository,
           deadline:Date.now()+repositoryRequestTimeoutMs(repositoryConfig,task.executionSlice!=null)+180_000},
       }:undefined;
-      return executeContainerTask(this,task,grant.auth,repositoryConfig,{broker,grant,artifacts});
+      return this.#runContainer(task,grant.auth,repositoryConfig,{broker,grant,artifacts});
     },fn=>this.ctx.blockConcurrencyWhile(fn));
   }
 }
@@ -51,6 +79,10 @@ export default class CodexRuntime extends WorkerEntrypoint {
   discoverRepositoryTrackingOptions(input){return this.env.REPOSITORY_SERVICE.discoverRepositoryTrackingOptions(input);}
   repositoryCatalog(){return this.env.REPOSITORY_SERVICE.repositoryCatalog();}
   validateRepositoryRegistration(settings){return this.env.REPOSITORY_SERVICE.validateRepositoryRegistration(settings);}
+  async reconcileStoppedRunner(id,reason) {
+    if(typeof id!=='string'||!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id))return false;
+    return this.env.CODEX_CONTAINER.getByName(id).reconcileStoppedRunner(id,reason);
+  }
   async repositoryCapabilities(binding) {
     try{
       const available=await this.env.REPOSITORY_SERVICE?.capabilities(binding);

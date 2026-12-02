@@ -42,7 +42,8 @@ const taskRead = (ctx, id) => nativeTasksForIdentity(ctx.email, 'GET', id ? task
 
 function summarizeTask(row) {
   return {
-    id: row.id, title: row.title, phase: row.phase, state: row.state, version: row.version, schedulingStatus: row.scheduling_status, blocker: row.blocker, retryAt: row.retry_at,
+    id: row.id, title: row.title, phase: row.phase, state: row.state, version: row.version,
+    waitingReason: row.waiting_reason, blocker: row.blocker, retryAt: row.scheduling_retry_at,
     repositoryBinding: row.data.repositoryBinding ?? null, url: taskUrl(row.id),
   };
 }
@@ -52,6 +53,7 @@ function summarizeAttempt(row) {
   const observation = publication?.observation;
   return {
     id: row.id, state: row.state, queuedAt: row.queued_at, startedAt: row.execution_started_at,
+    retryAt: row.retry_at, receiptRetryAt: row.rpc_retry_at, retryCount: row.retry_count,
     threadId: row.thread_id, url: metisOrigin + row.url, error: row.error,
     publication: publication && {
       state: publication.state, reason: publication.reason, retryable: publication.retryable,
@@ -95,7 +97,7 @@ define('get_execution_attempt', 'Read one attempt’s latest progress, blockers,
     if (!row) return fail('Execution attempt not found for this task.', 404);
     const progress = row.result?.executionProgress ?? row.observed_progress?.executionProgress;
     return Response.json({
-      ...summarizeAttempt(row), containerStopped: row.result?.containerStopped,
+      ...summarizeAttempt(row), containerStopped: row.result?.containerStopped, runnerRetired: row.result?.runnerRetired,
       blockers: row.result?.blockers, observedAt: row.observed_progress?.updated_at,
       progress: progress && { elapsedMs: progress.elapsedMs, lastEvent: progress.lastEvent, commandCount: progress.commands?.length },
       events: events.filter(event => event.task_id === row.id).slice(-50).map(event => ({ state: event.state, at: event.created_at })),
@@ -121,7 +123,7 @@ define('discover_repository_tracking', 'Look up available checks and deployment 
 define('save_repository_registration', 'Register a repository or update its tracking settings. Requires repository administrator access. Use version 0 for new registrations and the observed version for updates.',
   registrations, ['binding', 'repository', 'credentialBinding', 'ref', 'executionTimeoutMs', 'version'],
   (ctx, args) => repositoryAdministration(ctx.email, 'POST', args, ctx.env), externalWrite);
-define('create_task', 'Create a Draft or Ready task. Choose Ready only when explicitly requested and the brief is complete. Ready approves automatic execution without another confirmation. Generate a unique request_id once and reuse it on retry.',
+define('create_task', 'Create a Draft or Ready task. Choose Ready only when explicitly requested and the brief is complete. Ready approves automatic execution when dependencies and capacity permit. Generate a unique request_id once and reuse it on retry.',
   { ...fields, initial_state: choice('draft', 'ready'), request_id: uuid }, ['title', 'instructions', 'initial_state', 'request_id'],
   async (ctx, { request_id, initial_state, data = {}, ...fields }) => mapResponse(
     await nativeTasksForIdentity(ctx.email, 'POST', tasks, { id: request_id, data, ...fields }, ctx.env, null, { initialPhase: initial_state, includeCreationState: true }),
@@ -132,13 +134,13 @@ define('edit_task_draft', 'Replace a draft’s title, instructions and data at i
 define('set_task_dependencies', 'Replace the full dependency list for a draft at its observed version. An empty list clears it.',
   { ...edit, dependencies: { type: 'array', maxItems: 40, items: uuid } }, ['task_id', 'version', 'dependencies'],
   (ctx, args) => changeTask(ctx, args, 'dependencies'), { ...write, destructiveHint: true });
-define('mark_task_ready', 'Mark a draft Ready at its observed version. This freezes the brief and dependencies and approves automatic execution without another confirmation.',
+define('mark_task_ready', 'Mark a draft Ready at its observed version. This freezes the brief and dependencies and approves automatic execution when dependencies and capacity permit.',
   edit, ['task_id', 'version'], (ctx, args) => changeTask(ctx, args, 'ready'), { ...write, destructiveHint: true });
 define('cancel_unexecuted_task', 'Cancel a task before its first execution at its observed version. Use only when explicitly requested.',
   edit, ['task_id', 'version'], (ctx, args) => changeTask(ctx, args, 'cancel'), { ...write, destructiveHint: true });
-define('unblock_task', 'Resolve a persistent blocker at its observed version and return the task to Ready for automatic scheduling. Preserve request_id on retry. The scheduler checks dependencies, capacity and the original runner before execution.',
-  attempt, ['task_id','version','request_id'], (ctx,args)=>changeTask(ctx,args,'unblock'), {...write,idempotentHint:true});
-define('start_task_execution', 'Request immediate admission of approved Ready work. Blocked tasks require unblock_task first; retries follow their scheduled backoff. Use only when explicitly requested. Repository work may submit a review. Generate a unique request_id once per attempt and reuse it on retry.',
+define('unblock_task', 'Resolve a persistent blocker and return the task to the automatic queue. Supply the observed version and a stable request_id for safe retries. Authorized automation may use this after resolving the recorded condition.', {...edit,request_id:uuid}, ['task_id'],
+  (ctx,args)=>changeTask(ctx,args,'unblock'), write);
+define('start_task_execution', 'Request immediate admission of Ready work. Persistent blockers require Unblock first. Use only when explicitly requested. Repository work may submit a review. Generate a unique request_id once per attempt and reuse it on retry.',
   attempt, ['task_id', 'version', 'request_id'], (ctx, { request_id, ...args }) => changeTask(ctx, { ...args, attempt_id: request_id }, 'start'),
   { ...externalWrite, idempotentHint: true });
 define('rework_submitted_change', 'Start a rework attempt against an updateable submitted review. Use only when explicitly requested. Generate a unique request_id and reuse it on retry.',

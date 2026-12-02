@@ -15,17 +15,48 @@ export function cliEnvironment(authDir) {
   // Deliberately exclude Worker, GitHub, Cloudflare and API key credentials.
   return {PATH:process.env.PATH??'/usr/local/bin:/usr/bin:/bin',HOME:authDir,CODEX_HOME:authDir,LANG:'C.UTF-8',TERM:'dumb',...(process.env.PLAYWRIGHT_BROWSERS_PATH?{PLAYWRIGHT_BROWSERS_PATH:process.env.PLAYWRIGHT_BROWSERS_PATH}:{})};
 }
+const emptyEvidence=()=>({threadId:null,turnCompleted:false,commandCount:0,finalMessage:'',failed:false});
+function observeEvidence(evidence,event){
+  if (event.type==='thread.started') evidence.threadId=event.thread_id;
+  if (event.type==='turn.completed') evidence.turnCompleted=true;
+  if (['turn.failed','error'].includes(event.type)) evidence.failed=true;
+  if (event.type==='item.completed' && event.item?.type==='command_execution' && event.item.status==='completed' && event.item.exit_code===0) evidence.commandCount++;
+  if (event.type==='item.completed' && event.item?.type==='agent_message') evidence.finalMessage=event.item.text;
+}
 export function parseEvents(output) {
-  const evidence={threadId:null,turnCompleted:false,commandCount:0,finalMessage:'',failed:false};
-  for (const line of output.split('\n').filter(Boolean)) {
-    const event=JSON.parse(line);
-    if (event.type==='thread.started') evidence.threadId=event.thread_id;
-    if (event.type==='turn.completed') evidence.turnCompleted=true;
-    if (['turn.failed','error'].includes(event.type)) evidence.failed=true;
-    if (event.type==='item.completed' && event.item?.type==='command_execution' && event.item.status==='completed' && event.item.exit_code===0) evidence.commandCount++;
-    if (event.type==='item.completed' && event.item?.type==='agent_message') evidence.finalMessage=event.item.text;
-  }
+  const evidence=emptyEvidence();
+  for(const line of output.split('\n').filter(Boolean))observeEvidence(evidence,JSON.parse(line));
   return evidence;
+}
+
+// Codex emits one complete JSON object per line, including command output.
+// Bound an individual record while discarding earlier bytes as soon as parsed.
+function repositoryEventStream(onEvent,onLimit){
+  const maxRecordBytes=8*1024*1024;
+  let pending=[],bytes=0,overflow=false;
+  const flush=()=>{
+    if(bytes)onEvent(Buffer.concat(pending,bytes).toString('utf8'));
+    pending=[];bytes=0;
+  };
+  return {
+    push(chunk){
+      for(let start=0;start<chunk.length&&!overflow;){
+        const newline=chunk.indexOf(10,start);
+        const part=chunk.subarray(start,newline<0?chunk.length:newline);
+        if(bytes+part.length>maxRecordBytes){overflow=true;pending=[];bytes=0;onLimit();break;}
+        if(part.length){pending.push(part);bytes+=part.length;}
+        if(newline<0)break;
+        flush();start=newline+1;
+      }
+    },
+    finish(){if(!overflow)flush();}
+  };
+}
+function cliFailureCategory(text){
+  if(/unexpected argument|unrecognized option|unknown option/i.test(text))return 0;
+  if(/401|unauthorized|refresh.token|authentication|not logged in/i.test(text))return 1;
+  if(/bwrap|bubblewrap|landlock|sandbox|operation not permitted/i.test(text))return 2;
+  return 3;
 }
 // Only fixed hints, counters, timing and a validated thread UUID may survive
 // interruption. Command text, output, diagnostics and item IDs stay in memory.
@@ -52,36 +83,40 @@ export function createExecutionProgress(credentials=[],clock=Date.now,{captureCo
     if(/(?:^|[\s/'"])node(?:\s|$)/.test(command))return 'node';
     return 'other';
   };
+  const observe=event=>{
+    if(event?.type==='thread.started'&&typeof event.thread_id==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(event.thread_id))threadId=event.thread_id;
+    const item=event?.item;
+    const kind=['thread.started','turn.started','turn.completed','turn.failed','error'].includes(event?.type)?event.type:
+      ['item.started','item.updated','item.completed'].includes(event?.type)&&['command_execution','agent_message','reasoning'].includes(item?.type)?event.type+':'+item.type:null;
+    if(kind){lastActivity=clock();lastEvent=kind;}
+    if(item?.type!=='command_execution')return;
+    const id=typeof item.id==='string'&&item.id.length<=128?item.id:null;
+    if(event.type==='item.started'){
+      if(id)activeCommands.add(id);
+      last={id,hint:hint(item.command),status:'running',started:clock(),finished:null};commands.push(last);
+      if(commands.length>32){commands.shift();commandsTruncated++;}
+    }
+    if(event.type==='item.completed'){
+      activeCommands.delete(id);
+      if(id&&completed.has(id))return;
+      if(item.status==='completed'&&item.exit_code===0)count=Math.min(10000,count+1);if(id)completed.add(id);
+      let entry=id?commands.find(c=>c.id===id&&c.finished===null):null;
+      if(!entry){entry={id,hint:hint(item.command),started:clock()};commands.push(entry);if(commands.length>32){commands.shift();commandsTruncated++;}}
+      Object.assign(entry,{status:item.status==='completed'&&item.exit_code===0?'completed':'failed',finished:clock()});last=entry;
+    }
+    if(captureCommandOutput&&typeof item.aggregated_output==='string'){
+      const entry=id?commands.find(c=>c.id===id):last;
+      if(entry){entry.outputTail=scrub(item.aggregated_output);let budget=8000;for(let i=commands.length-1;i>=0;i--){if(commands[i].outputTail){commands[i].outputTail=commands[i].outputTail.slice(-Math.max(0,Math.min(budget,2000)));if(!budget)delete commands[i].outputTail;else budget-=commands[i].outputTail.length;}}}
+    }
+  };
   return {
+    observe,
     push(chunk){
       pending+=chunk.toString();let newline;
       while((newline=pending.indexOf('\n'))>=0){
         const line=pending.slice(0,newline);pending=pending.slice(newline+1);let event;
         try{event=JSON.parse(line);}catch{continue;}
-        if(event?.type==='thread.started'&&typeof event.thread_id==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(event.thread_id))threadId=event.thread_id;
-        const item=event?.item;
-        const kind=['thread.started','turn.started','turn.completed','turn.failed','error'].includes(event?.type)?event.type:
-          ['item.started','item.updated','item.completed'].includes(event?.type)&&['command_execution','agent_message','reasoning'].includes(item?.type)?event.type+':'+item.type:null;
-        if(kind){lastActivity=clock();lastEvent=kind;}
-        if(item?.type!=='command_execution')continue;
-        const id=typeof item.id==='string'&&item.id.length<=128?item.id:null;
-        if(event.type==='item.started'){
-          if(id)activeCommands.add(id);
-          last={id,hint:hint(item.command),status:'running',started:clock(),finished:null};commands.push(last);
-          if(commands.length>32){commands.shift();commandsTruncated++;}
-        }
-        if(event.type==='item.completed'){
-          activeCommands.delete(id);
-          if(id&&completed.has(id))continue;
-          if(item.status==='completed'&&item.exit_code===0)count=Math.min(10000,count+1);if(id)completed.add(id);
-          let entry=id?commands.find(c=>c.id===id&&c.finished===null):null;
-          if(!entry){entry={id,hint:hint(item.command),started:clock()};commands.push(entry);if(commands.length>32){commands.shift();commandsTruncated++;}}
-          Object.assign(entry,{status:item.status==='completed'&&item.exit_code===0?'completed':'failed',finished:clock()});last=entry;
-        }
-        if(captureCommandOutput&&typeof item.aggregated_output==='string'){
-          const entry=id?commands.find(c=>c.id===id):last;
-          if(entry){entry.outputTail=scrub(item.aggregated_output);let budget=8000;for(let i=commands.length-1;i>=0;i--){if(commands[i].outputTail){commands[i].outputTail=commands[i].outputTail.slice(-Math.max(0,Math.min(budget,2000)));if(!budget)delete commands[i].outputTail;else budget-=commands[i].outputTail.length;}}}
-        }
+        observe(event);
       }
     },
     hasRunningCommand:()=>activeCommands.size>0,
@@ -172,7 +207,24 @@ export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=90000,
     const idleTimer=idleTimeoutMs==null?null:setInterval(()=>{
       if(!progress.hasRunningCommand()&&progress.idleMs()>=idleTimeoutMs)kill('execution_timeout');
     },Math.min(idleTimeoutMs,1000));
-    child.stdout.on('data',chunk=>{bytes+=chunk.length;if(bytes>1_000_000)kill('execution_output_limit');else {output+=chunk;progress.push(chunk);}});
+    const streamEvidence=emptyEvidence();
+    let invalidStream=false,credentialEcho=false,outputCategory=3;
+    const containsCredential=text=>credentialValues.some(value=>text.includes(value));
+    const stream=task.repositoryBinding?repositoryEventStream(line=>{
+      if(containsCredential(line))credentialEcho=true;
+      outputCategory=Math.min(outputCategory,cliFailureCategory(line));
+      try{
+        const event=JSON.parse(line);
+        observeEvidence(streamEvidence,event);
+        progress.observe(event);
+      }catch{invalidStream=true;}
+    },()=>kill('execution_output_limit')):null;
+    child.stdout.on('data',chunk=>{
+      if(terminationReason)return;
+      if(stream){stream.push(chunk);return;}
+      bytes+=chunk.length;
+      if(bytes>1_000_000)kill('execution_output_limit');else {output+=chunk;progress.push(chunk);}
+    });
     // Raw diagnostics stay in memory only. Persist a fixed category, never text.
     child.stderr.on('data',chunk=>{if(diagnostic.length<16000)diagnostic+=chunk.toString().slice(0,16000-diagnostic.length);});
     const exited=new Promise((resolve,reject)=>{child.once('error',reject);child.once('close',code=>resolve(code));});
@@ -204,14 +256,16 @@ export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=90000,
       const refreshed=validateSubscriptionAuth(await readFile(join(authDir,'auth.json'),'utf8'));
       credentialValues.push(...Object.values(refreshed.tokens).filter(value=>typeof value==='string'&&value.length>=8));
     } catch {return {state:'blocked',reason:'subscription_auth_cache_invalid'};}
-    const containsCredential=text=>credentialValues.some(value=>text.includes(value));
-    if(containsCredential(output))return {state:'blocked',reason:'credential_output_rejected'};
+    stream?.finish();
+    if(credentialEcho||containsCredential(stream?JSON.stringify(streamEvidence):output))return {state:'blocked',reason:'credential_output_rejected'};
     let evidence;
-    try {evidence=parseEvents(output);} catch {return {state:'failed',reason:'invalid_codex_event_stream'};}
+    try {
+      if(invalidStream)throw new Error('invalid Codex event stream');
+      evidence=stream?streamEvidence:parseEvents(output);
+    } catch {return {state:'failed',reason:'invalid_codex_event_stream'};}
     await rm(authDir,{recursive:true,force:true});
     if (exitCode!==0 || evidence.failed || !evidence.turnCompleted || !evidence.threadId || (!task.repositoryBinding&&evidence.commandCount<1) || !evidence.finalMessage) {
-      const text=diagnostic+'\n'+output;
-      const category=/unexpected argument|unrecognized option|unknown option/i.test(text)?'unsupported_option':/401|unauthorized|refresh.token|authentication|not logged in/i.test(text)?'authentication':/bwrap|bubblewrap|landlock|sandbox|operation not permitted/i.test(text)?'sandbox':'unclassified';
+      const category=['unsupported_option','authentication','sandbox','unclassified'][Math.min(outputCategory,cliFailureCategory(diagnostic+'\n'+output))];
       return {state:'blocked',reason:`codex_execution_not_verified_exit_${Number.isInteger(exitCode)?exitCode:'unknown'}_${category}`,result:progress.snapshot()};
     }
     let agentOutcome=null;

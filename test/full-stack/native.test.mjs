@@ -41,7 +41,7 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   const mf = new Miniflare(convertV4MiniflareOptions({
     compatibilityDate: "2026-08-30", cf: false, log: new Log(LogLevel.WARN),
     workers: [
-      { name: "control-plane", compatibilityFlags: ["rpc"], modules: controlPlaneModules, modulesRoot: root, d1Databases: { DB: "round-trip" }, bindings: { STANDALONE_CODEX_ENABLED: "true", NATIVE_CODEX_CAPACITY: "3", REPOSITORY_ADMIN_EMAILS: "tester@from-trees.com" }, serviceBindings: { CODEX_RUNTIME: "repository-fixture" },
+      { name: "control-plane", compatibilityFlags: ["rpc"], modules: controlPlaneModules, modulesRoot: root, d1Databases: { DB: "round-trip" }, bindings: { STANDALONE_CODEX_ENABLED: "true", NATIVE_CODEX_CAPACITY: "1", REPOSITORY_ADMIN_EMAILS: "tester@from-trees.com" }, serviceBindings: { CODEX_RUNTIME: "repository-fixture" },
         queueProducers: { DISPATCH_QUEUE: "repository-dispatch" },
         queueConsumers: { "repository-dispatch": { maxBatchTimeout: 0, retryDelay: 0 } },
         workflows: { REPOSITORY_EXECUTION: { name: "test-repository-execution", className: "RepositoryExecution" } } },
@@ -63,6 +63,7 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
                 : {ok:true,checks:['verify'],workflows:['Publish catalog'],checksAvailable:true,workflowsAvailable:true};
             }
             repositoryCapabilities(binding) { return {configured:binding==="continuation-test"}; }
+            reconcileStoppedRunner() { return {retrySafe:false}; }
             execute(task) {
               if(task.repositoryBinding!=="continuation-test")throw Error("unexpected binding");
               if(task.executionSlice===0)return {state:"continuing",reason:"execution_timeout",
@@ -158,8 +159,11 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   const depSaved=page.waitForResponse(r=>r.url().endsWith('/dependencies'));
   await page.getByRole("button",{name:"Save dependencies",exact:true}).click();
   assert.equal((await depSaved).status(),200);
+  // Read the updated version before the next optimistic mutation.
+  await page.reload();
   await page.getByRole("button",{name:"Mark ready",exact:true}).click();
-  await page.getByRole("dialog",{name:"Execute dependent task"}).getByText("Waiting on dependencies",{exact:true}).waitFor();
+  await page.getByRole("button",{name:"Start cloud execution",exact:true}).waitFor();
+  assert.equal(await page.getByRole("button",{name:"Start cloud execution",exact:true}).isDisabled(),true);
   assert.equal((await db.prepare("SELECT dependency_id FROM native_task_dependencies WHERE task_id=?").bind(childId).first()).dependency_id,parentId);
   await page.screenshot({path:join(artifacts,"native-tasks-desktop.png"),fullPage:true});
   await page.setViewportSize({width:390,height:844});
@@ -273,9 +277,9 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   assert.deepEqual(await page.getByRole("region",{name:"Task board"}).getByRole("heading").allTextContents(),
     ["Ready","In progress","Needs human attention","Completed"]);
   const completed = page.getByRole("region",{name:"Completed",exact:true});
-  const card = completed.getByRole("link",{name:/Prepare task context example Completed/});
+  const card = completed.getByRole("link",{name:"Prepare task context example"});
   await card.waitFor();
-  assert.equal(await card.innerText(),"Prepare task context\nexample\nCompleted");
+  assert.equal(await card.innerText(),"Prepare task context\nexample\ncompleted");
   await card.click();
   const drawer = page.getByRole("dialog",{name:"Prepare task context"});
   assert.equal(await drawer.evaluate(node=>getComputedStyle(node).colorScheme),"dark");
@@ -299,35 +303,64 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   assert.equal(ready.status,200,ready.body);
   const queued=await mcp.nativeTasks(email,"POST",`/api/tasks/${continuationTask}/start`,{version:2,attempt_id:run});
   assert.equal(queued.status,202,queued.body);
-  await expectContinued();
+  await expectContinued(run);
 
-  // Both Unblock entry points exercise the real UI-to-D1 route. No production
-  // task or scheduler is involved in these local fixtures.
-  const blockedTasks = ['Recover from the board','Recover from the drawer'];
-  for(const title of blockedTasks){
-    const id=crypto.randomUUID();
-    const response=await mcp.nativeTasks(email,"POST","/api/tasks",{id,title,instructions:"Fixture",data:{}});
-    assert.equal(response.status,201,response.body);
-    await db.prepare("UPDATE native_tasks SET phase='ready',scheduling_state='blocked',blocker_json=? WHERE id=?")
-      .bind(JSON.stringify({reason:'fixture_blocker',evidence:'Fixture evidence',intervention:'Resolve fixture',attempt_id:null}),id).run();
-  }
-  await page.goto("https://localhost/");
-  const attention=page.getByRole("region",{name:"Needs human attention",exact:true});
-  const boardItem=attention.locator("li").filter({hasText:blockedTasks[0]});
-  const boardUnblock=page.waitForResponse(response=>response.url().endsWith("/unblock"));
-  await boardItem.getByRole("button",{name:"Unblock",exact:true}).click();
-  assert.equal((await boardUnblock).status(),202);
-  await boardItem.waitFor({state:"hidden"});
-  await attention.getByRole("link",{name:/Recover from the drawer/}).click();
-  const unblockDrawer=page.getByRole("dialog",{name:blockedTasks[1]});
-  const drawerUnblock=page.waitForResponse(response=>response.url().endsWith("/unblock"));
-  await unblockDrawer.getByRole("button",{name:"Unblock",exact:true}).click();
-  assert.equal((await drawerUnblock).status(),202);
-  await unblockDrawer.getByRole("button",{name:"Unblock",exact:true}).waitFor({state:"hidden"});
-  const audit=await db.prepare("SELECT count(*) AS count FROM native_task_history WHERE kind='unblocked' AND actor=?").bind(email).first();
-  assert.equal(audit.count,2);
+  const retiredTask=crypto.randomUUID(),retiredId=crypto.randomUUID();
+  await db.batch([
+    db.prepare("INSERT INTO native_tasks(id,title,instructions,phase,created_by) VALUES (?,'Interrupted task','Review its result','ready','tester@from-trees.com')").bind(retiredTask),
+    db.prepare("UPDATE native_tasks SET data_json=? WHERE id=?").bind(JSON.stringify({repositoryBinding:'continuation-test'}),retiredTask),
+    db.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor,error) VALUES (?,'fixture execution','blocked','codex','Cloud runtime receipt unavailable; inspect before retrying')").bind(retiredId),
+    db.prepare("INSERT INTO native_task_attempts(id,task_id,requested_by) VALUES (?,?,'tester@from-trees.com')").bind(retiredId,retiredTask),
+  ]);
+  await mcp.scheduled({cron:"*/10 * * * *",scheduledTime:Date.now()});
+  const retired=(await db.prepare("SELECT result_json FROM standalone_tasks WHERE id=?").bind(retiredId).first()).result_json;
+  assert.equal(JSON.parse(retired).runnerRetired,true);
+  await page.goto(`https://localhost/tasks/${retiredTask}`);
+  await page.getByText(/The runner stopped and its execution slot is free/).waitFor();
+  assert.equal(await page.getByRole("button",{name:"Retry cloud execution"}).count(),0);
+  const unblock=page.waitForResponse(response=>response.url().endsWith('/unblock')&&response.request().method()==='POST');
+  await page.getByRole("button",{name:"Unblock",exact:true}).click();
+  assert.equal((await unblock).status(),200);
+  await page.getByRole("button",{name:"Unblock",exact:true}).waitFor({state:"hidden"});
+  assert.equal((await db.prepare("SELECT manual_unblocked_attempt_id FROM native_tasks WHERE id=?").bind(retiredTask).first()).manual_unblocked_attempt_id,retiredId);
 
-  async function expectContinued(){
+
+  const occupied=crypto.randomUUID();
+  await db.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor,execution_started_at) VALUES (?,'fixture running','running','codex',unixepoch())").bind(occupied).run();
+  const force=page.getByRole("button",{name:"Force Immediate Run",exact:true});
+  await force.click();
+  const confirmation=page.getByRole("dialog",{name:"Force Immediate Run",exact:true});
+  await confirmation.getByRole("button",{name:"Cancel",exact:true}).click();
+  assert.equal((await db.prepare("SELECT COUNT(*) AS count FROM native_task_attempts WHERE task_id=?").bind(retiredTask).first()).count,1);
+  await force.click();
+  const submit=page.waitForResponse(response=>response.url().endsWith('/force-run')&&response.request().method()==='POST');
+  await confirmation.getByRole("button",{name:"Force Immediate Run",exact:true}).click();
+  const submitted=await submit;
+  assert.equal(submitted.status(),202,await submitted.text());
+  const {attempt_id:forceRun}=await submitted.json();
+  assert.notEqual(forceRun,retiredId);
+  await expectContinued(forceRun);
+  const forced=await db.prepare("SELECT sent_at,force_immediate FROM native_task_attempts WHERE id=?").bind(forceRun).first();
+  assert.deepEqual(forced,{sent_at:null,force_immediate:1});
+
+  // Operations provides the same one-click, versioned unblock without opening
+  // task details or directly launching a runner.
+  const boardTask=crypto.randomUUID(),boardAttempt=crypto.randomUUID();
+  await db.batch([
+    db.prepare("INSERT INTO native_tasks(id,title,instructions,phase,created_by) VALUES (?,'Board blocker','Resolve credential','ready','tester@from-trees.com')").bind(boardTask),
+    db.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor,error,result_json) VALUES (?,'fixture','blocked','codex','credential_reauthorization_required','{\"containerStopped\":true}')").bind(boardAttempt),
+    db.prepare("INSERT INTO native_task_attempts(id,task_id,requested_by) VALUES (?,?,'tester@from-trees.com')").bind(boardAttempt,boardTask),
+  ]);
+  await page.goto('https://localhost/');
+  const blockedCard=page.getByRole('listitem').filter({has:page.getByText('Board blocker',{exact:true})});
+  await blockedCard.getByRole('button',{name:'Unblock',exact:true}).click();
+  await blockedCard.getByRole('button',{name:'Unblock',exact:true}).waitFor({state:'hidden'});
+  assert.equal((await db.prepare("SELECT phase,manual_unblocked_attempt_id FROM native_tasks WHERE id=?").bind(boardTask).first()).manual_unblocked_attempt_id,boardAttempt);
+  assert.equal((await db.prepare("SELECT count(*) AS n FROM native_task_attempts WHERE task_id=?").bind(boardTask).first()).n,1);
+  const audit=await db.prepare("SELECT actor,created_at FROM native_task_history WHERE task_id=? AND kind='unblocked'").bind(boardTask).first();
+  assert.equal(audit.actor,'tester@from-trees.com');assert.ok(audit.created_at);
+
+  async function expectContinued(run){
     const deadline=Date.now()+10_000;
     while(Date.now()<deadline){
       const row=await db.prepare("SELECT state,result_json FROM standalone_tasks WHERE id=?").bind(run).first();

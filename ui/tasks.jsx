@@ -2,17 +2,18 @@ import { useEffect, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { Badge, Button, Panel, Section, Select, SidePanel, Status, WorkspaceHeader, gap, layout } from '@from-trees/ui';
 import { dateTime, InventoryTable, styles, Workspace } from './workspace.jsx';
-import { TaskDialog, ReworkDialog } from './task-dialogs.jsx';
+import { TaskDialog, ReworkDialog, ForceRunDialog } from './task-dialogs.jsx';
 import { AttemptPanel } from './task-attempt.jsx';
-import { TaskBoard, schedulingLabel } from './task-board.jsx';
+import { TaskBoard } from './task-board.jsx';
 
 const states = ['draft', 'ready', 'queued', 'running', 'retry_wait', 'completed', 'blocked', 'failed', 'cancelled'];
 const stateTone = state => ({ completed: 'success', blocked: 'warning', failed: 'danger' })[state] ?? 'neutral';
-const stateFilter = [{ id: 'state', label: 'Status', options: states.map(value => ({ value, label: schedulingLabel(value) })) }];
-const stateColumn = { id: 'state', label: 'Status', kind: 'status', sortable: true, filterValue: row => row.state, value: row => ({ label: schedulingLabel(row.scheduling_status ?? row.state), tone: stateTone(row.state) }) };
+const stateFilter = [{ id: 'state', label: 'Status', options: states.map(value => ({ value, label: value })) }];
+const stateColumn = { id: 'state', label: 'Status', kind: 'status', sortable: true, value: row => ({ label: row.state, tone: stateTone(row.state) }) };
 const taskColumns = [
   { id: 'title', label: 'Task', kind: 'text', sortable: true, fillWidth: true, value: row => row.title },
   stateColumn,
+  { id: 'waiting', label: 'Waiting for', kind: 'text', value: row => row.waiting_reason?.replaceAll('_', ' ') ?? '—' },
   { id: 'repository', label: 'Repository binding', kind: 'text', sortable: true, value: row => row.data.repositoryBinding ?? 'Standalone' },
   { id: 'created', label: 'Created', kind: 'date', sortable: true, value: row => row.created_at ? row.created_at * 1000 : null },
 ];
@@ -133,13 +134,21 @@ export function Tasks({ page = 'tasks' }) {
         {loadError && <Status tone="danger">{loadError} <Button onPress={refresh}>Retry</Button></Status>}
         {!detail && !loadError && <Status>Loading task…</Status>}
         {detail && <>
-        <TaskOverview detail={detail} busy={busy} onEdit={() => setDialog({ kind: 'edit', task })} act={act} />
+        <TaskOverview detail={detail} busy={busy} onEdit={() => setDialog({ kind: 'edit', task })} onForceRun={() => setDialog({kind:'force-run',task,attemptId:crypto.randomUUID()})} act={act} />
         <Dependencies key={task.id + ':' + task.version} detail={detail} tasks={snapshot.tasks} busy={busy} act={act} />
         <Panel title="Execution attempts">
           {detail.attempts.length ? <InventoryTable label="Execution attempts" columns={attemptColumns} rows={detail.attempts}
             getRowId={row => row.id} getRowLabel={row => 'Attempt ' + row.id} onOpenRow={row => navigate(row.url)} />
             : <p {...stylex.props(styles.text)}>No execution attempts yet.</p>}
         </Panel>
+        {!!detail.history?.length && <Panel title="Task history">
+          <ol {...stylex.props(layout.stack, gap.sm)}>
+            {detail.history.map(event => <li key={event.sequence}>
+              {event.kind.replaceAll('_', ' ')} · {event.actor} · {dateTime(event.created_at)}
+              {event.attempt_id && <> · Attempt {event.attempt_id}</>}
+            </li>)}
+          </ol>
+        </Panel>}
         {attemptId && !selectedAttempt && <Status tone="warning">This execution attempt is unavailable.</Status>}
         {selectedAttempt && <AttemptPanel key={selectedAttempt.id} attempt={selectedAttempt}
           events={detail.events.filter(event => event.task_id === selectedAttempt.id)} latest={selectedAttempt === detail.attempts[0]}
@@ -152,7 +161,11 @@ export function Tasks({ page = 'tasks' }) {
       setDialog(null);
       navigate('/tasks/' + dialog.task.id);
     })} />}
-    {dialog && dialog.kind !== 'rework' && <TaskDialog task={dialog.task} onClose={() => setDialog(null)} onSave={fields => mutate(async () => {
+    {dialog?.kind === 'force-run' && <ForceRunDialog onClose={() => setDialog(null)} onConfirm={() => mutate(async () => {
+      await request('/' + dialog.task.id + '/force-run', {body:{version:dialog.task.version, attempt_id:dialog.attemptId, confirmed:true}});
+      setDialog(null);
+    })} />}
+    {dialog && ['new','edit'].includes(dialog.kind) && <TaskDialog task={dialog.task} onClose={() => setDialog(null)} onSave={fields => mutate(async () => {
       const editing = dialog.task;
       const result = await request(editing ? '/' + editing.id + '/edit' : '', { body: { ...fields, id: editing?.id ?? crypto.randomUUID(), version: editing?.version } });
       setDialog(null);
@@ -161,10 +174,10 @@ export function Tasks({ page = 'tasks' }) {
   </Workspace>;
 }
 
-function TaskOverview({ detail, busy, onEdit, act }) {
+function TaskOverview({ detail, busy, onEdit, onForceRun, act }) {
   const { task, attempts, dependencies } = detail;
   const latest = attempts[0];
-
+  const canRetry = ['blocked', 'failed'].includes(latest?.state) && latest?.result?.containerStopped === true;
   return <Panel title="Task details">
     <div {...stylex.props(layout.stack, gap.md)}>
       <div {...stylex.props(layout.row, layout.wrap, layout.alignCenter, gap.md)}>
@@ -176,13 +189,22 @@ function TaskOverview({ detail, busy, onEdit, act }) {
           <Button onPress={onEdit} isDisabled={busy}>Edit task</Button>
           <Button onPress={() => act('ready')} isDisabled={busy}>Mark ready</Button>
         </>}
+        {['blocked','failed'].includes(task.state) && <Button onPress={() => act('unblock', {request_id:crypto.randomUUID()})} isDisabled={busy}>Unblock</Button>}
         {!latest && task.phase !== 'cancelled' && <Button onPress={() => act('cancel')} isDisabled={busy}>Cancel task</Button>}
-        {task.state === 'blocked' && <Button variant="primary" onPress={() => act('unblock', { request_id: crypto.randomUUID() })} isDisabled={busy}>Unblock</Button>}
-
+        {task.state === 'ready' && <Button onPress={onForceRun} isDisabled={busy}>Force Immediate Run</Button>}
+        {task.state === 'ready' && (!latest || canRetry) && <Button variant="primary"
+          onPress={() => act('start', { attempt_id: crypto.randomUUID() })}
+          isDisabled={busy || dependencies.some(dep => dep.state !== 'completed')}>
+          {latest ? 'Retry cloud execution' : task.data.repositoryBinding ? 'Run and submit change' : 'Start cloud execution'}
+        </Button>}
       </div>
-      <p>{task.scheduling_status === 'retry_wait' ? 'Automatic retry after ' + dateTime(task.retry_at) : schedulingLabel(task.scheduling_status ?? task.state)}</p>
-      {task.blocker && <Status tone={task.state === 'blocked' ? 'warning' : 'neutral'}>{task.blocker.reason}: {task.blocker.evidence} · {task.blocker.intervention}</Status>}
-      {detail.history?.length > 0 && <Section title="Recovery history" collapsible><ul>{detail.history.map(event => <li key={event.sequence}>{dateTime(event.created_at)} · {event.kind} · {event.actor} · {event.detail.reason ?? 'Returned to Ready'}</li>)}</ul></Section>}
+      {latest?.result?.runnerRetired === true && !canRetry && <p {...stylex.props(styles.text)}>
+        The runner stopped and its execution slot is free. The attempt outcome is still unknown. Review the attempt before running this work again.
+      </p>}
+      {task.manual_unblocked_at && <p>Unblocked by {task.manual_unblocked_by} · {dateTime(task.manual_unblocked_at)}</p>}
+      {task.waiting_reason && <p>Waiting: {task.waiting_reason.replaceAll('_', ' ')}</p>}
+      {task.blocker && <p role="status">{task.blocker.reason}. {task.blocker.required_intervention}</p>}
+      {latest?.retry_at && task.state === 'retry_wait' && <p>Automatic retry after {dateTime(latest.retry_at)}</p>}
       <Section title="Instructions"><pre {...stylex.props(styles.code)}>{task.instructions}</pre></Section>
       <Section title="Task data" collapsible><pre {...stylex.props(styles.code)}>{JSON.stringify(task.data, null, 2)}</pre></Section>
     </div>

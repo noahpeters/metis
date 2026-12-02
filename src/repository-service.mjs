@@ -79,6 +79,29 @@ export function repositoryBinding(env,binding){
   else requireValue(/^[a-f0-9]{32}\.artifacts\.cloudflare\.net$/.test(url.hostname)&&url.href==='https://'+url.hostname+'/git/'+config.source.repository+'.git');
   requireValue(config.source.ref&&config.source.ref!=='HEAD');return {...config,binding};
 }
+async function priorCheckpointAttempt(db,task) {
+  // Do not replay work from before a completion or a confirmed checkpoint
+  // conflict. The next retry starts clean and can save a new checkpoint.
+  const row=await db.prepare(`
+    SELECT prior.id FROM native_task_attempts current
+    JOIN native_task_attempts prior ON prior.task_id=current.task_id AND prior.rowid<current.rowid
+    JOIN standalone_tasks run ON run.id=prior.id
+    JOIN repository_records record ON record.key='execution:'||prior.id
+    WHERE current.id=? AND current.task_id=? AND current.rework_reason IS NULL AND prior.rework_reason IS NULL
+      AND run.state IN ('blocked','failed') AND json_extract(run.result_json,'$.containerStopped')=1
+      AND json_extract(record.value,'$.state') IN ('blocked','failed')
+      AND json_type(record.value,'$.changeSet')='object'
+      AND NOT EXISTS (
+        SELECT 1 FROM native_task_attempts intervening JOIN standalone_tasks outcome ON outcome.id=intervening.id
+        WHERE intervening.task_id=current.task_id AND intervening.rowid>prior.rowid AND intervening.rowid<current.rowid
+          AND (outcome.state='completed' OR (
+            outcome.state='blocked' AND outcome.error='Cloud runtime: repository_checkpoint_conflict'
+            AND json_extract(outcome.result_json,'$.containerStopped')=1
+          ))
+      )
+    ORDER BY prior.rowid DESC LIMIT 1`).bind(task.taskId,task.logicalTaskId).first();
+  return row?.id??null;
+}
 export async function prepareRepositoryExecution(env,binding,task){
   const config=repositoryBinding(env,binding);requireValue(uuid.test(task.taskId)&&uuid.test(task.logicalTaskId)&&uuid.test(task.executionId??task.taskId));
   requireAuthority(task.repositoryAuthority,config);
@@ -86,11 +109,13 @@ export async function prepareRepositoryExecution(env,binding,task){
   // execution time as well as admission, including after binding reconfiguration.
   requireValue(config.readOnlyDiagnostic!==true||task.readOnlyDiagnostic===true);
   const origin=new URL(env.REPOSITORY_PUBLIC_ORIGIN);requireValue(origin.protocol==='https:'&&origin.origin===env.REPOSITORY_PUBLIC_ORIGIN);
-  const token=await issueRepositoryCapability(env,{binding,taskId:task.taskId,logicalTaskId:task.logicalTaskId,executionId:task.executionId??task.taskId,source:config.source,repositoryAuthority:task.repositoryAuthority});const prefix=origin.origin+'/v1/repositories/'+binding;
+  const checkpointAttemptId=task.executionSlice===0&&!task.executionId&&!task.reworkReason&&!config.readOnlyDiagnostic
+    ?await priorCheckpointAttempt(env.DB,task):null;
+  const token=await issueRepositoryCapability(env,{binding,taskId:task.taskId,logicalTaskId:task.logicalTaskId,executionId:task.executionId??task.taskId,source:config.source,repositoryAuthority:task.repositoryAuthority,...(checkpointAttemptId?{checkpointAttemptId}:{})});const prefix=origin.origin+'/v1/repositories/'+binding;
   const artifacts=config.source.adapter==='artifacts';
   const npmRegistry=binding==='metis'&&config.source.adapter==='github'&&
     config.source.repository==='noahpeters/metis'&&config.readOnlyDiagnostic!==true;
-  return {source:config.source,...(npmRegistry?{packageRegistry:'npm'}:{}),remote:artifacts?config.remote:prefix+'/git',...(artifacts?{artifactsCredential:true}:{authorization:'Bearer '+token}),broker:{origin:prefix+'/commands',token},store:{origin:prefix+'/store',token},reviewOrigin:config.origin,executionTimeoutMs:config.executionTimeoutMs,readOnlyDiagnostic:config.readOnlyDiagnostic===true,setupCommands:config.setupCommands,capture:config.capture,captureCommandOutput:config.captureCommandOutput===true,taskUiOrigin:config.taskUiOrigin};
+  return {source:config.source,...(checkpointAttemptId?{checkpointAttemptId}:{}),...(npmRegistry?{packageRegistry:'npm'}:{}),remote:artifacts?config.remote:prefix+'/git',...(artifacts?{artifactsCredential:true}:{authorization:'Bearer '+token}),broker:{origin:prefix+'/commands',token},store:{origin:prefix+'/store',token},reviewOrigin:config.origin,executionTimeoutMs:config.executionTimeoutMs,readOnlyDiagnostic:config.readOnlyDiagnostic===true,setupCommands:config.setupCommands,capture:config.capture,captureCommandOutput:config.captureCommandOutput===true,taskUiOrigin:config.taskUiOrigin};
 }
 export function repositoryCapabilities(env,binding){
   try{const c=repositoryBinding(env,binding);const app=githubAppFor(env,c);const read=c.source.adapter==='github'?(app||c.readToken):true;const write=c.source.adapter==='github'?(app||c.token):(c.session||c.machineReview===true);return {configured:c.readOnlyDiagnostic!==true&&!!(read&&write&&env.REPOSITORY_CAPABILITY_KEY&&env.REPOSITORY_PUBLIC_ORIGIN),canRework:c.source.adapter==='github',hasCapture:!!c.capture,hasMedia:!!(c.media||c.artifactsMedia||c.allowPublicMediaBranch),...(c.source.adapter==='artifacts'||c.managed?{repositoryAuthority:{source:c.source,remote:c.remote}}:{})};}catch{return {configured:false};}
@@ -266,6 +291,13 @@ export async function repositoryServiceFetch(request,env,{fetchImpl=fetch,publis
       const body=await boundedJSON(request,8*1024*1024),execution='execution:'+claims.executionId;
       if(body.action==='put'){const content=await storeCall(env,config,body);await grant(env,objectScope(claims),content);return json(content);}
       if(body.action==='get'){requireValue(await env.DB.prepare('SELECT ref FROM repository_object_grants WHERE binding=? AND ref=?').bind(objectScope(claims),body.content?.ref??'').first());return json(await storeCall(env,config,body));}
+      if(body.action==='read'&&body.key==='retry-checkpoint'){
+        const prior=claims.checkpointAttemptId;
+        requireValue(uuid.test(prior??'')&&prior!==claims.executionId&&!claims.readOnlyDiagnostic);
+        const record=await storeCall(env,config,{action:'read',key:'execution:'+prior});
+        requireValue(['blocked','failed'].includes(record?.state)&&record.snapshot&&record.changeSet);
+        return json({snapshot:record.snapshot,changeSet:record.changeSet});
+      }
       if(body.action==='read')requireValue(body.key===execution||body.key==='change:'+claims.logicalTaskId||/^publication:metis-review-[a-f0-9]{64}$/.test(body.key));
       else if(body.action==='save')requireValue((body.key===execution||body.key==='progress:'+claims.executionId)&&body.changeId===execution);
       else if(['lock','unlock'].includes(body.action))requireValue(body.changeId===execution);

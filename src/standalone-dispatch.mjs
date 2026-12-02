@@ -1,3 +1,4 @@
+import {codexCapacity,codexCapacityAvailableSQL} from './codex-capacity.mjs';
 const json = (body, status = 200) => new Response(JSON.stringify(body), {status, headers: {"content-type":"application/json","cache-control":"no-store"}});
 export async function submitStandalone(request, env) {
   if (!env.STANDALONE_DISPATCH_TOKEN || request.headers.get("authorization") !== `Bearer ${env.STANDALONE_DISPATCH_TOKEN}`) return json({error:"unauthorized"},401);
@@ -10,7 +11,11 @@ export async function submitStandalone(request, env) {
   const verification=body.verification??null;
   if (verification!==null && (executor!=='codex' || verification!=='numeric_summary_v1')) return json({error:'unknown verification'},400);
   const id = crypto.randomUUID();
-  await env.DB.prepare("INSERT INTO standalone_tasks (id,instructions,state,executor,verification) VALUES (?,?,'queued',?,?)").bind(id,body.instructions,executor,verification).run();
+  const isCodex=executor==='codex';
+  const insert=await env.DB.prepare(`INSERT INTO standalone_tasks (id,instructions,state,executor,verification)
+    SELECT ?,?,'queued',?,?${isCodex?' WHERE '+codexCapacityAvailableSQL:''}`)
+    .bind(id,body.instructions,executor,verification,...(isCodex?[codexCapacity(env)]:[])).run();
+  if(!insert.meta.changes)return json({error:'Cloud Codex execution is at capacity'},409);
   try {
     await env.DISPATCH_QUEUE.send({type:executor==='codex'?'standalone_codex':'standalone_proof',taskId:id});
   } catch {

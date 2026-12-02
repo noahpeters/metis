@@ -1,7 +1,7 @@
-import {recordNativeRecovery,recordNativeReceipt} from './native-recovery.mjs';
+import {recoveryDelay,recoveryPolicy} from './native-recovery.mjs';
 export async function executeRepositoryPublication(env,id,attempts=1){
-  const job=await env.DB.prepare("SELECT t.scheduling_state,j.state,j.mode,j.attempt_id,a.task_id,a.rework_reason,a.repository_authority_json,t.title,t.data_json,s.instructions,s.result_json FROM repository_publication_jobs j JOIN native_task_attempts a ON a.id=j.attempt_id JOIN native_tasks t ON t.id=a.task_id JOIN standalone_tasks s ON s.id=a.id WHERE j.id=?").bind(id).first();
-  if(!job||job.scheduling_state!=='eligible'||['completed','blocked'].includes(job.state))return;
+  const job=await env.DB.prepare("SELECT j.state,j.mode,j.attempt_id,j.retry_at,j.failure_since,j.failures,a.task_id,a.rework_reason,a.repository_authority_json,t.title,t.data_json,s.instructions,s.result_json FROM repository_publication_jobs j JOIN native_task_attempts a ON a.id=j.attempt_id JOIN native_tasks t ON t.id=a.task_id JOIN standalone_tasks s ON s.id=a.id WHERE j.id=?").bind(id).first();
+  if(!job||['completed','blocked'].includes(job.state)||job.retry_at>Math.floor(Date.now()/1000))return;
   await env.DB.prepare("UPDATE repository_publication_jobs SET state='running' WHERE id=? AND state='queued'").bind(id).run();
   try{
     const result=JSON.parse(job.result_json),data=JSON.parse(job.data_json);
@@ -20,13 +20,28 @@ export async function executeRepositoryPublication(env,id,attempts=1){
     }
     result.repository=receipt.result.repository;
     await env.DB.batch([env.DB.prepare('UPDATE standalone_tasks SET result_json=?,updated_at=unixepoch() WHERE id=?').bind(JSON.stringify(result),job.attempt_id),env.DB.prepare("UPDATE repository_publication_jobs SET state='completed' WHERE id=?").bind(id)]);
-    await recordNativeReceipt(env,job.attempt_id,receipt);
-  }catch{await recordNativeRecovery(env,job.attempt_id,{reason:'publication_receipt_unavailable',evidence:'Review publication or observation receipt unavailable; reconcile the same idempotent job',mode:'publication',recoverable:true});}
+  }catch{
+    // Recover a lost response with the same deduplicated operation identity.
+    // Never use queue delivery count as evidence that intervention is needed.
+    await planPublicationRecovery(env,id,job);
+  }
+}
+async function planPublicationRecovery(env,id,job){
+  const exhausted=job.failure_since!=null&&Math.floor(Date.now()/1000)-job.failure_since>=recoveryPolicy(env).budget;
+  await env.DB.batch([
+    env.DB.prepare("UPDATE repository_publication_jobs SET state=CASE WHEN ? THEN 'blocked' ELSE state END,retry_at=unixepoch()+?,failure_since=COALESCE(failure_since,unixepoch()),failures=failures+1 WHERE id=? AND state IN ('queued','running')")
+      .bind(Number(exhausted),recoveryDelay(env,job.failures),id),
+    env.DB.prepare(`INSERT INTO native_task_history(task_id,attempt_id,kind,actor,evidence_json)
+      SELECT ?,?,?, 'scheduler',json_object('publication_id',?,'reason','Repository operation delivery or receipt unavailable','required_intervention',?,'budget_seconds',?) WHERE changes()=1`)
+      .bind(job.task_id,job.attempt_id,exhausted?'publication_recovery_exhausted':'publication_retry_scheduled',id,exhausted?'Restore repository/queue service, then retry publication or refresh review status.':null,recoveryPolicy(env).budget)
+  ]);
 }
 export async function flushRepositoryPublications(env){
-  const rows=await env.DB.prepare("SELECT j.id FROM repository_publication_jobs j JOIN native_task_attempts a ON a.id=j.attempt_id JOIN native_tasks t ON t.id=a.task_id WHERE j.state IN ('queued','running') AND t.scheduling_state='eligible' AND (j.sent_at IS NULL OR j.sent_at<unixepoch()-60) LIMIT 10").all();
+  const rows=await env.DB.prepare("SELECT j.*,a.task_id FROM repository_publication_jobs j JOIN native_task_attempts a ON a.id=j.attempt_id WHERE j.state IN ('queued','running') AND (j.retry_at IS NULL OR j.retry_at<=unixepoch()) AND (j.sent_at IS NULL OR j.sent_at<unixepoch()-60) ORDER BY COALESCE(j.sent_at,0),j.created_at,j.rowid LIMIT 10").all();
   for(const row of rows.results){
-    await env.DISPATCH_QUEUE.send({type:'native_repository_publish',taskId:row.id});
-    await env.DB.prepare('UPDATE repository_publication_jobs SET sent_at=unixepoch() WHERE id=?').bind(row.id).run();
+    try{
+      await env.DISPATCH_QUEUE.send({type:'native_repository_publish',taskId:row.id});
+      await env.DB.prepare('UPDATE repository_publication_jobs SET sent_at=unixepoch() WHERE id=?').bind(row.id).run();
+    }catch{await planPublicationRecovery(env,row.id,row);}
   }
 }

@@ -19,15 +19,36 @@ const observeCredential=(raw,final)=>{
   if(final)finalCredential=raw===null?null:{sequence,auth:raw};
 };
 let invokedCodex=false;
+let asyncAttempt;
+let executionResult;
 const execute=(task,auth,options)=>{
   invokedCodex=true;
   return runCodex(task,auth,{...options,onCredentialSnapshot:observeCredential});
 };
+async function executeTask(task) {
+  let receipt;
+  try {
+    receipt=task.repositoryBinding?await runRepositoryTask(task,auth,repositoryConfig,{execute,artifactsInbox}):await execute(task,auth);
+  }catch {
+    receipt={state:'blocked',reason:'runtime_request_error'};
+  }finally {
+    artifactsInbox=undefined;
+  }
+  const credential=finalCredential??(!invokedCodex&&auth?{sequence:0,auth}:null);
+  auth='';
+  return {receipt,credential};
+}
+
 // No logs of request bodies, credentials or raw Codex output. Only the private
 // Container DO can route to this port; the runtime Worker has no public route.
 const server=createServer(async(req,res)=>{
   const send=(body,status=200)=>{res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify(body));};
   if(req.url==='/health')return send({ok:true});
+  if(req.method==='GET'&&req.url==='/execution-result'&&!publisherConfig){
+    res.setHeader('cache-control','no-store');
+    if(!asyncAttempt||req.headers['x-metis-attempt']!==asyncAttempt)return send({state:'not_started'},404);
+    return executionResult?send(executionResult):send({state:'running'},202);
+  }
   if(req.url==='/artifacts-credential'){
     const key=req.headers['x-metis-artifacts-delivery'];
     try {
@@ -54,6 +75,7 @@ const server=createServer(async(req,res)=>{
   try {
     for await (const chunk of req){buffer+=chunk;if(Buffer.byteLength(buffer)>1048576)return send({error:'request too large'},413);}
     const task=JSON.parse(buffer);
+    if(used)return send({state:'blocked',reason:'container_already_used'},409);
     const config=publisherConfig??repositoryConfig;
     const delivery=req.headers['x-metis-artifacts-delivery'];
     if(config?.artifactsCredential&&(publisherConfig||!task.executionId)){
@@ -63,13 +85,15 @@ const server=createServer(async(req,res)=>{
     if(publisherConfig){used=true;return send(await runPublisherCommand(task,publisherConfig,{artifactsInbox}));}
     if(typeof task.taskId!=='string'||typeof task.instructions!=='string'||!task.instructions.trim()||task.instructions.length>10000)return send({error:'invalid task'},400);
     used=true;
-    const result=task.repositoryBinding?await runRepositoryTask(task,auth,repositoryConfig,{execute,artifactsInbox}):await execute(task,auth);
-    const credential=finalCredential??(!invokedCodex&&auth?{sequence:0,auth}:null);
-    auth='';
     res.setHeader('cache-control','no-store');
-    send({receipt:result,credential});
+    if(task.repositoryBinding&&req.headers['x-metis-execution-mode']==='poll') {
+      asyncAttempt=task.taskId;
+      void executeTask(task).then(result=>{executionResult=result;});
+      return send({state:'running'},202);
+    }
+    send(await executeTask(task));
   }catch {auth='';send({state:'blocked',reason:'runtime_request_error'},500);}
-  finally{artifactsInbox=undefined;}
+  finally{if(!asyncAttempt)artifactsInbox=undefined;}
 });
 // Explicit handlers are required when Node is the container's PID 1.
 const shutdown=()=>{

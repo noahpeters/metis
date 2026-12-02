@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {executeContainerTask,stopContainerAndConfirm} from '../runtime/cloud/container-task.mjs';
+import {executeContainerTask,pollRepositoryExecution,stopContainerAndConfirm} from '../runtime/cloud/container-task.mjs';
 const task={taskId:'t',instructions:'work'};
 function controller(overrides={}){return {startAndWaitForPorts:async()=>{},containerFetch:async()=>Response.json({state:'completed',result:{taskId:'t'}}),stop:async()=>{},destroy:async()=>{},getState:async()=>({status:'stopped'}),...overrides};}
 test('container lifecycle distinguishes startup, request, response and shutdown failures without raw exception text',async()=>{
@@ -13,6 +13,77 @@ test('container lifecycle distinguishes startup, request, response and shutdown 
     [{containerFetch:async()=>new Response('',{status:503})},'container_http_503']]){
     const receipt=await executeContainerTask(controller(overrides),task,'secret-token');assert.equal(receipt.state,'blocked');assert.equal(receipt.reason,reason);assert.doesNotMatch(JSON.stringify(receipt),/secret-token/);
   }
+});
+test('runner HTTP 500 records a safe disconnect, proxy failure, or application error',async()=>{
+  for(const [body,reason] of [
+    ['Container suddenly disconnected, try again','container_request_connection'],
+    ['Error proxying request to container: connection reset secret-token','container_proxy_connection'],
+    ['Error proxying request to container: out of memory secret-token','container_proxy_memory'],
+    ['Failed to start container: permission denied secret-token','container_proxy_startup_permission'],
+    ['{"state":"blocked","reason":"runtime_request_error"}','runtime_request_error'],
+    ['unrecognized response secret-token','container_http_500'],
+  ]){
+    const receipt=await executeContainerTask(controller({
+      containerFetch:async()=>new Response(body,{status:500}),
+    }),task,'secret-token',{});
+    assert.equal(receipt.reason,reason);
+    assert.doesNotMatch(JSON.stringify(receipt),/secret-token/);
+  }
+});
+test('lost launch response and transient poll errors do not launch the repository run twice',async()=>{
+  const requests=[];
+  const replies=[
+    new Error('connection reset with secret-token'),
+    new Response(null,{status:202}),
+    new Response('proxy error with secret-token',{status:500}),
+    new Error('connection reset with secret-token'),
+    new Response(null,{status:202}),
+    Response.json({receipt:{state:'completed',result:{taskId:'t'}}}),
+  ];
+  const envelope=await pollRepositoryExecution(async request=>{
+    requests.push(request);
+    const reply=replies.shift();
+    if(reply instanceof Error)throw reply;
+    return reply;
+  },task,{},12000,{wait:async()=>{}});
+  assert.equal(envelope.receipt.state,'completed');
+  assert.equal(requests.filter(request=>request.method==='POST').length,1);
+  assert.equal(requests[0].headers.get('x-metis-execution-mode'),'poll');
+  assert.ok(requests.slice(1).every(request=>request.url.endsWith('/execution-result')&&request.headers.get('x-metis-attempt')==='t'));
+  assert.doesNotMatch(JSON.stringify(envelope),/secret-token/);
+});
+test('a missing launch cannot be replayed and an exited process is distinguished from transport failures',async()=>{
+  let launches=0;
+  const uncertain=await pollRepositoryExecution(async request=>{
+    if(request.method==='POST'){launches++;throw Error('connection reset');}
+    return new Response(null,{status:404});
+  },task,{},12000,{wait:async()=>{}});
+  assert.equal(uncertain.receipt.reason,'container_launch_connection');
+  assert.equal(launches,1);
+  const exited=await pollRepositoryExecution(async request=>{
+    if(request.method==='POST')return new Response(null,{status:202});
+    throw Error('container_process_exited');
+  },task,{},12000,{wait:async()=>{}});
+  assert.equal(exited.receipt.reason,'container_process_exited');
+});
+test('a polled run uses the final credential receipt and confirms shutdown',async()=>{
+  const calls=[];
+  const runner=controller({
+    containerFetch:async()=>assert.fail('SDK fetch can boot another runner'),
+    async fetchRunning(request){
+      calls.push(request.method);
+      if(request.method==='POST')return new Response(null,{status:202});
+      return Response.json({receipt:{state:'completed',result:{taskId:'t',operation:'codex_exec'}},
+        credential:{sequence:2,auth:'synthetic-checkin'}});
+    },
+    stop:async()=>calls.push('stop'),
+  });
+  const receipt=await executeContainerTask(runner,task,'synthetic',{},{
+    grant:{slot:1,leaseId:'synthetic-lease'},broker:{async checkin(...args){calls.push(args);return true;}},
+  });
+  assert.deepEqual(calls,['POST','GET','stop',['t',1,'synthetic-lease','synthetic-checkin',2]]);
+  assert.equal(receipt.result.credentialCheckin,'confirmed');
+  assert.equal(receipt.result.containerStopped,true);
 });
 test('cold instance acquisition gets its own bounded window before port readiness',async()=>{
   let options;

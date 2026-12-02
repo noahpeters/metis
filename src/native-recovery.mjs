@@ -1,35 +1,75 @@
-// Only explicit, understood signals authorize a fresh execution. Unknown errors
-// require intervention; ambiguous transport only polls the SAME durable identity.
-const transientReasons = new Set(['execution_timeout','provider_rate_limited','provider_unavailable','container_http_429','container_http_502','container_http_503','container_http_504','container_startup_capacity','container_startup_unavailable','container_startup_connection','container_startup_timeout','credential_broker_unavailable']);
-export function retryPolicy(env) {
-  const seconds=(name,fallback,min)=>{const n=Number(env[name]);return Number.isSafeInteger(n)&&n>=min?n:fallback;};
-  const base=seconds('NATIVE_RETRY_BASE_SECONDS',60,1);
-  return {base,max:Math.max(base,seconds('NATIVE_RETRY_MAX_SECONDS',3600,1)),window:seconds('NATIVE_RETRY_WINDOW_SECONDS',86400,1)};
+// Only explicit transport/service failures with shutdown evidence permit a new
+// execution. Authentication, authority, model blockers and ambiguous outcomes
+// require intervention. Never infer retry safety from free capacity alone.
+const transientReasons=new Set([
+  'credential_broker_unavailable','container_result_timeout','container_process_exited','container_receipt_missing',
+  ...['startup','request','response','result','launch','proxy','proxy_startup'].flatMap(phase=>
+    ['capacity','unavailable','timeout','connection'].map(category=>`container_${phase}_${category}`)),
+  ...['429','500','502','503','504'].flatMap(status=>[`container_http_${status}`,`container_result_http_${status}`]),
+]);
+export function recoveryPolicy(env) {
+  const seconds=(key,fallback)=>{const n=Number(env[key]);return Number.isSafeInteger(n)&&n>=1?n:fallback;};
+  return {base:seconds('NATIVE_RETRY_BASE_SECONDS',60),max:seconds('NATIVE_RETRY_MAX_SECONDS',3600),budget:seconds('NATIVE_RETRY_BUDGET_SECONDS',86400)};
 }
-export async function recordNativeRecovery(env,id,{reason,evidence,mode='execution',recoverable=false}={}) {
-  const row=await env.DB.prepare(`SELECT t.* FROM native_tasks t JOIN native_task_attempts a ON a.task_id=t.id WHERE a.id=?
-    AND a.id=(SELECT last.id FROM native_task_attempts last WHERE last.task_id=t.id ORDER BY last.created_at DESC,last.rowid DESC LIMIT 1)`).bind(id).first();
-  if(!row||row.scheduling_state==='blocked'||(row.scheduling_state==='retry_wait'&&row.retry_at>Math.floor(Date.now()/1000)))return;
-  const now=Math.floor(Date.now()/1000),policy=retryPolicy(env);
-  const started=row.retry_started_at??now;
-  const retry=recoverable&&now-started<policy.window;
-  const detail={reason,evidence,attempt_id:id,mode,retry_exhausted:recoverable&&!retry,elapsed_seconds:now-started,policy,intervention:retry?'Automatic recovery scheduled; inspect history if repeated':mode==='receipt'?'Restore runtime connectivity and confirm runner state, then Unblock to reconcile the same execution':'Resolve the reported condition, then Unblock'};
-  const delay=Math.min(policy.max,policy.base*2**Math.min(row.retry_count,20));
-  const token=crypto.randomUUID();
+export function recoveryDelay(env,count) {
+  const p=recoveryPolicy(env);
+  return Math.min(p.max,p.base*2**Math.min(count,20));
+}
+export function transientReceipt(receipt) {
+  return transientReasons.has(receipt.reason)&&receipt.result?.containerStopped===true
+    && receipt.result?.credentialCheckin!=='unconfirmed'&&receipt.result?.artifactsCredentialRevocation!=='pending';
+}
+// Commit terminal evidence and retry intent together. A crash must never turn
+// a recoverable receipt into a persistent blocker between two database writes.
+export async function persistNativeReceipt(env,native,receipt,encoded,error,executionSlice=null) {
+  const p=recoveryPolicy(env);
+  const retry=['blocked','failed'].includes(receipt.state)&&transientReceipt(receipt);
   await env.DB.batch([
-    env.DB.prepare(`UPDATE native_tasks SET scheduling_state=?,blocker_json=?,retry_at=?,retry_count=retry_count+1,retry_started_at=?,recovery_attempt_id=?,mutation_token=?,version=version+1,updated_at=unixepoch()
-      WHERE id=? AND version=? AND scheduling_state<>'blocked'`).bind(retry?'retry_wait':'blocked',JSON.stringify(detail),retry?now+delay:null,started,id,token,row.id,row.version),
-    env.DB.prepare(`INSERT INTO native_task_history(task_id,attempt_id,kind,actor,detail_json)
-      SELECT ?,?,?, 'scheduler',? WHERE EXISTS (SELECT 1 FROM native_tasks WHERE id=? AND mutation_token=?)`).bind(row.id,id,retry?'retry_scheduled':'blocked',JSON.stringify({...detail,delay:retry?delay:null}),row.id,token)
+    env.DB.prepare(`UPDATE standalone_tasks SET state=?,result_json=?,error=?,updated_at=unixepoch() WHERE id=? AND state='running'
+      AND (? IS NULL OR EXISTS (SELECT 1 FROM native_task_attempts a WHERE a.id=standalone_tasks.id AND a.rpc_execution_slice=?))`)
+      .bind(receipt.state,encoded,error,native.id,executionSlice,executionSlice),
+    env.DB.prepare(`UPDATE native_task_attempts SET
+      rpc_retry_at=NULL,rpc_execution_slice=NULL,rpc_failure_since=NULL,rpc_failures=0,
+      recovery_started_at=CASE WHEN ? THEN COALESCE(recovery_started_at,unixepoch()) ELSE recovery_started_at END,
+      retry_at=CASE WHEN ? AND COALESCE(recovery_started_at,unixepoch())+?>unixepoch()
+        AND EXISTS (SELECT 1 FROM native_tasks t WHERE t.id=task_id AND t.manual_unblocked_attempt_id IS NOT native_task_attempts.id)
+        THEN unixepoch()+? ELSE NULL END
+      WHERE id=? AND changes()=1`)
+      .bind(Number(retry),Number(retry),p.budget,recoveryDelay(env,native.retry_count),native.id),
+    env.DB.prepare(`INSERT INTO native_task_history(task_id,attempt_id,kind,actor,evidence_json)
+      SELECT task_id,id,'retry_scheduled','scheduler',json_object('reason',?,'retry_at',retry_at,'retry_count',retry_count,'budget_seconds',?)
+      FROM native_task_attempts WHERE id=? AND retry_at IS NOT NULL AND changes()=1`)
+      .bind(receipt.reason??null,p.budget,native.id),
+    env.DB.prepare(`UPDATE native_tasks AS t SET scheduling_blocker_json=json_object(
+        'reason','Automatic execution recovery budget exhausted','attempt_id',?,
+        'evidence',json_object('last_error',?,'failure_since',?,'retry_count',?,'budget_seconds',?),
+        'required_intervention','Inspect the repeated failure, restore service, then Unblock.'),
+        version=version+1,updated_at=unixepoch()
+      WHERE t.id=? AND ? AND t.scheduling_blocker_json IS NULL AND ?=(SELECT a.id FROM native_task_attempts a
+        WHERE a.task_id=t.id ORDER BY a.created_at DESC,a.rowid DESC LIMIT 1)
+      AND EXISTS (SELECT 1 FROM native_task_attempts a JOIN standalone_tasks s ON s.id=a.id
+        WHERE a.id=? AND a.retry_at IS NULL AND a.recovery_started_at+?<=unixepoch()
+        AND s.state IN ('blocked','failed') AND s.error IS ? AND s.result_json=?)`)
+      .bind(native.id,error,native.recovery_started_at??null,native.retry_count,p.budget,native.task_id,Number(retry),native.id,native.id,p.budget,error,encoded),
+    env.DB.prepare(`INSERT INTO native_task_history(task_id,attempt_id,kind,actor,evidence_json)
+      SELECT id,?,'retry_budget_exhausted','scheduler',scheduling_blocker_json
+      FROM native_tasks WHERE id=? AND changes()=1 AND json_extract(scheduling_blocker_json,'$.attempt_id')=?`)
+      .bind(native.id,native.task_id,native.id)
   ]);
 }
-export async function recordNativeReceipt(env,id,receipt) {
-  if(receipt.state==='completed'){
-    const publication=receipt.result?.repository?.publication;
-    if(publication?.state==='blocked')await recordNativeRecovery(env,id,{reason:publication.reason??'publication_blocked',evidence:'Repository publication requires recovery',mode:'publication',recoverable:publication.retryable!==false&&['provider_transport_unknown','repository_publication_failed','provider_http_429','provider_http_502','provider_http_503','provider_http_504'].includes(publication.reason)});
-    return;
+
+export async function planNativeRpcRecovery(env,native,expectedSlice=native.rpc_execution_slice??null) {
+  const since=native.rpc_failure_since??Math.floor(Date.now()/1000);
+  if(Math.floor(Date.now()/1000)-since>=recoveryPolicy(env).budget) {
+    await env.DB.prepare("UPDATE standalone_tasks SET state='blocked',error='Dispatch/runtime receipt recovery budget exhausted; restore service, inspect evidence and retire runner, then Unblock',updated_at=unixepoch() WHERE id=? AND state IN ('queued','running') AND EXISTS (SELECT 1 FROM native_task_attempts a WHERE a.id=standalone_tasks.id AND a.rpc_execution_slice IS ?)").bind(native.id,expectedSlice).run();
+  } else {
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE native_task_attempts SET rpc_retry_at=unixepoch()+?,rpc_failure_since=COALESCE(rpc_failure_since,unixepoch()),rpc_failures=rpc_failures+1
+        WHERE id=? AND rpc_execution_slice IS ? AND EXISTS (SELECT 1 FROM standalone_tasks s WHERE s.id=native_task_attempts.id AND s.state IN ('queued','running'))`)
+        .bind(recoveryDelay(env,native.rpc_failures),native.id,expectedSlice),
+      env.DB.prepare(`INSERT INTO native_task_history(task_id,attempt_id,kind,actor,evidence_json)
+        SELECT task_id,id,'receipt_retry_scheduled','scheduler',json_object('reason','Dispatch, runtime or receipt service unavailable','retry_at',rpc_retry_at,'failure_since',rpc_failure_since,'failures',rpc_failures)
+        FROM native_task_attempts WHERE id=? AND changes()=1`).bind(native.id)
+    ]);
   }
-  if(!['blocked','failed'].includes(receipt.state))return;
-  await recordNativeRecovery(env,id,{reason:receipt.reason??'execution_incomplete',evidence:'Runtime returned '+receipt.state+'; containerStopped='+String(receipt.result?.containerStopped===true),
-    mode:receipt.result?.containerStopped===true?'execution':'receipt',recoverable:transientReasons.has(receipt.reason)});
 }

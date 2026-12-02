@@ -3,12 +3,12 @@ import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {readFileSync} from 'node:fs';
 import {executeStandaloneCodex} from '../src/standalone-codex.mjs';
-import {executeOnce} from '../runtime/cloud/execution-ledger.mjs';
+import {executeOnce,retireStoppedRunner} from '../runtime/cloud/execution-ledger.mjs';
 import worker from '../src/index.mjs';
 
 function fixture(t) {
   const sqlite=new DatabaseSync(':memory:');t.after(()=>sqlite.close());
-  for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql'])sqlite.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
+  for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql'])sqlite.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
   let failCompletion=false;
   const DB={prepare(sql){let args=[];return {bind(...values){args=values;return this;},async first(){return sqlite.prepare(sql).get(...args)??null;},async run(){if(failCompletion&&sql.includes('result_json=?'))throw new Error('D1 unavailable');return {meta:{changes:Number(sqlite.prepare(sql).run(...args).changes)}};}};}};
   const result={operation:'codex_exec',taskId:'123',exitCode:0,turnCompleted:true,threadId:'actual-thread',commandCount:2,finalMessage:'Verified',billingMode:'included_subscription',artifacts:[],containerStopped:true};
@@ -31,6 +31,8 @@ test('Codex submission persists its executor and uses separate queue message',as
   const f=fixture(t);const r=await f.post({instructions:'do real work',executor:'codex'});assert.equal(r.status,202);
   const {id}=await r.json();assert.equal(f.sqlite.prepare('SELECT executor FROM standalone_tasks WHERE id=?').get(id).executor,'codex');
   assert.deepEqual(f.env.DISPATCH_QUEUE.sent,[{type:'standalone_codex',taskId:id}]);
+  assert.equal((await f.post({instructions:'A second execution',executor:'codex'})).status,409);
+  assert.equal(f.env.DISPATCH_QUEUE.sent.length,1);
 });
 test('cloud receipt is persisted independently in D1 and API exposes execution evidence',async t=>{
   const f=fixture(t);f.insert();await executeStandaloneCodex(f.env,'123');
@@ -80,4 +82,41 @@ test('ambiguous runtime transport does not trigger a second execution',async()=>
   const run=async()=>{calls++;throw new Error('connection lost after spawn');};
   assert.equal((await executeOnce(storage,task,run)).state,'blocked');
   assert.equal((await executeOnce(storage,task,run)).state,'blocked');assert.equal(calls,1);
+});
+
+test('retirement refuses an active runner and prevents every later delivery from launching',async()=>{
+  const rows=new Map();
+  const storage={
+    get:async key=>rows.get(key),
+    put:async (key,value)=>rows.set(key,value),
+    list:async ({prefix})=>new Map([...rows].filter(([key])=>key.startsWith(prefix))),
+  };
+  const task={taskId:'attempt',instructions:'work'};
+  const key='task:'+task.taskId;
+  rows.set(key,{acceptedAt:'now'});
+  assert.equal(await retireStoppedRunner(storage,task.taskId,null,()=>false),null);
+  assert.equal(rows.has('retired:'+task.taskId),false);
+  assert.deepEqual(await retireStoppedRunner(storage,task.taskId,null,()=>true),{retrySafe:false});
+  const shouldNotLaunch=()=>assert.fail('Retired attempt must never reach the runner');
+  for(const executionSlice of [undefined,0,1,5]){
+    const receipt=await executeOnce(storage,{...task,executionSlice},shouldNotLaunch);
+    assert.equal(receipt.reason,'execution_retired');
+  }
+});
+
+test('only a known matching terminal failure with no later slice confirms safe retry',async()=>{
+  const rows=new Map();
+  const storage={
+    get:async key=>rows.get(key),
+    put:async (key,value)=>rows.set(key,value),
+    list:async ({prefix})=>new Map([...rows].filter(([key])=>key.startsWith(prefix))),
+  };
+  const reason='credential_broker_unavailable';
+  rows.set('task:known',{receipt:{state:'blocked',reason}});
+  rows.set('task:later',{receipt:{state:'blocked',reason}});
+  rows.set('task:later:1',{acceptedAt:'now'});
+  rows.set('task:ambiguous',{receipt:{state:'blocked',reason:'execution_transport_ambiguous'}});
+  assert.deepEqual(await retireStoppedRunner(storage,'known',reason,()=>true),{retrySafe:true});
+  assert.deepEqual(await retireStoppedRunner(storage,'later',reason,()=>true),{retrySafe:false});
+  assert.deepEqual(await retireStoppedRunner(storage,'ambiguous','execution_transport_ambiguous',()=>true),{retrySafe:false});
 });
