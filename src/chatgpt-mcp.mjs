@@ -42,7 +42,7 @@ const taskRead = (ctx, id) => nativeTasksForIdentity(ctx.email, 'GET', id ? task
 
 function summarizeTask(row) {
   return {
-    id: row.id, title: row.title, phase: row.phase, state: row.state, version: row.version,
+    id: row.id, number: row.number, title: row.title, phase: row.phase, state: row.state, version: row.version,
     waitingReason: row.waiting_reason, blocker: row.blocker, retryAt: row.scheduling_retry_at,
     repositoryBinding: row.data.repositoryBinding ?? null, url: taskUrl(row.id),
   };
@@ -78,11 +78,11 @@ async function changeTask(ctx, { task_id, ...fields }, action) {
 
 define('get_status', 'Check whether the Métis operator API is available.', {}, [],
   () => Response.json({ service: 'metis', status: 'operational' }));
-define('list_tasks', 'List recent Métis tasks with IDs, status, versions and links. Optionally filter by repository binding or use "-" for standalone work.',
-  { repository_binding: { type: 'string', pattern: '^(?:-|[a-z][a-z0-9_-]{0,63})$' }, limit: integer(1, 100) }, [],
-  async (ctx, args) => mapResponse(await nativeTasksForIdentity(ctx.email, 'GET', tasks, null, ctx.env, args.repository_binding ?? null),
+define('list_tasks', 'List recent Métis tasks with IDs, status, versions and links. Search globally by task number (#123 or 123) or title using query. Optionally filter by repository binding or use "-" for standalone work.',
+  { repository_binding: { type: 'string', pattern: '^(?:-|[a-z][a-z0-9_-]{0,63})$' }, limit: integer(1, 100), query: text(200) }, [],
+  async (ctx, args) => mapResponse(await nativeTasksForIdentity(ctx.email, 'GET', tasks, null, ctx.env, args.repository_binding ?? null, {query:args.query ?? null}),
     ({ tasks, limit, bindings }) => ({ tasks: tasks.slice(0, args.limit ?? 25).map(summarizeTask), bindings, searchLimit: limit, hasMore: tasks.length > (args.limit ?? 25) })));
-define('get_task', 'Read a task’s instructions, data, dependencies and attempt summaries. Fetch this before changing an existing task.', task, ['task_id'],
+define('get_task', 'Read a task’s instructions, data, dependencies and attempt summaries. Use a UUID or decimal task number. Fetch this before changing an existing task.', {task_id:{type:'string',pattern:'^(?:[1-9][0-9]*|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$'}}, ['task_id'],
   async (ctx, { task_id }) => mapResponse(await taskRead(ctx, task_id), ({ task, dependencies, attempts, history }) => ({
     history,
     task: { ...summarizeTask(task), instructions: task.instructions, data: task.data }, dependencies,

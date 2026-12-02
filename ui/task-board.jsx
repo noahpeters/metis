@@ -74,7 +74,7 @@ export function TaskBoard({ onOpenTask }) {
                 event.preventDefault();
                 onOpenTask(card.id);
               }}>
-                <strong>{card.title}</strong>
+                <strong>#{card.number} {card.title}</strong>
                 <span {...stylex.props(styles.binding)}>{card.repositoryBinding || 'Standalone'}</span>
                 <span>{card.state}{card.waiting_reason ? ' · Waiting: '+card.waiting_reason.replaceAll('_',' ') : ''}</span>
                 {card.blocker && <span>{card.blocker.reason}. {card.blocker.required_intervention}</span>}

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { Badge, Button, Panel, Section, Select, SidePanel, Status, WorkspaceHeader, gap, layout } from '@from-trees/ui';
+import { Badge, Button, Panel, Section, Select, SidePanel, Status, TextInput, WorkspaceHeader, gap, layout } from '@from-trees/ui';
 import { dateTime, InventoryTable, styles, Workspace } from './workspace.jsx';
 import { TaskDialog, ReworkDialog, ForceRunDialog } from './task-dialogs.jsx';
 import { AttemptPanel } from './task-attempt.jsx';
@@ -11,7 +11,7 @@ const stateTone = state => ({ completed: 'success', blocked: 'warning', failed: 
 const stateFilter = [{ id: 'state', label: 'Status', options: states.map(value => ({ value, label: value })) }];
 const stateColumn = { id: 'state', label: 'Status', kind: 'status', sortable: true, value: row => ({ label: row.state, tone: stateTone(row.state) }) };
 const taskColumns = [
-  { id: 'title', label: 'Task', kind: 'text', sortable: true, fillWidth: true, value: row => row.title },
+  { id: 'title', label: 'Task', kind: 'text', sortable: true, fillWidth: true, value: row => `#${row.number} ${row.title}` },
   stateColumn,
   { id: 'waiting', label: 'Waiting for', kind: 'text', value: row => row.waiting_reason?.replaceAll('_', ' ') ?? '—' },
   { id: 'repository', label: 'Repository binding', kind: 'text', sortable: true, value: row => row.data.repositoryBinding ?? 'Standalone' },
@@ -38,6 +38,7 @@ export function Tasks({ page = 'tasks' }) {
   const [, , taskId, , attemptId] = path.split('/');
   const [snapshot, setSnapshot] = useState(null);
   const [queueSnapshot, setQueueSnapshot] = useState(null);
+  const [search, setSearch] = useState('');
   const [repositoryFilter, setRepositoryFilter] = useState('');
   const [refreshKey, setRefreshKey] = useState(0);
   const [loadError, setLoadError] = useState('');
@@ -63,11 +64,14 @@ export function Tasks({ page = 'tasks' }) {
       try {
         const options = { signal: controller.signal };
         const binding = taskId ? '' : repositoryFilter;
-        const query = binding ? '?repositoryBinding=' + encodeURIComponent(binding) : '';
+        const params=new URLSearchParams();
+        if(binding)params.set('repositoryBinding',binding);
+        if(!taskId&&search.trim())params.set('q',search.trim());
+        const query=params.size?'?'+params.toString():'';
         const [{ tasks, limit, bindings }, detail] = await Promise.all([request(query, options), taskId ? request('/' + taskId, options) : null]);
         if (!controller.signal.aborted) {
           setSnapshot({ tasks, detail });
-          if (!isBoard && (!taskId || !repositoryFilter)) setQueueSnapshot({ tasks, limit, bindings, binding });
+          if (!isBoard && (!taskId || (!repositoryFilter && !search))) setQueueSnapshot({ tasks, limit, bindings, binding, search });
           setLoadError('');
         }
       } catch (error) {
@@ -77,9 +81,9 @@ export function Tasks({ page = 'tasks' }) {
     void run();
     const timer = setInterval(() => { if (!document.hidden) void run(); }, 5000);
     return () => { clearInterval(timer); controller.abort(); };
-  }, [taskId, repositoryFilter, refreshKey, isBoard]);
+  }, [taskId, repositoryFilter, search, refreshKey, isBoard]);
 
-  const detail = snapshot?.detail?.task.id === taskId ? snapshot?.detail : null;
+  const detail = (snapshot?.detail?.task.id === taskId || String(snapshot?.detail?.task.number) === taskId) ? snapshot?.detail : null;
   const selectedAttempt = detail?.attempts.find(attempt => attempt.id === attemptId) ?? (!attemptId ? detail?.attempts[0] : null);
 
   useEffect(() => {
@@ -114,18 +118,19 @@ export function Tasks({ page = 'tasks' }) {
     {isBoard && <TaskBoard onOpenTask={id => navigate('/tasks/' + id)} />}
     {!isBoard && <Panel title="Task queue">
       <div {...stylex.props(layout.stack, gap.md)}>
+        <TextInput label="Find task by number or title" value={search} onChange={event => setSearch(event.target.value)} />
         <Select label="Filter by repository binding" value={repositoryFilter} onChange={event => setRepositoryFilter(event.target.value)}>
           <option value="">All repository bindings</option>
           <option value="-">Standalone tasks</option>
           {(queueSnapshot?.bindings ?? []).map(binding => <option key={binding} value={binding}>{binding}</option>)}
         </Select>
-        <InventoryTable label="Tasks" columns={taskColumns} rows={queueSnapshot?.binding === repositoryFilter ? queueSnapshot.tasks : null} filters={stateFilter}
+        <InventoryTable label="Tasks" columns={taskColumns} rows={queueSnapshot?.binding === repositoryFilter && queueSnapshot.search === search ? queueSnapshot.tasks : null} filters={stateFilter}
           error={!taskId ? loadError || undefined : undefined} onRetry={refresh} getRowId={row => row.id}
-          getRowLabel={row => row.title} onOpenRow={row => navigate('/tasks/' + row.id)} />
-        {queueSnapshot?.binding === repositoryFilter && queueSnapshot.tasks.length >= queueSnapshot.limit && <p>Showing the latest {queueSnapshot.limit} matching tasks.</p>}
+          getRowLabel={row => `#${row.number} ${row.title}`} onOpenRow={row => navigate('/tasks/' + row.id)} />
+        {queueSnapshot?.binding === repositoryFilter && queueSnapshot.search === search && queueSnapshot.tasks.length >= queueSnapshot.limit && <p>Showing the latest {queueSnapshot.limit} matching tasks.</p>}
       </div>
     </Panel>}
-    {taskId && <SidePanel title={task?.title ?? 'Task'} size="workflow" open
+    {taskId && <SidePanel title={task ? `#${task.number} ${task.title}` : 'Task'} size="workflow" open
       onOpenChange={open => { if (!open) closeTask(); }}
       headerActions={!isBoard && <Button onPress={createTask}>New task</Button>}>
       <div {...stylex.props(layout.stack, gap.lg)}>
@@ -217,7 +222,7 @@ function Dependencies({ detail, tasks, busy, act }) {
   for (const dependency of dependencies) if (!candidates.has(dependency.id)) candidates.set(dependency.id, dependency);
   return <Panel title="Dependencies">
     {dependencies.length
-      ? <ul>{dependencies.map(dep => <li key={dep.id}><a href={'/tasks/' + dep.id} {...stylex.props(styles.link)}>{dep.title} · {dep.state}</a></li>)}</ul>
+      ? <ul>{dependencies.map(dep => <li key={dep.id}><a href={'/tasks/' + dep.id} {...stylex.props(styles.link)}>#{dep.number} {dep.title} · {dep.state}</a></li>)}</ul>
       : <p {...stylex.props(styles.text)}>No dependencies.</p>}
     {task.phase === 'draft' && <form {...stylex.props(layout.stack, gap.md)} onSubmit={event => {
       event.preventDefault();
@@ -226,7 +231,7 @@ function Dependencies({ detail, tasks, busy, act }) {
     }}>
       <Select label="Dependencies (select tasks that must complete first)" name="dependencies" multiple
         size={Math.min(6, Math.max(2, candidates.size))} defaultValue={dependencies.map(dep => dep.id)}>
-        {[...candidates.values()].map(candidate => <option key={candidate.id} value={candidate.id}>{candidate.title} · {candidate.state}</option>)}
+        {[...candidates.values()].map(candidate => <option key={candidate.id} value={candidate.id}>#{candidate.number} {candidate.title} · {candidate.state}</option>)}
       </Select>
       <div><Button type="submit" isDisabled={busy}>Save dependencies</Button></div>
     </form>}
