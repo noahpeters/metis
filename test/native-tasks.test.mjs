@@ -216,6 +216,19 @@ test('safe explicit retry retains separate attempts; stale starts cannot create 
   assert.equal((await f.action(id,'start',{attempt_id:crypto.randomUUID()})).status,202);
   assert.equal((await f.get(id)).attempts.length,2);
 });
+test('a completed execution awaiting credential return cannot be run again',async t=>{
+  const f=fixture(t),id=await f.create();await f.action(id,'ready');
+  f.env.CODEX_RUNTIME.execute=async()=>({state:'blocked',reason:'credential_return_unconfirmed',
+    result:{containerStopped:true,credentialCheckin:'unconfirmed'}});
+  const attempt_id=crypto.randomUUID();
+  assert.equal((await f.action(id,'start',{attempt_id})).status,202);
+  await worker.queue({messages:[{body:f.env.DISPATCH_QUEUE.sent[0],attempts:1,ack(){},retry(){assert.fail();}}]},f.env);
+  assert.equal((await f.action(id,'start',{attempt_id:crypto.randomUUID()})).status,409);
+  f.env.REPOSITORY_EXECUTION={async create(){assert.fail('must not create a replacement workflow');}};
+  assert.equal((await f.action(id,'unblock')).status,200);
+  assert.equal((await f.action(id,'force-run',{attempt_id:crypto.randomUUID(),confirmed:true})).status,409);
+  assert.equal((await f.get(id)).attempts.length,1);
+});
 test('repository capabilities fail closed before admission and configured bindings reach the cloud runtime',async t=>{
   const f=fixture(t),id=await f.create();f.sql.prepare('UPDATE native_tasks SET data_json=? WHERE id=?').run(JSON.stringify({repositoryBinding:'example',reviewDescription:'Review body'}),id);await f.action(id,'ready');
   assert.equal((await f.action(id,'start',{attempt_id:crypto.randomUUID()})).status,503);assert.equal(f.env.DISPATCH_QUEUE.sent.length,0);

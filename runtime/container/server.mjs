@@ -5,6 +5,8 @@ import {createArtifactsInbox} from '../repositories/artifacts-auth.mjs';
 import {runCodex} from './execute.mjs';
 let auth=process.env.METIS_CREDENTIAL_JSON??'';
 delete process.env.METIS_CREDENTIAL_JSON;
+const runnerKey=process.env.METIS_RUNNER_KEY;
+delete process.env.METIS_RUNNER_KEY;
 let repositoryConfig;try {repositoryConfig=JSON.parse(process.env.METIS_REPOSITORY_CONFIG??'null');} catch {}
 delete process.env.METIS_REPOSITORY_CONFIG;
 let publisherConfig;try{publisherConfig=JSON.parse(process.env.METIS_PUBLISHER_CONFIG??'null');}catch{}
@@ -19,6 +21,7 @@ const observeCredential=(raw,final)=>{
   if(final)finalCredential=raw===null?null:{sequence,auth:raw};
 };
 let invokedCodex=false;
+let acceptedAttempt;
 let asyncAttempt;
 let executionResult;
 const execute=(task,auth,options)=>{
@@ -34,9 +37,9 @@ async function executeTask(task) {
   }finally {
     artifactsInbox=undefined;
   }
-  const credential=finalCredential??(!invokedCodex&&auth?{sequence:0,auth}:null);
+  finalCredential??=!invokedCodex&&auth?{sequence:0,auth}:null;
   auth='';
-  return {receipt,credential};
+  return {receipt,credential:finalCredential};
 }
 
 // No logs of request bodies, credentials or raw Codex output. Only the private
@@ -44,6 +47,10 @@ async function executeTask(task) {
 const server=createServer(async(req,res)=>{
   const send=(body,status=200)=>{res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify(body));};
   if(req.url==='/health')return send({ok:true});
+  if(['/execute','/execution-result','/credential-update','/credential-return'].includes(req.url)&&
+      !publisherConfig&&(!runnerKey||req.headers['x-metis-runner-key']!==runnerKey)){
+    return send({error:'not found'},404);
+  }
   if(req.method==='GET'&&req.url==='/execution-result'&&!publisherConfig){
     res.setHeader('cache-control','no-store');
     if(!asyncAttempt||req.headers['x-metis-attempt']!==asyncAttempt)return send({state:'not_started'},404);
@@ -65,9 +72,24 @@ const server=createServer(async(req,res)=>{
     }catch{return send({error:'credential_delivery_failed'},400);}
   }
   if(req.method==='GET'&&req.url==='/credential-update'&&!publisherConfig){
-    if(!checkpoint){res.writeHead(204,{'cache-control':'no-store'});return res.end();}
     res.setHeader('cache-control','no-store');
-    return send(checkpoint);
+    if(finalCredential)return send({...finalCredential,final:true});
+    if(checkpoint)return send(checkpoint);
+    res.writeHead(204);return res.end();
+  }
+  if(req.method==='POST'&&req.url==='/credential-return'&&!publisherConfig){
+    res.setHeader('cache-control','no-store');
+    const attempt=req.headers['x-metis-attempt'];
+    if(!attempt||(acceptedAttempt&&acceptedAttempt!==attempt))return send({error:'not found'},404);
+    if(!used){
+      // Fence an unaccepted launch before certifying the original cache.
+      used=true;
+      acceptedAttempt=attempt;
+      finalCredential=auth?{sequence:0,auth}:null;
+      auth='';
+    }
+    if(finalCredential)return send(finalCredential);
+    res.writeHead(204);return res.end();
   }
   if(req.method!=='POST'||req.url!==(publisherConfig?'/publish':'/execute'))return send({error:'not found'},404);
   if(used)return send({state:'blocked',reason:'container_already_used'},409);
@@ -85,6 +107,7 @@ const server=createServer(async(req,res)=>{
     if(publisherConfig){used=true;return send(await runPublisherCommand(task,publisherConfig,{artifactsInbox}));}
     if(typeof task.taskId!=='string'||typeof task.instructions!=='string'||!task.instructions.trim()||task.instructions.length>10000)return send({error:'invalid task'},400);
     used=true;
+    acceptedAttempt=task.taskId;
     res.setHeader('cache-control','no-store');
     if(task.repositoryBinding&&req.headers['x-metis-execution-mode']==='poll') {
       asyncAttempt=task.taskId;
@@ -92,7 +115,7 @@ const server=createServer(async(req,res)=>{
       return send({state:'running'},202);
     }
     send(await executeTask(task));
-  }catch {auth='';send({state:'blocked',reason:'runtime_request_error'},500);}
+  }catch {send({state:'blocked',reason:'runtime_request_error'},500);}
   finally{if(!asyncAttempt)artifactsInbox=undefined;}
 });
 // Explicit handlers are required when Node is the container's PID 1.

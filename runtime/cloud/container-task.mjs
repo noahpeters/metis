@@ -95,22 +95,55 @@ export async function pollRepositoryExecution(fetch,task,headers,timeoutMs,{
   return blocked('container_result_timeout');
 }
 
+const validCredential = value=>typeof value?.auth==='string'&&Number.isSafeInteger(value.sequence)&&value.sequence>=0;
+
+export async function confirmCredentialReturn(broker,requestId,grant,credential){
+  const {slot,leaseId}=grant;
+  for(let attempt=0;attempt<3;attempt++){
+    try {
+      if(validCredential(credential)&&await broker.checkin(requestId,slot,leaseId,credential.auth,credential.sequence))return true;
+    }catch{}
+    try {
+      if(await broker.returnStatus?.(requestId,slot,leaseId)==='returned')return true;
+    }catch{}
+    // A missing final cache cannot be substituted with an earlier checkpoint.
+    if(!validCredential(credential))break;
+    if(attempt<2)await new Promise(resolve=>setTimeout(resolve,250*2**attempt));
+  }
+  return false;
+}
+
 export async function executeContainerTask(container,task,auth,repositoryConfig,{broker,grant,artifacts}={}) {
-  let phase='startup';let receipt;let finalCredential;let lastSequence=0;
+  let phase='startup';let receipt;let finalCredential;let lastSequence=0;let credentialReturned=false;
   let pollTimer,pendingUpdate,delivery,artifactsRevocation;
   const poll=repositoryConfig&&typeof container.fetchRunning==='function';
-  const fetch=request=>poll?container.fetchRunning(request):container.containerFetch(request);
+  const runnerKey=crypto.randomUUID();
+  const authorized=request=>{
+    const headers=new Headers(request.headers);
+    headers.set('x-metis-runner-key',runnerKey);
+    return new Request(request,{headers});
+  };
+  const fetch=request=>poll?container.fetchRunning(authorized(request)):container.containerFetch(authorized(request));
+  const fetchActive=typeof container.fetchRunning==='function'?request=>container.fetchRunning(authorized(request)):fetch;
+  const requestId=grant?.requestId??task.taskId;
   const sendCheckpoint=async()=>{
-    const reply=await fetch(new Request('http://container/credential-update',{signal:AbortSignal.timeout(5000)}));
+    if(credentialReturned)return;
+    const reply=await fetchActive(new Request('http://container/credential-update',{signal:AbortSignal.timeout(5000)}));
     if(reply.status!==200)return;
     const update=await reply.json();
-    if(!Number.isSafeInteger(update.sequence)||update.sequence<=lastSequence||typeof update.auth!=='string')return;
-    if(await broker.checkpoint(task.taskId,grant.slot,grant.leaseId,update.sequence,update.auth))lastSequence=update.sequence;
+    if(!validCredential(update))return;
+    if(update.final===true){
+      // The final snapshot is immutable once the single-use CLI exits.
+      finalCredential=update;
+      credentialReturned=await confirmCredentialReturn(broker,requestId,grant,update);
+    }else if(update.sequence>lastSequence&&await broker.checkpoint(requestId,grant.slot,grant.leaseId,update.sequence,update.auth)){
+      lastSequence=update.sequence;
+    }
   };
   try {
     // Instance acquisition has a separate SDK default of only eight seconds.
     // Give cold placement time to finish before the port-readiness window.
-    await container.startAndWaitForPorts({ports:8080,startOptions:{envVars:{METIS_CREDENTIAL_JSON:auth,...(repositoryConfig?{METIS_REPOSITORY_CONFIG:JSON.stringify(repositoryConfig)}:{})}},cancellationOptions:{instanceGetTimeoutMS:60000,portReadyTimeoutMS:30000}});
+    await container.startAndWaitForPorts({ports:8080,startOptions:{envVars:{METIS_CREDENTIAL_JSON:auth,METIS_RUNNER_KEY:runnerKey,...(repositoryConfig?{METIS_REPOSITORY_CONFIG:JSON.stringify(repositoryConfig)}:{})}},cancellationOptions:{instanceGetTimeoutMS:60000,portReadyTimeoutMS:30000}});
     phase='request';
     if(artifacts)delivery=startArtifactsDelivery({containerFetch:fetch},artifacts);
     if(broker)pollTimer=setInterval(()=>{
@@ -129,30 +162,47 @@ export async function executeContainerTask(container,task,auth,repositoryConfig,
     }
     if(value&&broker){
       receipt=value.receipt;
-      finalCredential=value.credential;
+      if(validCredential(value.credential))finalCredential=value.credential;
     }else if(value)receipt=value.receipt??value;
   } catch(error) {receipt={state:'blocked',reason:`container_${phase}_${category(error)}`};}
   finally {
     if(pollTimer)clearInterval(pollTimer);
     await pendingUpdate;
+    if(broker&&!credentialReturned&&!validCredential(finalCredential)){
+      if(phase==='startup')finalCredential={auth,sequence:0};
+      else {
+        // Final credential delivery is independent of the task receipt. The
+        // runner can also fence and close a launch that never reached it.
+        try {
+          const response=await fetchActive(new Request('http://container/credential-return',{
+            method:'POST',headers:{'x-metis-attempt':task.taskId},signal:AbortSignal.timeout(5000),
+          }));
+          if(response.status===200){
+            const credential=await response.json();
+            if(validCredential(credential))finalCredential=credential;
+          }else await response.body?.cancel();
+        }catch{}
+      }
+    }
     if(delivery)artifactsRevocation=(await delivery.finish()).kind==='closed'?'confirmed':'pending';
   }
   receipt??={state:'blocked',reason:'container_receipt_missing'};
   try {
     const cleanup=await stopContainerAndConfirm(container);
     if(receipt.state==='completed'||repositoryConfig){receipt.result??={};receipt.result.containerStopped=true;receipt.result.containerStopForced=cleanup.forced;}
-    if(broker){
-      let saved=false;
-      if(phase==='startup'){
-        try {saved=await broker.checkin(task.taskId,grant.slot,grant.leaseId,auth,0);}catch{}
-      }else if(typeof finalCredential?.auth==='string'&&Number.isSafeInteger(finalCredential.sequence)){
-        try {saved=await broker.checkin(task.taskId,grant.slot,grant.leaseId,finalCredential.auth,finalCredential.sequence);}catch{}
-      }
-      if(receipt.result?.operation==='codex_exec')receipt.result.authSource='credential_broker';
-      if(receipt.result||!saved){receipt.result??={};receipt.result.credentialCheckin=saved?'confirmed':'unconfirmed';}
-    }
   } catch(error) {
-    if(receipt?.state==='completed')receipt={state:'blocked',reason:`container_shutdown_${category(error)}`};
+    if(receipt.state==='completed')receipt={...receipt,state:'blocked',reason:`container_shutdown_${category(error)}`};
+  }
+  if(broker){
+    credentialReturned ||= await confirmCredentialReturn(broker,requestId,grant,finalCredential);
+    if(receipt.result?.operation==='codex_exec')receipt.result.authSource='credential_broker';
+    if(receipt.result||!credentialReturned){
+      receipt.result??={};
+      receipt.result.credentialCheckin=credentialReturned?'confirmed':'unconfirmed';
+    }
+    if(receipt.state==='completed'&&!credentialReturned){
+      receipt={...receipt,state:'blocked',reason:'credential_return_unconfirmed'};
+    }
   }
   if(artifactsRevocation){
     receipt.result??={};
