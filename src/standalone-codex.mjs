@@ -7,7 +7,8 @@ export async function executeStandaloneCodex(env,id,attempts=1,repositoryTask=nu
     await env.DB.prepare("UPDATE standalone_tasks SET state='blocked',error='Cloud Codex runtime is disabled or unavailable',updated_at=unixepoch() WHERE id=? AND state IN ('queued','running')").bind(id).run();
     return;
   }
-  await env.DB.prepare("UPDATE standalone_tasks SET state='running',execution_started_at=COALESCE(execution_started_at,unixepoch()),updated_at=unixepoch() WHERE id=? AND state='queued'").bind(id).run();
+  const claim=await env.DB.prepare("UPDATE standalone_tasks SET state='running',execution_started_at=COALESCE(execution_started_at,unixepoch()),updated_at=unixepoch() WHERE id=? AND state IN ('queued','running')").bind(id).run();
+  if(!claim.meta.changes)return;
   try {
     const receipt=await env.CODEX_RUNTIME.execute({taskId:id,instructions:row.instructions,verification:row.verification,...(repositoryTask??{})});
     if(repositoryTask?.executionSlice!=null&&receipt?.state==='continuing'&&receipt.reason==='execution_timeout'&&receipt.result?.containerStopped===true&&receipt.result?.credentialCheckin==='confirmed')return true;

@@ -41,7 +41,7 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   const mf = new Miniflare(convertV4MiniflareOptions({
     compatibilityDate: "2026-08-30", cf: false, log: new Log(LogLevel.WARN),
     workers: [
-      { name: "control-plane", compatibilityFlags: ["rpc"], modules: controlPlaneModules, modulesRoot: root, d1Databases: { DB: "round-trip" }, bindings: { STANDALONE_CODEX_ENABLED: "true", NATIVE_CODEX_CAPACITY: "3", REPOSITORY_ADMIN_EMAILS: "tester@from-trees.com" }, serviceBindings: { CODEX_RUNTIME: "repository-fixture" },
+      { name: "control-plane", compatibilityFlags: ["rpc"], modules: controlPlaneModules, modulesRoot: root, d1Databases: { DB: "round-trip" }, bindings: { STANDALONE_CODEX_ENABLED: "true", NATIVE_CODEX_CAPACITY: "1", REPOSITORY_ADMIN_EMAILS: "tester@from-trees.com" }, serviceBindings: { CODEX_RUNTIME: "repository-fixture" },
         queueProducers: { DISPATCH_QUEUE: "repository-dispatch" },
         queueConsumers: { "repository-dispatch": { maxBatchTimeout: 0, retryDelay: 0 } },
         workflows: { REPOSITORY_EXECUTION: { name: "test-repository-execution", className: "RepositoryExecution" } } },
@@ -301,11 +301,12 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   assert.equal(ready.status,200,ready.body);
   const queued=await mcp.nativeTasks(email,"POST",`/api/tasks/${continuationTask}/start`,{version:2,attempt_id:run});
   assert.equal(queued.status,202,queued.body);
-  await expectContinued();
+  await expectContinued(run);
 
   const retiredTask=crypto.randomUUID(),retiredId=crypto.randomUUID();
   await db.batch([
     db.prepare("INSERT INTO native_tasks(id,title,instructions,phase,created_by) VALUES (?,'Interrupted task','Review its result','ready','tester@from-trees.com')").bind(retiredTask),
+    db.prepare("UPDATE native_tasks SET data_json=? WHERE id=?").bind(JSON.stringify({repositoryBinding:'continuation-test'}),retiredTask),
     db.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor,error) VALUES (?,'fixture execution','blocked','codex','Cloud runtime receipt unavailable; inspect before retrying')").bind(retiredId),
     db.prepare("INSERT INTO native_task_attempts(id,task_id,requested_by) VALUES (?,?,'tester@from-trees.com')").bind(retiredId,retiredTask),
   ]);
@@ -322,7 +323,25 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   assert.equal((await db.prepare("SELECT manual_unblocked_attempt_id FROM native_tasks WHERE id=?").bind(retiredTask).first()).manual_unblocked_attempt_id,retiredId);
 
 
-  async function expectContinued(){
+  const occupied=crypto.randomUUID();
+  await db.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor,execution_started_at) VALUES (?,'fixture running','running','codex',unixepoch())").bind(occupied).run();
+  const force=page.getByRole("button",{name:"Force Immediate Run",exact:true});
+  await force.click();
+  const confirmation=page.getByRole("dialog",{name:"Force Immediate Run",exact:true});
+  await confirmation.getByRole("button",{name:"Cancel",exact:true}).click();
+  assert.equal((await db.prepare("SELECT COUNT(*) AS count FROM native_task_attempts WHERE task_id=?").bind(retiredTask).first()).count,1);
+  await force.click();
+  const submit=page.waitForResponse(response=>response.url().endsWith('/force-run')&&response.request().method()==='POST');
+  await confirmation.getByRole("button",{name:"Force Immediate Run",exact:true}).click();
+  const submitted=await submit;
+  assert.equal(submitted.status(),202,await submitted.text());
+  const {attempt_id:forceRun}=await submitted.json();
+  assert.notEqual(forceRun,retiredId);
+  await expectContinued(forceRun);
+  const forced=await db.prepare("SELECT sent_at,force_immediate FROM native_task_attempts WHERE id=?").bind(forceRun).first();
+  assert.deepEqual(forced,{sent_at:null,force_immediate:1});
+
+  async function expectContinued(run){
     const deadline=Date.now()+10_000;
     while(Date.now()<deadline){
       const row=await db.prepare("SELECT state,result_json FROM standalone_tasks WHERE id=?").bind(run).first();

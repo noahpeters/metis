@@ -75,6 +75,12 @@ export function ReworkDialog({ onClose, onSave }) {
   </TaskForm>;
 }
 
+export function ForceRunDialog({ onClose, onConfirm }) {
+  return <TaskForm title="Force Immediate Run" submitLabel="Force Immediate Run" onClose={onClose} onSubmit={onConfirm}>
+    {() => <p>Start this task immediately, even if another task is running? Force runs can use up to three runners.</p>}
+  </TaskForm>;
+}
+
 function TaskForm({ title, submitLabel, onClose, onSubmit, children }) {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);

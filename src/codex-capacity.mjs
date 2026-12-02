@@ -3,6 +3,10 @@ export function codexCapacity(env) {
   return Number.isSafeInteger(capacity)&&capacity>=1&&capacity<=16?capacity:1;
 }
 
+export const FORCE_RUNNER_LIMIT=3;
+export const forceCapacityAvailableSQL=`(SELECT COUNT(*) FROM standalone_tasks
+  WHERE executor='codex' AND state IN ('queued','running')) < ?`;
+
 // Ambiguous native shutdowns continue to reserve capacity until verified.
 export const codexCapacityAvailableSQL=`(SELECT COUNT(*) FROM standalone_tasks
   WHERE executor='codex' AND (state IN ('queued','running') OR (

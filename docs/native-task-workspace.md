@@ -29,6 +29,12 @@ alias or standalone work. Historical task bindings remain available.
    This is also available through the `unblock_task` operator tool. The action
    records the operator and time, preserves earlier attempts, and requires no
    runner, dependency, or capacity check.
+8. Select **Force Immediate Run** on a Ready task and confirm to start it
+   directly through the Cloudflare execution workflow. It skips the Métis
+   dispatch queue and the regular one-run admission limit. Up to three attempts
+   can be admitted in total. If all three places are in use, the action returns
+   an error without creating an attempt. Task dependencies and the duplicate
+   attempt guard still apply.
 
 Task data is not silently injected into the model prompt. A configured
 `repositoryBinding` now explicitly selects repository preparation and review
