@@ -176,6 +176,9 @@ is no rich-text editor, HTML renderer, or conversion implementation in this PR.
 HTML/other payload formats are rejected; Markdown text itself remains untrusted
 and must be rendered with the destination's sanitization and safe-link policy.
 
+Cabinitron UI changes require at least one before/after comparison. Other
+repositories may attach comparisons when available.
+
 An intent may contain up to ten `comparisons`, each with a stable ID, label,
 and required `before` and `after` images. Each image records:
 

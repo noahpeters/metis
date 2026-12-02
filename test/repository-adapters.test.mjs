@@ -11,11 +11,12 @@ import {publicationIntent} from '../src/repository-adapters/contract.mjs';
 import {png} from './fixtures/review-png.mjs';
 import {changeSetDigest} from '../src/repository-adapters/contract.mjs';
 import {runRepositoryTask} from '../runtime/repositories/run.mjs';
+import {cabinitronRepository} from '../runtime/repositories/cabinitron-review.mjs';
 const git=(cwd,...args)=>execFileSync('git',args,{cwd,env:{...process.env,GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_NOSYSTEM:'1',GIT_AUTHOR_NAME:'Test',GIT_AUTHOR_EMAIL:'test@example.invalid',GIT_COMMITTER_NAME:'Test',GIT_COMMITTER_EMAIL:'test@example.invalid'},encoding:'utf8',stdio:['pipe','pipe','pipe']}).trim();
-async function fixture(t,kind='github'){
+async function fixture(t,kind='github',repository='example/project'){
   const root=await mkdtemp(join(tmpdir(),'metis-adapter-test-'));t.after(()=>rm(root,{recursive:true,force:true}));
   const origin=join(root,'origin.git'),seed=join(root,'seed'),workspace=join(root,'workspace');await mkdir(seed);await mkdir(workspace);git(root,'init','--bare',origin);git(seed,'init','-b','main');await writeFile(join(seed,'AGENTS.md'),'Use tests.');await writeFile(join(seed,'app.txt'),'original\n');await writeFile(join(seed,'.gitignore'),'ignored/\n');git(seed,'add','.');git(seed,'commit','-m','base');git(seed,'remote','add','origin',origin);git(seed,'push','origin','main');
-  const store=await new FileRepositoryStore(join(root,'durable')).init(),source={adapter:kind,repository:'example/project',ref:'main'},reviews=[],comments=[];let createCalls=0,loseCreate=false;
+  const store=await new FileRepositoryStore(join(root,'durable')).init(),source={adapter:kind,repository,ref:'main'},reviews=[],comments=[];let createCalls=0,loseCreate=false;
   const fetchImpl=async(url,options={})=>{
     const u=new URL(url),body=options.body?JSON.parse(options.body):null;let data;
     if(kind==='github'){
@@ -48,6 +49,27 @@ for(const provider of ['github','artifacts'])test(`${provider}: real Git snapsho
   assert.deepEqual(await f.adapter.publish({intent}),receipt);assert.equal(f.createCalls,1);
   const record=await f.store.read('publication:'+intent.idempotencyKey);assert.equal(record.phase,'published');assert.equal(record.intent.review.description,intent.review.description);
   const read=await f.adapter.readChange({publication:receipt});assert.equal(read.review.revision,receipt.review.revision);assert.equal(read.review.canUpdate,provider==='github');
+});
+for(const [provider,repository,path,requiresEvidence] of [
+  ['github','example/project','ui.css',false],
+  ['artifacts','example/project','ui.css',false],
+  ['artifacts',cabinitronRepository,'ui.css',true],
+  ['artifacts',cabinitronRepository,'app.txt',false],
+])test(`review evidence for ${provider} ${repository} ${path}`,async t=>{
+  const f=await fixture(t,provider,repository);
+  const snapshot=await f.adapter.resolve({source:f.source});
+  await f.adapter.prepare({snapshot,workspaceHandle:f.workspace});
+  await writeFile(join(f.workspace,path),'updated');
+  const {changeSet}=await f.adapter.collect({snapshot,workspaceHandle:f.workspace});
+  const intent=await publicationIntent({taskId:'task',attemptId:'attempt',changeId:'change',snapshot,changeSet,title:'Review change',description:'Test review without screenshots.'});
+  if(requiresEvidence) {
+    await assert.rejects(f.adapter.publish({intent}),/review_ui_evidence_required/);
+    assert.equal(f.createCalls,0);
+    assert.equal(git(f.root,'--git-dir='+f.origin,'for-each-ref','--format=%(refname)','refs/heads'),'refs/heads/main');
+  } else {
+    await f.adapter.publish({intent});
+    assert.equal(f.createCalls,1);
+  }
 });
 test('lost GitHub create response reconciles the existing PR without rerunning or duplicate creation',async t=>{
   const f=await fixture(t),snapshot=await f.adapter.resolve({source:f.source});await f.adapter.prepare({snapshot,workspaceHandle:f.workspace});await writeFile(join(f.workspace,'app.txt'),'new\n');const {changeSet}=await f.adapter.collect({snapshot,workspaceHandle:f.workspace});const intent=await publicationIntent({taskId:'t',attemptId:'a',changeId:'c',snapshot,changeSet,title:'Title',description:'Description'});f.loseNextCreate();await assert.rejects(f.adapter.publish({intent}));const receipt=await f.adapter.publish({intent});assert.equal(receipt.review.id,'1');assert.equal(f.createCalls,1);

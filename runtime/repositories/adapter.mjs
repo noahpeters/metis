@@ -5,6 +5,7 @@ import {validateSource,validateSnapshot,validateChangeSet,defineRepositoryAdapte
 import {GitRepository} from './git.mjs';
 import {GitHubReviews,ArtifactsReviews} from './providers.mjs';
 import {check,AdapterError} from './store.mjs';
+import {cabinitronRepository} from './cabinitron-review.mjs';
 const originsFor=provider=>[provider.origin];
 export function createRepositoryAdapter({source,remote,store,authorization,retainedRoot,refreshAuthorization,provider,mediaPublisher,mediaOrigins=[],allowPublicMediaBranch=false,allowFileRemote=false}) {
   validateSource(source);check(['github','artifacts'].includes(source.adapter),'unsupported_repository_adapter');
@@ -21,8 +22,10 @@ export function createRepositoryAdapter({source,remote,store,authorization,retai
   };
   const publish=async supplied=>{
     const intent=await publicationIntent({...supplied,...supplied.review},origins);check(intent.idempotencyKey===supplied.idempotencyKey,'publication_intent_changed');bound(intent.snapshot);
-    const changesUi=intent.changeSet.changes.some(c=>/^(app|public|ui-assets)\/|\.(css|html|tsx|jsx)$/.test(c.path));
-    check(!changesUi||intent.review.comparisons.length>0,'review_ui_evidence_required');
+    if(source.adapter==='artifacts'&&source.repository===cabinitronRepository) {
+      const changesUi=intent.changeSet.changes.some(c=>/^(app|public|ui-assets)\/|\.(css|html|tsx|jsx)$/.test(c.path));
+      check(!changesUi||intent.review.comparisons.length>0,'review_ui_evidence_required');
+    }
     if(intent.operation==='update')check(provider.supportsUpdate,'artifacts_atomic_review_update_unavailable');
     return store.lock(intent.changeId,async()=>{
       const key='publication:'+intent.idempotencyKey;let operation=await store.read(key);
