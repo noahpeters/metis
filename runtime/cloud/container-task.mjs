@@ -50,11 +50,58 @@ export async function stopContainerAndConfirm(container,{delay=ms=>new Promise(r
   if(!await wait(forceMs))throw new Error('container_shutdown_not_confirmed');
   return {forced:true};
 }
+// The launch is sent exactly once. If its reply goes missing, only read
+// status. Never use the SDK's auto-starting fetch for status requests.
+export async function pollRepositoryExecution(fetch,task,headers,timeoutMs,{
+  wait=ms=>new Promise(resolve=>setTimeout(resolve,ms)),now=Date.now,
+}={}) {
+  const deadline=now()+timeoutMs;
+  const blocked=reason=>({receipt:{state:'blocked',reason}});
+  const request=(path,init)=>fetch(new Request('http://container'+path,{
+    ...init,signal:AbortSignal.timeout(8000),
+  }));
+  let launchFailure;
+  try {
+    const reply=await request('/execute',{method:'POST',headers:{
+      'content-type':'application/json','x-metis-execution-mode':'poll',...headers,
+    },body:JSON.stringify(task)});
+    if(reply.status===200)return await reply.json();
+    if(reply.status===202)await reply.body?.cancel().catch(()=>{});
+    else if(reply.status<500)return blocked(await containerHttpFailure(reply));
+    else launchFailure=await containerHttpFailure(reply);
+  }catch(error) {
+    if(error?.message==='container_process_exited')return blocked('container_process_exited');
+    launchFailure='container_launch_'+category(error);
+  }
+  let failures=0,reason='container_result_transport';
+  while(now()<deadline) {
+    try {
+      const reply=await request('/execution-result',{headers:{'x-metis-attempt':task.taskId}});
+      if(reply.status===200)return await reply.json();
+      await reply.body?.cancel().catch(()=>{});
+      if(reply.status===202)failures=0;
+      else {
+        reason=reply.status===404?(launchFailure??'container_result_missing'):'container_result_http_'+reply.status;
+        failures++;
+      }
+    }catch(error) {
+      if(error?.message==='container_process_exited')return blocked('container_process_exited');
+      reason='container_result_'+category(error);
+      failures++;
+    }
+    if(failures>=4)return blocked(reason);
+    await wait(2000);
+  }
+  return blocked('container_result_timeout');
+}
+
 export async function executeContainerTask(container,task,auth,repositoryConfig,{broker,grant,artifacts}={}) {
   let phase='startup';let receipt;let finalCredential;let lastSequence=0;
   let pollTimer,pendingUpdate,delivery,artifactsRevocation;
+  const poll=repositoryConfig&&typeof container.fetchRunning==='function';
+  const fetch=request=>poll?container.fetchRunning(request):container.containerFetch(request);
   const sendCheckpoint=async()=>{
-    const reply=await container.containerFetch(new Request('http://container/credential-update',{signal:AbortSignal.timeout(5000)}));
+    const reply=await fetch(new Request('http://container/credential-update',{signal:AbortSignal.timeout(5000)}));
     if(reply.status!==200)return;
     const update=await reply.json();
     if(!Number.isSafeInteger(update.sequence)||update.sequence<=lastSequence||typeof update.auth!=='string')return;
@@ -65,19 +112,25 @@ export async function executeContainerTask(container,task,auth,repositoryConfig,
     // Give cold placement time to finish before the port-readiness window.
     await container.startAndWaitForPorts({ports:8080,startOptions:{envVars:{METIS_CREDENTIAL_JSON:auth,...(repositoryConfig?{METIS_REPOSITORY_CONFIG:JSON.stringify(repositoryConfig)}:{})}},cancellationOptions:{instanceGetTimeoutMS:60000,portReadyTimeoutMS:30000}});
     phase='request';
-    if(artifacts)delivery=startArtifactsDelivery(container,artifacts);
+    if(artifacts)delivery=startArtifactsDelivery({containerFetch:fetch},artifacts);
     if(broker)pollTimer=setInterval(()=>{
       if(!pendingUpdate)pendingUpdate=sendCheckpoint().catch(()=>{}).finally(()=>{pendingUpdate=null;});
     },1000);
-    const response=await container.containerFetch(new Request('http://container/execute',{method:'POST',headers:{'content-type':'application/json',...(repositoryConfig&&{'x-metis-keepalive':'1'}),...delivery?.headers},body:JSON.stringify(task),signal:AbortSignal.timeout(repositoryConfig?repositoryRequestTimeoutMs(repositoryConfig,task.executionSlice!=null):120000)}));
-    phase='response';
-    if(response.ok){
-      const value=await response.json();
-      if(broker){
-        receipt=value.receipt;
-        finalCredential=value.credential;
-      }else receipt=value.receipt??value;
-    }else receipt={state:'blocked',reason:await containerHttpFailure(response)};
+    const timeoutMs=repositoryConfig?repositoryRequestTimeoutMs(repositoryConfig,task.executionSlice!=null):120000;
+    let value;
+    if(poll) {
+      value=await pollRepositoryExecution(fetch,task,delivery?.headers,timeoutMs);
+      phase='response';
+    }else {
+      const response=await fetch(new Request('http://container/execute',{method:'POST',headers:{'content-type':'application/json',...delivery?.headers},body:JSON.stringify(task),signal:AbortSignal.timeout(timeoutMs)}));
+      phase='response';
+      if(response.ok)value=await response.json();
+      else receipt={state:'blocked',reason:await containerHttpFailure(response)};
+    }
+    if(value&&broker){
+      receipt=value.receipt;
+      finalCredential=value.credential;
+    }else if(value)receipt=value.receipt??value;
   } catch(error) {receipt={state:'blocked',reason:`container_${phase}_${category(error)}`};}
   finally {
     if(pollTimer)clearInterval(pollTimer);

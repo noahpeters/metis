@@ -23,20 +23,24 @@ test('publisher server exposes no execution route and accepts no second command'
   }finally{clearTimeout(timeout);const exited=new Promise(resolve=>child.once('exit',resolve));child.kill('SIGTERM');await exited;}
 });
 
-test('the real runner emits a JSON keepalive and still allows only one execution',async()=>{
+test('the real runner starts once and returns the same receipt on repeated matching polls',async()=>{
   const child=fork(fileURLToPath(new URL('../runtime/container/server.mjs',import.meta.url)),[],{env:{PATH:process.env.PATH,PORT:'0'},stdio:['ignore','ignore','ignore','ipc']});
   const timeout=setTimeout(()=>child.kill('SIGKILL'),5000);
   try{
     const {port}=await new Promise((resolve,reject)=>{child.once('message',resolve);child.once('error',reject);child.once('exit',()=>reject(Error('Server exited before listening')));});
-    const url=`http://127.0.0.1:${port}/execute`;
-    const request={method:'POST',headers:{'content-type':'application/json','x-metis-keepalive':'1'},
+    const host=`http://127.0.0.1:${port}`;
+    const status=attempt=>fetch(host+'/execution-result',{headers:{'x-metis-attempt':attempt}});
+    assert.equal((await status('fixture')).status,404);
+    const request={method:'POST',headers:{'content-type':'application/json','x-metis-execution-mode':'poll'},
       body:JSON.stringify({taskId:'fixture',instructions:'Verify',repositoryBinding:'test'})};
-    const response=await fetch(url,request);
-    assert.equal(response.status,200);
-    const payload=await response.text();
-    assert.ok(payload.startsWith(' \n'));
-    assert.equal(JSON.parse(payload).receipt.reason,'repository_binding_not_configured');
-    assert.equal((await fetch(url,request)).status,409);
+    const replies=await Promise.all([fetch(host+'/execute',request),fetch(host+'/execute',request)]);
+    assert.deepEqual(replies.map(response=>response.status).sort(),[202,409]);
+    assert.equal((await status('other')).status,404);
+    const result=await status('fixture');
+    assert.equal(result.status,200);
+    const value=await result.json();
+    assert.equal(value.receipt.reason,'repository_binding_not_configured');
+    assert.deepEqual(await (await status('fixture')).json(),value);
   }finally{
     clearTimeout(timeout);
     const exited=new Promise(resolve=>child.once('exit',resolve));
