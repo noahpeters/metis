@@ -43,6 +43,7 @@ const taskRead = (ctx, id) => nativeTasksForIdentity(ctx.email, 'GET', id ? task
 function summarizeTask(row) {
   return {
     id: row.id, title: row.title, phase: row.phase, state: row.state, version: row.version,
+    waitingReason: row.waiting_reason, blocker: row.blocker, retryAt: row.scheduling_retry_at,
     repositoryBinding: row.data.repositoryBinding ?? null, url: taskUrl(row.id),
   };
 }
@@ -52,6 +53,7 @@ function summarizeAttempt(row) {
   const observation = publication?.observation;
   return {
     id: row.id, state: row.state, queuedAt: row.queued_at, startedAt: row.execution_started_at,
+    retryAt: row.retry_at, receiptRetryAt: row.rpc_retry_at, retryCount: row.retry_count,
     threadId: row.thread_id, url: metisOrigin + row.url, error: row.error,
     publication: publication && {
       state: publication.state, reason: publication.reason, retryable: publication.retryable,
@@ -81,7 +83,8 @@ define('list_tasks', 'List recent Métis tasks with IDs, status, versions and li
   async (ctx, args) => mapResponse(await nativeTasksForIdentity(ctx.email, 'GET', tasks, null, ctx.env, args.repository_binding ?? null),
     ({ tasks, limit, bindings }) => ({ tasks: tasks.slice(0, args.limit ?? 25).map(summarizeTask), bindings, searchLimit: limit, hasMore: tasks.length > (args.limit ?? 25) })));
 define('get_task', 'Read a task’s instructions, data, dependencies and attempt summaries. Fetch this before changing an existing task.', task, ['task_id'],
-  async (ctx, { task_id }) => mapResponse(await taskRead(ctx, task_id), ({ task, dependencies, attempts }) => ({
+  async (ctx, { task_id }) => mapResponse(await taskRead(ctx, task_id), ({ task, dependencies, attempts, history }) => ({
+    history,
     task: { ...summarizeTask(task), instructions: task.instructions, data: task.data }, dependencies,
     attempts: attempts.slice(0, 30).map(summarizeAttempt), attemptCount: attempts.length,
   })));
@@ -120,7 +123,7 @@ define('discover_repository_tracking', 'Look up available checks and deployment 
 define('save_repository_registration', 'Register a repository or update its tracking settings. Requires repository administrator access. Use version 0 for new registrations and the observed version for updates.',
   registrations, ['binding', 'repository', 'credentialBinding', 'ref', 'executionTimeoutMs', 'version'],
   (ctx, args) => repositoryAdministration(ctx.email, 'POST', args, ctx.env), externalWrite);
-define('create_task', 'Create a Draft or Ready task. Choose Ready only when explicitly requested and the brief is complete. This action never starts execution. Generate a unique request_id once and reuse it on retry.',
+define('create_task', 'Create a Draft or Ready task. Choose Ready only when explicitly requested and the brief is complete. Ready approves automatic execution when dependencies and capacity permit. Generate a unique request_id once and reuse it on retry.',
   { ...fields, initial_state: choice('draft', 'ready'), request_id: uuid }, ['title', 'instructions', 'initial_state', 'request_id'],
   async (ctx, { request_id, initial_state, data = {}, ...fields }) => mapResponse(
     await nativeTasksForIdentity(ctx.email, 'POST', tasks, { id: request_id, data, ...fields }, ctx.env, null, { initialPhase: initial_state, includeCreationState: true }),
@@ -131,13 +134,13 @@ define('edit_task_draft', 'Replace a draft’s title, instructions and data at i
 define('set_task_dependencies', 'Replace the full dependency list for a draft at its observed version. An empty list clears it.',
   { ...edit, dependencies: { type: 'array', maxItems: 40, items: uuid } }, ['task_id', 'version', 'dependencies'],
   (ctx, args) => changeTask(ctx, args, 'dependencies'), { ...write, destructiveHint: true });
-define('mark_task_ready', 'Mark a draft Ready at its observed version. This freezes the brief and dependencies and does not start execution.',
+define('mark_task_ready', 'Mark a draft Ready at its observed version. This freezes the brief and dependencies and approves automatic execution when dependencies and capacity permit.',
   edit, ['task_id', 'version'], (ctx, args) => changeTask(ctx, args, 'ready'), { ...write, destructiveHint: true });
 define('cancel_unexecuted_task', 'Cancel a task before its first execution at its observed version. Use only when explicitly requested.',
   edit, ['task_id', 'version'], (ctx, args) => changeTask(ctx, args, 'cancel'), { ...write, destructiveHint: true });
-define('unblock_task', 'Clear a Métis task blocker immediately. Use only when a human explicitly asks to unblock the task.', task, ['task_id'],
+define('unblock_task', 'Resolve a persistent blocker and return the task to the automatic queue. Supply the observed version and a stable request_id for safe retries. Authorized automation may use this after resolving the recorded condition.', {...edit,request_id:uuid}, ['task_id'],
   (ctx,args)=>changeTask(ctx,args,'unblock'), write);
-define('start_task_execution', 'Start a Ready task or retry a failed or blocked attempt whose runner has stopped. Use only when explicitly requested. Repository work may submit a review. Generate a unique request_id once per attempt and reuse it on retry.',
+define('start_task_execution', 'Request immediate admission of Ready work. Persistent blockers require Unblock first. Use only when explicitly requested. Repository work may submit a review. Generate a unique request_id once per attempt and reuse it on retry.',
   attempt, ['task_id', 'version', 'request_id'], (ctx, { request_id, ...args }) => changeTask(ctx, { ...args, attempt_id: request_id }, 'start'),
   { ...externalWrite, idempotentHint: true });
 define('rework_submitted_change', 'Start a rework attempt against an updateable submitted review. Use only when explicitly requested. Generate a unique request_id and reuse it on retry.',
