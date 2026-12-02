@@ -44,7 +44,26 @@ test('broker reads only the usable predecessor checkpoint for the same native ta
     assert.equal(other.checkpointAttemptId,undefined);
     await assert.rejects(openStore(other).read('retry-checkpoint'),/repository_store_rejected/);
   }
-  addAttempt(8,1,'completed',true);
+  const recordConflict=sql.prepare(`UPDATE standalone_tasks SET state='blocked',
+    error='Cloud runtime: repository_checkpoint_conflict',result_json=? WHERE id=?`);
+  recordConflict.run(JSON.stringify({containerStopped:false}),id(7));
+  addAttempt(8,1,'running',false);
+  assert.equal((await prepare(8,1)).checkpointAttemptId,id(3));
+
+  recordConflict.run(JSON.stringify({containerStopped:true}),id(7));
+  const fresh=await prepare(8,1);
+  assert.equal(fresh.checkpointAttemptId,undefined);
+  await assert.rejects(openStore(fresh).read('retry-checkpoint'),/repository_store_rejected/);
+  assert.ok(sql.prepare('SELECT value FROM repository_records WHERE key=?').get('execution:'+id(3)));
+
+  sql.prepare("UPDATE standalone_tasks SET state='blocked',result_json=? WHERE id=?")
+    .run(JSON.stringify({containerStopped:true}),id(8));
+  sql.prepare('INSERT INTO repository_records(key,value) VALUES (?,?)')
+    .run('execution:'+id(8),JSON.stringify({state:'blocked',snapshot:{...snapshot,revision:'new-main'},changeSet}));
   addAttempt(9,1,'running',false);
-  assert.equal((await prepare(9,1)).checkpointAttemptId,undefined);
+  assert.equal((await prepare(9,1)).checkpointAttemptId,id(8));
+
+  addAttempt('a',1,'completed',true);
+  addAttempt('b',1,'running',false);
+  assert.equal((await prepare('b',1)).checkpointAttemptId,undefined);
 });

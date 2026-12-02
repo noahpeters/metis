@@ -202,7 +202,10 @@ It prepares the current registered branch head and restores the checkpoint when
 each affected path still matches its recorded starting state. This preserves
 changes on unrelated paths, such as fixes merged after the first attempt. If
 the source branch or a touched path changed, the runner reports a checkpoint
-blocker before starting Codex. A successful restore is recorded as
+blocker before starting Codex. After a touched-path conflict and confirmed
+shutdown, the next manual retry starts at the registered branch head without
+applying earlier checkpoints. The earlier checkpoints remain saved, and a
+later attempt can save a new checkpoint. A successful restore is recorded as
 `result.checkpointRecovery` with the previous attempt ID, restored file count,
 and new base revision. A first attempt, a retry without a saved checkpoint,
 or a review rework uses its normal preparation path. Ambiguous cleanup keeps
