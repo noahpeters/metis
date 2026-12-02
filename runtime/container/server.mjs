@@ -25,6 +25,7 @@ const execute=(task,auth,options)=>{
 };
 // No logs of request bodies, credentials or raw Codex output. Only the private
 // Container DO can route to this port; the runtime Worker has no public route.
+const runnerKeepaliveMs=10_000;
 const server=createServer(async(req,res)=>{
   const send=(body,status=200)=>{res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify(body));};
   if(req.url==='/health')return send({ok:true});
@@ -51,6 +52,7 @@ const server=createServer(async(req,res)=>{
   if(req.method!=='POST'||req.url!==(publisherConfig?'/publish':'/execute'))return send({error:'not found'},404);
   if(used)return send({state:'blocked',reason:'container_already_used'},409);
   let buffer='';
+  let keepalive;
   try {
     for await (const chunk of req){buffer+=chunk;if(Buffer.byteLength(buffer)>1048576)return send({error:'request too large'},413);}
     const task=JSON.parse(buffer);
@@ -63,13 +65,33 @@ const server=createServer(async(req,res)=>{
     if(publisherConfig){used=true;return send(await runPublisherCommand(task,publisherConfig,{artifactsInbox}));}
     if(typeof task.taskId!=='string'||typeof task.instructions!=='string'||!task.instructions.trim()||task.instructions.length>10000)return send({error:'invalid task'},400);
     used=true;
+    const stream=task.repositoryBinding&&req.headers['x-metis-keepalive']==='1';
+    if(stream) {
+      // JSON permits leading whitespace. Send it before and during execution
+      // so an otherwise idle private HTTP response can stay open.
+      res.writeHead(200,{'content-type':'application/json','cache-control':'no-store'});
+      res.write(' \n');
+      keepalive=setInterval(()=>res.write(' \n'),runnerKeepaliveMs);
+      res.once('close',()=>clearInterval(keepalive));
+    }
     const result=task.repositoryBinding?await runRepositoryTask(task,auth,repositoryConfig,{execute,artifactsInbox}):await execute(task,auth);
     const credential=finalCredential??(!invokedCodex&&auth?{sequence:0,auth}:null);
     auth='';
-    res.setHeader('cache-control','no-store');
-    send({receipt:result,credential});
-  }catch {auth='';send({state:'blocked',reason:'runtime_request_error'},500);}
-  finally{artifactsInbox=undefined;}
+    const body={receipt:result,credential};
+    if(stream)res.end(JSON.stringify(body));
+    else {
+      res.setHeader('cache-control','no-store');
+      send(body);
+    }
+  }catch {
+    auth='';
+    const receipt={state:'blocked',reason:'runtime_request_error'};
+    if(res.headersSent)res.end(JSON.stringify({receipt,credential:finalCredential??null}));
+    else send(receipt,500);
+  }finally{
+    if(keepalive)clearInterval(keepalive);
+    artifactsInbox=undefined;
+  }
 });
 // Explicit handlers are required when Node is the container's PID 1.
 const shutdown=()=>{

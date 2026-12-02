@@ -8,9 +8,32 @@ function category(error) {
   if(/timeout|timed out|deadline/i.test(text))return 'timeout';
   if(/permission|unauthorized|forbidden|403/i.test(text))return 'permission';
   if(/image|registry|pull/i.test(text))return 'image';
+  if(/out of memory|\boom\b/i.test(text))return 'memory';
   if(/connect|closed|reset|disconnected|canceled|cancelled/i.test(text))return 'connection';
   return 'unknown';
 }
+async function containerHttpFailure(response) {
+  const fallback=`container_http_${response.status}`;
+  if(response.status!==500||!response.body) {
+    await response.body?.cancel().catch(()=>{});
+    return fallback;
+  }
+  // Read one bounded prefix and report only fixed categories. SDK error
+  // messages and JSON returned by the runtime are never persisted verbatim.
+  const reader=response.body.getReader();
+  try {
+    const {value}=await reader.read();
+    const prefix=new TextDecoder().decode(value?.subarray(0,256));
+    if(prefix.startsWith('Container suddenly disconnected'))return 'container_request_connection';
+    if(prefix.startsWith('Failed to start container:'))return 'container_proxy_startup_'+category(prefix);
+    if(prefix.startsWith('Error proxying request to container:'))return 'container_proxy_'+category(prefix);
+    if(/^\{"state":"blocked","reason":"runtime_request_error"\}/.test(prefix))return 'runtime_request_error';
+  }catch {
+    return 'container_response_connection';
+  }finally{await reader.cancel().catch(()=>{});}
+  return fallback;
+}
+
 export async function stopContainerAndConfirm(container,{delay=ms=>new Promise(resolve=>setTimeout(resolve,ms)),graceMs=2000,forceMs=5000}={}) {
   const wait=async timeout=>{
     for(let elapsed=0;elapsed<=timeout;elapsed+=100){
@@ -46,7 +69,7 @@ export async function executeContainerTask(container,task,auth,repositoryConfig,
     if(broker)pollTimer=setInterval(()=>{
       if(!pendingUpdate)pendingUpdate=sendCheckpoint().catch(()=>{}).finally(()=>{pendingUpdate=null;});
     },1000);
-    const response=await container.containerFetch(new Request('http://container/execute',{method:'POST',headers:{'content-type':'application/json',...delivery?.headers},body:JSON.stringify(task),signal:AbortSignal.timeout(repositoryConfig?repositoryRequestTimeoutMs(repositoryConfig,task.executionSlice!=null):120000)}));
+    const response=await container.containerFetch(new Request('http://container/execute',{method:'POST',headers:{'content-type':'application/json',...(repositoryConfig&&{'x-metis-keepalive':'1'}),...delivery?.headers},body:JSON.stringify(task),signal:AbortSignal.timeout(repositoryConfig?repositoryRequestTimeoutMs(repositoryConfig,task.executionSlice!=null):120000)}));
     phase='response';
     if(response.ok){
       const value=await response.json();
@@ -54,7 +77,7 @@ export async function executeContainerTask(container,task,auth,repositoryConfig,
         receipt=value.receipt;
         finalCredential=value.credential;
       }else receipt=value.receipt??value;
-    }else receipt={state:'blocked',reason:`container_http_${response.status}`};
+    }else receipt={state:'blocked',reason:await containerHttpFailure(response)};
   } catch(error) {receipt={state:'blocked',reason:`container_${phase}_${category(error)}`};}
   finally {
     if(pollTimer)clearInterval(pollTimer);
