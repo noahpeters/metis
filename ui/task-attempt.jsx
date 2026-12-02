@@ -30,12 +30,12 @@ export function AttemptPanel({ attempt, events, latest, busy, post, onRework }) 
           {publication.detail.whyAutomationStopped && <p>{publication.detail.whyAutomationStopped}</p>}
           {publication.detail.requiredAction && <p>{publication.detail.requiredAction}</p>}
         </div>}
-        {publication.state === 'recovering' && <p {...stylex.props(styles.text)}>Automatic evidence recovery</p>}
+        {publication.state === 'recovering' && <p {...stylex.props(styles.text)}>Automatic publication recovery</p>}
         {publicationPending && <p {...stylex.props(styles.text)}>Publication retry {attempt.publication_job_state}</p>}
         <div {...stylex.props(layout.row, layout.wrap, layout.alignCenter, gap.sm)}>
           {hasReview && <a href={reviewUrl} {...stylex.props(styles.link)}>Open submitted change</a>}
-          {hasReview && !publicationPending && <Button isDisabled={busy} onPress={() => post('observe', options())}>Refresh review status</Button>}
-          {publication.state === 'blocked' && publication.retryable !== false && !publicationPending &&
+          {hasReview && latest && !publicationPending && <Button isDisabled={busy} onPress={() => post('observe', options())}>Refresh review status</Button>}
+          {publication.state === 'blocked' && latest && publication.retryable !== false && !publicationPending &&
             <Button isDisabled={busy} onPress={() => post(recoverEvidence ? 'recover-evidence' : 'publish', options())}>{recoverEvidence ? 'Recover review evidence' : 'Retry publication'}</Button>}
           {publication.state === 'published' && repository.canRework && latest &&
             <Button isDisabled={busy} onPress={onRework}>Rework change</Button>}
