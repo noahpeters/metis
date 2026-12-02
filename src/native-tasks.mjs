@@ -1,13 +1,17 @@
 import {codexCapacity,codexCapacityAvailableSQL,FORCE_RUNNER_LIMIT,forceCapacityAvailableSQL} from './codex-capacity.mjs';
-import { latestAttemptSQL as latestSQL, repositoryBindingSQL as bindingSQL, taskBoard, taskStateSQL, dependenciesCompleteSQL, eligibilitySQL } from './native-task-board.mjs';
+import { latestAttemptSQL as latestSQL, repositoryBindingSQL as bindingSQL, taskBoard, taskStateSQL, dependenciesCompleteSQL, eligibilitySQL, legacyUiEvidenceDetail, legacyUiEvidenceSQL, reviewAttentionDetail } from './native-task-board.mjs';
 import { emailAllowed } from './ui/auth.mjs';
 import { executeStandaloneCodex } from './standalone-codex.mjs';
 import {recoveryDelay,recoveryPolicy,planNativeRpcRecovery} from './native-recovery.mjs';
+import {uiEvidenceRequired} from './repository-adapters/ui-evidence.mjs';
 import {safeExecutionProgress} from './repository-adapters/progress.mjs';
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const json = (body,status=200)=>new Response(JSON.stringify(body),{status,headers:{'content-type':'application/json','cache-control':'no-store'}});
 const fail = (message,status=400)=>json({error:{message}},status);
-const attemptsSQL = `SELECT a.*,s.state,s.error,CASE WHEN a.force_immediate=0 THEN s.created_at END AS queued_at,s.execution_started_at,s.updated_at,s.result_json,p.value AS progress_json,p.updated_at AS progress_updated_at,(SELECT j.state FROM repository_publication_jobs j WHERE j.attempt_id=a.id ORDER BY j.created_at DESC,j.rowid DESC LIMIT 1) AS publication_job_state FROM native_task_attempts a JOIN standalone_tasks s ON s.id=a.id LEFT JOIN repository_records p ON p.key='progress:'||a.id`;
+const attemptsSQL = `SELECT a.*,s.state,s.error,CASE WHEN a.force_immediate=0 THEN s.created_at END AS queued_at,s.execution_started_at,s.updated_at,s.result_json,p.value AS progress_json,CASE WHEN json_extract(s.result_json,'$.repository.publication.reason')='${uiEvidenceRequired}'
+  AND json_extract(s.result_json,'$.repository.publication.detail') IS NULL THEN
+    ${legacyUiEvidenceSQL}
+  END AS evidence_record_json,p.updated_at AS progress_updated_at,(SELECT j.state FROM repository_publication_jobs j WHERE j.attempt_id=a.id ORDER BY j.created_at DESC,j.rowid DESC LIMIT 1) AS publication_job_state,(SELECT j.retry_at FROM repository_publication_jobs j WHERE j.attempt_id=a.id AND j.state IN ('queued','running')) AS publication_retry_at FROM native_task_attempts a JOIN standalone_tasks s ON s.id=a.id LEFT JOIN repository_records p ON p.key='progress:'||a.id`;
 const tasksSQL = `SELECT t.*,s.state AS execution_state,s.error,json_object('containerStopped',json_extract(s.result_json,'$.containerStopped'),'runnerRetired',json_extract(s.result_json,'$.runnerRetired'),'blockers',json_extract(s.result_json,'$.blockers'),'credentialCheckin',json_extract(s.result_json,'$.credentialCheckin')) AS blocker_evidence_json,s.id AS attempt_id,${taskStateSQL} AS effective_state,${eligibilitySQL} AS waiting_reason FROM native_tasks t LEFT JOIN standalone_tasks s ON s.id=${latestSQL}`;
 const bindingPattern = /^[a-z][a-z0-9_-]{0,63}$/;
 const taskLimit = 200;
@@ -17,8 +21,11 @@ function taskView(row) {
   return {...task,data:JSON.parse(data_json),state:effective_state,blocker:task.scheduling_blocker_json?JSON.parse(task.scheduling_blocker_json):['blocked','failed'].includes(effective_state)?{reason:task.error,attempt_id:task.attempt_id,evidence:JSON.parse(blocker_evidence_json),required_intervention:'Inspect evidence, resolve the condition, then Unblock. Runner retirement is required before dispatch.'}:null};
 }
 function attemptView(row) {
-  const {result_json,progress_json,progress_updated_at,repository_authority_json,...attempt}=row;
+  const {result_json,progress_json,progress_updated_at,evidence_record_json,repository_authority_json,...attempt}=row;
   const result=result_json?JSON.parse(result_json):null;
+  const publication=result?.repository?.publication;
+  if(publication?.reason===uiEvidenceRequired&&!publication.detail)publication.detail=legacyUiEvidenceDetail(row.id,evidence_record_json?JSON.parse(evidence_record_json):null);
+  if(publication?.observation&&!publication.detail)publication.detail=reviewAttentionDetail(publication.observation,row.id);
   let progress=null;try{progress=safeExecutionProgress(JSON.parse(progress_json));}catch{}
   const observed_progress=progress?{...progress,updated_at:progress_updated_at,running:row.state==='running'}:null;
   return {...attempt,result,observed_progress,thread_id:result?.threadId??observed_progress?.threadId??null,url:`/tasks/${row.task_id}/attempts/${row.id}`};
@@ -140,14 +147,47 @@ export async function nativeTasksForIdentity(email,method,path,body,env,reposito
     const result=await env.DB.prepare(`UPDATE native_tasks SET phase=?,version=version+1,updated_at=unixepoch() WHERE id=? AND version=? AND phase IN ('draft','ready') AND NOT EXISTS (SELECT 1 FROM native_task_attempts WHERE task_id=?)`).bind(action==='ready'?'ready':'cancelled',id,body.version,id).run();
     return result.meta.changes?json({id}):fail('Only unexecuted tasks can change readiness',409);
   }
-  if(action==='publish'||action==='observe') {
-    if(!uuid.test(body.attempt_id??'')||!uuid.test(body.publication_id??''))return fail('Attempt and publication UUIDs are required');
-    const run=await env.DB.prepare("SELECT s.result_json FROM native_task_attempts a JOIN standalone_tasks s ON s.id=a.id WHERE a.id=? AND a.task_id=? AND s.state='completed'").bind(body.attempt_id,id).first();
-    const repository=run?JSON.parse(run.result_json??'null')?.repository:null;
-    if(!repository||(action==='publish'&&repository.publication.retryable===false)||(action==='publish'?repository.publication.state!=='blocked':repository.publication.state!=='published'))return fail('No blocked repository publication to retry',409);
-    const inserted=await env.DB.prepare("INSERT OR IGNORE INTO repository_publication_jobs(id,attempt_id,mode) VALUES(?,?,?)").bind(body.publication_id,body.attempt_id,action).run();
-    if(!inserted.meta.changes)return fail('Publication is already queued or running',409);
-    await env.DISPATCH_QUEUE.send({type:'native_repository_publish',taskId:body.publication_id}).catch(()=>{});return json({id,publication_id:body.publication_id},202);
+  if(['publish','observe','recover-evidence','reconcile-review'].includes(action)) {
+    const {attempt_id:attemptId,publication_id:publicationId,review_number:reviewNumber}=body;
+    if(!uuid.test(attemptId??'')||!uuid.test(publicationId??''))return fail('Attempt and publication UUIDs are required');
+    const reconcile=action==='reconcile-review';
+    const observe=action==='observe';
+    const mode=reconcile?'reconcile':observe?'observe':'publish';
+    if(reconcile&&(!Number.isSafeInteger(reviewNumber)||reviewNumber<1))return fail('A GitHub pull request number is required');
+    const previous=await env.DB.prepare(`SELECT j.attempt_id,j.mode,
+      (SELECT json_extract(evidence_json,'$.review_number') FROM native_task_history
+        WHERE attempt_id=j.attempt_id AND kind='review_reconciliation_requested' AND json_extract(evidence_json,'$.publication_id')=j.id) AS review_number
+      FROM repository_publication_jobs j WHERE j.id=?`).bind(publicationId).first();
+    if(previous)return previous.attempt_id===attemptId&&previous.mode===mode&&(!reconcile||previous.review_number===reviewNumber)
+      && await env.DB.prepare('SELECT 1 FROM native_task_attempts WHERE id=? AND task_id=?').bind(attemptId,id).first()
+      ?json({id,publication_id:publicationId},202):fail('Publication request conflict',409);
+    if(body.version!==undefined&&body.version!==task.version)return fail('Task changed',409);
+    const run=await env.DB.prepare(`SELECT s.result_json,json_extract(r.value,'$.intent.snapshot.source.adapter') AS adapter
+      FROM native_tasks t JOIN standalone_tasks s ON s.id=${latestSQL}
+      LEFT JOIN repository_records r ON r.key='execution:'||s.id
+      WHERE s.id=? AND t.id=? AND s.state='completed' AND json_extract(s.result_json,'$.containerStopped')=1`).bind(attemptId,id).first();
+    const publication=run?JSON.parse(run.result_json)?.repository?.publication:null;
+    if(!publication||(observe?publication.state!=='published':!['blocked','recovering'].includes(publication.state)||publication.retryable===false))
+      return fail('No eligible repository publication for this action',409);
+    if(action==='recover-evidence'&&publication.reason!==uiEvidenceRequired)return fail('No missing UI review evidence to recover',409);
+    if(reconcile&&(run.adapter!=='github'||publication.state!=='blocked'))return fail('Reconciliation requires a saved GitHub change and blocked publication',409);
+    const insert=env.DB.prepare(`INSERT OR IGNORE INTO repository_publication_jobs(id,attempt_id,mode)
+      SELECT ?,?,? FROM native_tasks t JOIN standalone_tasks s ON s.id=${latestSQL}
+      WHERE t.id=? AND t.version=? AND s.id=? AND s.state='completed' AND s.result_json=?`)
+      .bind(publicationId,attemptId,mode,id,task.version,attemptId,run.result_json);
+    const [inserted]=await env.DB.batch([insert,...(reconcile?[
+      env.DB.prepare(`INSERT INTO native_task_history(task_id,attempt_id,kind,actor,evidence_json)
+        SELECT ?,?,'review_reconciliation_requested',?,json_object('publication_id',?,'review_number',?) WHERE changes()=1`)
+        .bind(id,attemptId,email,publicationId,reviewNumber),
+    ]:[])]);
+    if(!inserted.meta.changes){
+      const replay=await env.DB.prepare(`SELECT 1 FROM repository_publication_jobs j WHERE j.id=? AND j.attempt_id=? AND j.mode=?
+        AND (? IS NULL OR EXISTS (SELECT 1 FROM native_task_history h WHERE h.attempt_id=j.attempt_id AND h.kind='review_reconciliation_requested'
+          AND json_extract(h.evidence_json,'$.publication_id')=j.id AND json_extract(h.evidence_json,'$.review_number')=?))`).bind(publicationId,attemptId,mode,reviewNumber??null,reviewNumber??null).first();
+      return replay?json({id,publication_id:publicationId},202):fail('Publication is already queued or running, or the task changed',409);
+    }
+    await env.DISPATCH_QUEUE.send({type:'native_repository_publish',taskId:publicationId}).catch(()=>{});
+    return json({id,publication_id:publicationId},202);
   }
   if(action==='rework') {
     const last=await env.DB.prepare("SELECT s.result_json FROM native_task_attempts a JOIN standalone_tasks s ON s.id=a.id WHERE a.task_id=? ORDER BY a.created_at DESC,a.rowid DESC LIMIT 1").bind(id).first();

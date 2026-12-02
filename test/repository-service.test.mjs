@@ -44,6 +44,19 @@ test('only change package operations reach the publisher and source credentials 
  for(const operation of ['merge','approve','deploy','push'])assert.equal((await f.request('commands',{method:'POST',body:JSON.stringify({operation})},{publish})).status,403);assert.equal(count,1);
 });
 test('provider read authentication never falls back to an enrolled write credential',async t=>{const f=fixture(t);await assert.rejects(providerAuthorization(f.env,{...f.config,readToken:undefined},false));const artifacts={source:{adapter:'artifacts'},authorization:'write-only'};await assert.rejects(providerAuthorization(f.env,artifacts,false));await assert.rejects(providerAuthorization(f.env,{...artifacts,readAuthorization:'read-only'},false));await assert.rejects(providerAuthorization(f.env,artifacts,true));});
+test('review reconciliation requires an operator-issued capability scoped to one GitHub review',async t=>{
+ const f=fixture(t),body=JSON.stringify({operation:'reconcile',reviewNumber:999,intent:{}});
+ let forwarded;
+ const publish=async command=>{forwarded=command;return {ok:true,value:{review:{id:'148'}}};};
+ assert.equal((await f.request('commands',{method:'POST',body},{publish})).status,403);
+ assert.equal(forwarded,undefined);
+ const config=await prepareRepositoryExecution(f.env,'example',{...claims,repositoryOperation:'reconcile',reviewNumber:148});
+ const request=new Request(config.broker.origin,{method:'POST',headers:{authorization:'Bearer '+config.broker.token},body});
+ assert.equal((await repositoryServiceFetch(request,f.env,{publish})).status,200);
+ assert.equal(forwarded.claims.reviewNumber,148);
+ assert.equal(forwarded.claims.executionId,claims.executionId);
+});
+
 test('GitHub App tokens are minted for one repository with separate read and publishing permissions',async t=>{
  const {generateKeyPairSync}=await import('node:crypto'),f=fixture(t),{privateKey}=generateKeyPairSync('rsa',{modulusLength:2048,privateKeyEncoding:{format:'pem',type:'pkcs8'},publicKeyEncoding:{format:'pem',type:'spki'}});Object.assign(f.env,{GITHUB_APP_ID:'123',GITHUB_APP_INSTALLATION_ID:'456',GITHUB_APP_PRIVATE_KEY:privateKey});const seen=[];
  const fetchImpl=async(url,options)=>{assert.equal(url,'https://api.github.com/app/installations/456/access_tokens');assert.match(options.headers.authorization,/^Bearer ey/);assert.equal(options.redirect,'manual');seen.push(JSON.parse(options.body));return Response.json({token:'fresh-scoped-installation-token'});};

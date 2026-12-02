@@ -58,7 +58,11 @@ Tasks without that field retain the standalone execution behavior.
 
 - **Ready** shows approved tasks awaiting eligibility and transient retry waits. Cards show the waiting reason.
 - **In progress** shows queued and running attempts.
-- **Needs human attention** shows blocked or failed attempts and explicit review, publication, check, or deployment problems.
+- **Needs human attention** shows blocked or failed attempts and unresolved
+  review, publication, check, or deployment problems. Recoverable evidence
+  collection stays **In progress** while the execution receipt remains
+  completed. The attempt detail includes the last evidence stage and the
+  operator action when a prerequisite needs intervention.
 - **Completed** shows published PRs and diffs awaiting review or deployment. Drafts, cancelled tasks, and completed runs with no submitted change stay in Tasks history.
 
 Cards and task rows open the same task drawer. Métis refreshes published reviews

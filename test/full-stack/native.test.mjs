@@ -301,6 +301,27 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   await card.waitFor({state:"hidden",timeout:10000});
   assert.equal(diagnostics.filter((line) => line.startsWith("[pageerror]")).length, 0);
 
+  const missingEvidence = {state:'recovering',reason:'review_ui_evidence_required',detail:{
+    message:'The completed change needs a valid before/after UI comparison.',
+    evidence:{attemptId,stage:'after',code:'ui_capture_failed'},
+  }};
+  const setPublication = value => db.prepare(`UPDATE standalone_tasks
+    SET result_json=json_set(result_json,'$.repository.publication',json(?)) WHERE id=?`)
+    .bind(JSON.stringify(value),attemptId).run();
+  await setPublication(missingEvidence);
+  const recoveringCard = page.getByRole('region',{name:'In progress',exact:true}).getByRole('link',{name:/Prepare task context/});
+  await recoveringCard.getByText('Automatic review publication recovery',{exact:true}).waitFor();
+  await setPublication({...missingEvidence,state:'blocked',detail:{
+    ...missingEvidence.detail,
+    whyAutomationStopped:'The repository has no usable trusted capture command.',
+    requiredAction:'Configure the trusted review capture command, then request evidence recovery.',
+  }});
+  const attentionCard = page.getByRole('region',{name:'Needs human attention',exact:true}).getByRole('link',{name:/Prepare task context/});
+  await attentionCard.getByText(/Configure the trusted review capture command/).waitFor();
+  await page.goto(`https://localhost/tasks/${parentId}/attempts/${attemptId}`);
+  await page.getByText('The repository has no usable trusted capture command.',{exact:true}).waitFor();
+  await page.getByRole('button',{name:'Recover review evidence',exact:true}).waitFor();
+
   const continuationTask=crypto.randomUUID(),run=crypto.randomUUID(),email="tester@from-trees.com";
   const created=await mcp.nativeTasks(email,"POST","/api/tasks",{
     id:continuationTask,title:"Workflow continuation",instructions:"Exercise two repository slices.",

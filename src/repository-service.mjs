@@ -111,7 +111,7 @@ export async function prepareRepositoryExecution(env,binding,task){
   const origin=new URL(env.REPOSITORY_PUBLIC_ORIGIN);requireValue(origin.protocol==='https:'&&origin.origin===env.REPOSITORY_PUBLIC_ORIGIN);
   const checkpointAttemptId=task.executionSlice===0&&!task.executionId&&!task.reworkReason&&!config.readOnlyDiagnostic
     ?await priorCheckpointAttempt(env.DB,task):null;
-  const token=await issueRepositoryCapability(env,{binding,taskId:task.taskId,logicalTaskId:task.logicalTaskId,executionId:task.executionId??task.taskId,source:config.source,repositoryAuthority:task.repositoryAuthority,...(checkpointAttemptId?{checkpointAttemptId}:{})});const prefix=origin.origin+'/v1/repositories/'+binding;
+  const token=await issueRepositoryCapability(env,{binding,taskId:task.taskId,logicalTaskId:task.logicalTaskId,executionId:task.executionId??task.taskId,source:config.source,repositoryAuthority:task.repositoryAuthority,...(task.repositoryOperation==='reconcile'?{reviewNumber:task.reviewNumber}:{}),...(checkpointAttemptId?{checkpointAttemptId}:{})});const prefix=origin.origin+'/v1/repositories/'+binding;
   const artifacts=config.source.adapter==='artifacts';
   const npmRegistry=config.readOnlyDiagnostic!==true&&(
     (binding==='metis'&&!artifacts&&config.source.repository==='noahpeters/metis')||
@@ -231,8 +231,8 @@ export async function providerAuthorization(env,config,write=false,fetchImpl=fet
   return githubAuthorization(env,config,permissions,write?config.token:config.readToken,fetchImpl);
 }
 
-export async function providerObservationAuthorization(env,config,fetchImpl=fetch){
-  const permissions={pull_requests:'read'};
+export async function providerObservationAuthorization(env,config,fetchImpl=fetch,readSource=false){
+  const permissions={pull_requests:'read',...(readSource?{contents:'read'}:{})};
   if(config.requiredDeploymentWorkflows?.length)permissions.actions='read';
   if(config.requiredChecks?.length)Object.assign(permissions,{checks:'read',statuses:'read'});
   return githubAuthorization(env,config,permissions,config.token??config.readToken,fetchImpl);
@@ -307,9 +307,10 @@ export async function repositoryServiceFetch(request,env,{fetchImpl=fetch,publis
       if(body.action==='lock')body.leaseSeconds=repositoryLeaseSeconds(config);
       const value=await storeCall(env,config,body);if(body.action==='read'&&body.key.startsWith('publication:'))requireValue(!value||(value.intent?.taskId??value.receipt?.taskId)===claims.logicalTaskId);return json(value);
     }
-    const body=await boundedJSON(request);requireValue(['publish','update','readChange','observe'].includes(body.operation));
-    requireValue(config.readOnlyDiagnostic!==true||!['publish','update'].includes(body.operation));
-    if(['publish','update'].includes(body.operation))await requireGrantedContent(env,objectScope(claims),body.intent);
+    const body=await boundedJSON(request);requireValue(['publish','update','reconcile','readChange','observe'].includes(body.operation));
+    requireValue(config.readOnlyDiagnostic!==true||!['publish','update','reconcile'].includes(body.operation));
+    if(body.operation==='reconcile')requireValue(Number.isSafeInteger(claims.reviewNumber)&&claims.reviewNumber>0&&config.source.adapter==='github');
+    if(['publish','update','reconcile'].includes(body.operation))await requireGrantedContent(env,objectScope(claims),body.intent);
     const value=await publish({claims,operation:body.operation,intent:body.intent,publication:body.publication});if(value.ok)await grantReturnedContent(env,objectScope(claims),value.value);return json(value);
   }catch{return json({error:'repository_service_rejected'},403);}
 }

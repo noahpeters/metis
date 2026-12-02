@@ -77,6 +77,9 @@ export function TaskBoard({ onOpenTask }) {
                 <strong>#{card.number} {card.title}</strong>
                 <span {...stylex.props(styles.binding)}>{card.repositoryBinding || 'Standalone'}</span>
                 <span>{card.state}{card.waiting_reason ? ' · Waiting: '+card.waiting_reason.replaceAll('_',' ') : ''}</span>
+                {card.publication?.state === 'recovering' && <span>Automatic review publication recovery</span>}
+                {card.publication?.detail?.requiredAction &&
+                  <span>{card.publication.detail.message} {card.publication.detail.requiredAction}</span>}
                 {card.blocker && <span>{card.blocker.reason}. {card.blocker.required_intervention}</span>}
               </a>
               {['blocked','failed'].includes(card.state) && <Button onPress={()=>unblock(card)}>Unblock</Button>}

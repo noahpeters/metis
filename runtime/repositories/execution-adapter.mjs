@@ -12,5 +12,5 @@ export function createExecutionAdapter(config,store,{fetchImpl=fetch,artifactsIn
     const response=await fetchImpl(broker.origin,{method:'POST',redirect:'error',headers:{authorization:'Bearer '+broker.token,'content-type':'application/json'},body:JSON.stringify({operation,...payload}),signal:AbortSignal.timeout(390000)});
     check(response.ok,'repository_publisher_rejected');const result=await response.json();check(result.ok,result.reason??'repository_publisher_blocked');return result.value;
   };
-  return {...local,publish:({intent})=>call('publish',{intent}),update:({intent})=>call('update',{intent}),readChange:({publication})=>call('readChange',{publication}),observe:({publication})=>call('observe',{publication})};
+  return {...local,publish:({intent})=>call('publish',{intent}),update:({intent})=>call('update',{intent}),reconcile:({intent})=>call('reconcile',{intent}),readChange:({publication})=>call('readChange',{publication}),observe:({publication})=>call('observe',{publication})};
 }

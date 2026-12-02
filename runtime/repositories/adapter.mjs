@@ -5,7 +5,7 @@ import {validateSource,validateSnapshot,validateChangeSet,defineRepositoryAdapte
 import {GitRepository} from './git.mjs';
 import {GitHubReviews,ArtifactsReviews} from './providers.mjs';
 import {check,AdapterError} from './store.mjs';
-import {cabinitronRepository} from './cabinitron-review.mjs';
+import {requiresUiEvidence,uiEvidenceRequired} from '../../src/repository-adapters/ui-evidence.mjs';
 const originsFor=provider=>[provider.origin];
 export function createRepositoryAdapter({source,remote,store,authorization,retainedRoot,refreshAuthorization,provider,mediaPublisher,mediaOrigins=[],allowPublicMediaBranch=false,allowFileRemote=false,localBaseline=false}) {
   validateSource(source);check(['github','artifacts'].includes(source.adapter),'unsupported_repository_adapter');
@@ -22,10 +22,7 @@ export function createRepositoryAdapter({source,remote,store,authorization,retai
   };
   const publish=async supplied=>{
     const intent=await publicationIntent({...supplied,...supplied.review},origins);check(intent.idempotencyKey===supplied.idempotencyKey,'publication_intent_changed');bound(intent.snapshot);
-    if(source.adapter==='artifacts'&&source.repository===cabinitronRepository) {
-      const changesUi=intent.changeSet.changes.some(c=>/^(app|public|ui-assets)\/|\.(css|html|tsx|jsx)$/.test(c.path));
-      check(!changesUi||intent.review.comparisons.length>0,'review_ui_evidence_required');
-    }
+    check(!requiresUiEvidence(source,intent.changeSet)||intent.review.comparisons.length>0,uiEvidenceRequired);
     if(intent.operation==='update')check(provider.supportsUpdate,'artifacts_atomic_review_update_unavailable');
     return store.lock(intent.changeId,async()=>{
       const key='publication:'+intent.idempotencyKey;let operation=await store.read(key);
@@ -67,6 +64,33 @@ export function createRepositoryAdapter({source,remote,store,authorization,retai
       } catch(error){operation.phase='blocked';operation.reason=error instanceof AdapterError?error.code:'repository_operation_failed';await store.save(key,operation);throw new AdapterError(operation.reason);}
     });
   };
+  async function reconcile({intent,reviewNumber}){
+    check(source.adapter==='github'&&intent.operation==='create'&&Number.isSafeInteger(reviewNumber)&&reviewNumber>0,'review_reconciliation_not_supported');
+    bound(intent.snapshot);
+    return store.lock(intent.changeId,async()=>{
+      const key='publication:'+intent.idempotencyKey;
+      const operation=await store.read(key);
+      const latest=await store.read('change:'+intent.changeId);
+      if(operation?.receipt){
+        check(operation.receipt.review.id===String(reviewNumber)&&(!latest||latest.idempotencyKey===intent.idempotencyKey),'change_revision_moved');
+        await store.save('change:'+intent.changeId,operation.receipt);
+        return validatePublication(operation.receipt,intent,origins);
+      }
+      check(!operation&&!latest,'review_reconciliation_conflict');
+      const row=await provider.read(String(reviewNumber));
+      const review=provider.normalized(row);
+      provider.verify(row,review.revision,source.ref);
+      check(review.state==='integrated'&&row.merge_commit_sha,'review_reconciliation_requires_merge');
+      check(await git.matchesReview(intent,review.revision,reviewNumber),'review_reconciliation_tree_mismatch');
+      const receipt=validatePublication({version:1,taskId:intent.taskId,attemptId:intent.attemptId,changeId:intent.changeId,
+        operation:intent.operation,parentIdempotencyKey:null,adapter:source.adapter,repository:source.repository,targetRef:source.ref,
+        baseRevision:intent.snapshot.revision,changeSetDigest:intent.changeSetDigest,idempotencyKey:intent.idempotencyKey,
+        review:{id:review.id,url:review.url,revision:review.revision}},intent,origins);
+      await store.save(key,{intent,receipt,phase:'published'});
+      await store.save('change:'+intent.changeId,receipt);
+      return receipt;
+    });
+  }
   const adapter=defineRepositoryAdapter({id:source.adapter,version:'git-v1',
     async resolve({source:requested}){check(requested.adapter===source.adapter&&requested.repository===source.repository&&requested.ref===source.ref,'repository_not_configured');if(provider.assertRepository)await provider.assertRepository();return git.snapshot(await git.head());},
     async prepare({snapshot,workspaceHandle}){bound(snapshot);return git.prepare(snapshot,workspaceHandle,{localBaseline});},
@@ -97,7 +121,7 @@ export function createRepositoryAdapter({source,remote,store,authorization,retai
     },
     update:({intent})=>{check(intent.operation==='update','update_intent_required');return publish(intent);},
     async observe({publication}){check(publication.adapter===source.adapter&&publication.repository===source.repository,'repository_not_configured');return validateObservation(await provider.observe(publication),publication);},
-  });return adapter;
+  });return {...adapter,reconcile};
 }
 export const createGitHubAdapter=config=>{if(!config.allowFileRemote){const remote=new URL(config.remote);check(remote.origin==='https://github.com'&&[('/'+config.source.repository),('/'+config.source.repository+'.git')].includes(remote.pathname),'github_remote_does_not_match_binding');}return createRepositoryAdapter({...config,provider:new GitHubReviews({...config,repository:config.source.repository})});};
 export const createArtifactsAdapter=config=>createRepositoryAdapter({...config,provider:new ArtifactsReviews(config)});
