@@ -24,6 +24,7 @@ test("local auth is explicit and cannot be enabled in a deployed environment", a
 test("UI keeps native task and repository routes and retires the GitHub scheduler", () => {
   for (const route of ["/api/status", "/api/tasks", "/api/repository-registrations", "/api/task-repositories"])
     assert.equal(allowedApiRequest("GET", route), true);
+  assert.equal(allowedApiRequest("POST", "/api/tasks/12345678-1234-1234-1234-123456789012/unblock"), true);
   for (const route of ["/api/pacing", "/api/stream", "/api/repositories", "/api/repositories/revalidate",
     "/api/issues/reset-ready", "/api/issues/force-complete", "/api/pacing/nudge", "/api/capacity/reenergize"])
     for (const method of ["GET", "POST"]) assert.equal(allowedApiRequest(method, route), false);

@@ -1,3 +1,4 @@
+import { reconcileNativeTasks } from './native-scheduler.mjs';
 import { scheduleBoardObservations } from './native-task-board.mjs';
 import { executeNativeAttempt, flushNativeOutbox } from './native-tasks.mjs';
 import { executeRepositoryPublication, flushRepositoryPublications } from './repository-publication.mjs';
@@ -45,6 +46,7 @@ export default {
   },
   async scheduled(_controller, env) {
     const outboxes = [
+      ['Native scheduling', reconcileNativeTasks],
       ['Native task', flushNativeOutbox],
       ['Repository observation scheduling', scheduleBoardObservations],
       ['Repository publication', flushRepositoryPublications],

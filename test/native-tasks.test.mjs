@@ -1,3 +1,4 @@
+import {reconcileNativeTasks} from '../src/native-scheduler.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
@@ -8,8 +9,9 @@ import {chatgptMcp} from '../src/chatgpt-mcp.mjs';
 import {proxyApi} from '../src/ui/api.mjs';
 function fixture(t){
   const sql=new DatabaseSync(':memory:');t.after(()=>sql.close());
-  for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql','0027_repository_registrations.sql'])sql.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
-  const DB={prepare(query){let args=[];return {bind(...v){args=v;return this;},async first(){return sql.prepare(query).get(...args)??null;},async all(){return {results:sql.prepare(query).all(...args)};},async run(){return {meta:{changes:Number(sql.prepare(query).run(...args).changes)}};},async batchResult(){return query.startsWith('SELECT') ? this.all() : this.run();}};},async batch(statements){sql.exec('BEGIN');try{const out=[];for(const s of statements)out.push(await s.batchResult());sql.exec('COMMIT');return out;}catch(e){sql.exec('ROLLBACK');throw e;}}};
+  for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql','0027_repository_registrations.sql','0028_native_scheduling.sql'])sql.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
+  let batches=Promise.resolve();
+  const DB={prepare(query){let args=[];return {bind(...v){args=v;return this;},async first(){return sql.prepare(query).get(...args)??null;},async all(){return {results:sql.prepare(query).all(...args)};},async run(){return {meta:{changes:Number(sql.prepare(query).run(...args).changes)}};},async batchResult(){return query.startsWith('SELECT') ? this.all() : this.run();}};},async batch(statements){const result=batches.then(async()=>{sql.exec('BEGIN');try{const out=[];for(const s of statements)out.push(await s.batchResult());sql.exec('COMMIT');return out;}catch(e){sql.exec('ROLLBACK');throw e;}});batches=result.catch(()=>{});return result;}};
   const env={DB,STANDALONE_CODEX_ENABLED:'true',CODEX_RUNTIME:{async execute(task){return {state:'completed',result:{operation:'codex_exec',taskId:task.taskId,billingMode:'included_subscription',exitCode:0,turnCompleted:true,threadId:'real-thread-test',commandCount:2,containerStopped:true}};}},DISPATCH_QUEUE:{sent:[],async send(body){this.sent.push(body);}}};
   const request=(method,path='',body,email='tester@from-trees.com')=>nativeTasksForIdentity(email,method,'/api/tasks'+path,body,env);
   async function create(title='Task'){const id=crypto.randomUUID();assert.equal((await request('POST','',{id,title,instructions:'Write and execute code',data:{project:'example'}})).status,201);return id;}
@@ -66,11 +68,11 @@ test('attempt IDs cannot attach another standalone execution; queue outbox recov
   const run=crypto.randomUUID();assert.equal((await f.action(id,'start',{attempt_id:run})).status,202);assert.equal((await f.get(id)).task.state,'queued');
   f.env.DISPATCH_QUEUE.send=send;await flushNativeOutbox(f.env);assert.equal(f.env.DISPATCH_QUEUE.sent[0].taskId,run);
 });
-test('ambiguous native runtime fails closed and keeps the execution slot reserved',async t=>{
+test('ambiguous native runtime retries the same identity and keeps the execution slot reserved',async t=>{
   const f=fixture(t),a=await f.create(),b=await f.create();await f.action(a,'ready');await f.action(b,'ready');
   f.env.CODEX_RUNTIME.execute=async()=>{throw Error('transport interrupted');};await f.action(a,'start',{attempt_id:crypto.randomUUID()});let retries=0;
-  await worker.queue({messages:[{body:f.env.DISPATCH_QUEUE.sent[0],attempts:4,ack(){assert.fail('must retry to DLQ');},retry(){retries++;}}]},f.env);
-  assert.equal(retries,1);assert.equal((await f.get(a)).task.state,'blocked');assert.equal((await f.action(b,'start',{attempt_id:crypto.randomUUID()})).status,409);
+  await worker.queue({messages:[{body:f.env.DISPATCH_QUEUE.sent[0],attempts:4,ack(){},retry(){retries++;}}]},f.env);
+  assert.equal(retries,0);assert.equal((await f.get(a)).task.state,'retry_wait');assert.equal((await f.action(b,'start',{attempt_id:crypto.randomUUID()})).status,409);
 });
 test('three-slot admission counts an ambiguous shutdown as one slot and preserves history',async t=>{
   const f=fixture(t);f.env.NATIVE_CODEX_CAPACITY='3';
@@ -114,6 +116,8 @@ test('safe explicit retry retains separate attempts; stale starts cannot create 
   await worker.queue({messages:[{body:f.env.DISPATCH_QUEUE.sent[0],attempts:1,ack(){},retry(){assert.fail('unexpected retry');}}]},f.env);
   assert.equal((await f.request('POST',`/${id}/start`,{version:oldVersion,attempt_id:run})).status,202);
   assert.equal((await f.request('POST',`/${id}/start`,{version:oldVersion,attempt_id:crypto.randomUUID()})).status,409);
+  assert.equal((await f.action(id,'start',{attempt_id:crypto.randomUUID()})).status,409);
+  assert.equal((await f.action(id,'unblock',{request_id:crypto.randomUUID()})).status,202);
   assert.equal((await f.action(id,'start',{attempt_id:crypto.randomUUID()})).status,202);
   assert.equal((await f.get(id)).attempts.length,2);
 });
@@ -143,7 +147,7 @@ test('interrupted execution identity and safe progress survive Queue processing,
   const attempt=crypto.randomUUID();await f.action(id,'start',{attempt_id:attempt});let acked=false;
   await worker.queue({messages:[{body:f.env.DISPATCH_QUEUE.sent[0],attempts:1,ack(){acked=true;},retry(){assert.fail('Do not replay interrupted Codex');}}]},f.env);
   assert.equal(runs,1);assert.equal(acked,true);
-  const record=await f.get(id);assert.equal(record.task.state,'blocked');assert.equal(record.attempts[0].thread_id,progress.threadId);assert.deepEqual(record.attempts[0].result,progress);assert.equal(record.attempts[0].error,'Cloud runtime: execution_timeout');
+  const record=await f.get(id);assert.equal(record.task.state,'retry_wait');assert.equal(record.attempts[0].thread_id,progress.threadId);assert.deepEqual(record.attempts[0].result,progress);assert.equal(record.attempts[0].error,'Cloud runtime: execution_timeout');
   const stored=f.sql.prepare('SELECT state,result_json FROM standalone_tasks WHERE id=?').get(attempt);assert.equal(stored.state,'blocked');assert.deepEqual(JSON.parse(stored.result_json),progress);
 });
 
@@ -270,7 +274,7 @@ test('ChatGPT MCP exposes the operator workflows and keeps Ready separate from e
   assert.equal((await (await rpc('initialize',{protocolVersion:'2025-06-18'})).json()).result.protocolVersion,'2025-06-18');
   assert.equal((await (await rpc('server/discover')).json()).result.supportedVersions[0],'2026-07-28');
   const {result:{tools}}=await (await rpc('tools/list')).json();
-  assert.equal(tools.length,18);
+  assert.equal(tools.length,19);
   assert.equal(tools.find(tool=>tool.name==='get_execution_attempt').annotations.readOnlyHint,true);
   assert.equal(tools.find(tool=>tool.name==='start_task_execution').annotations.destructiveHint,true);
   assert.equal((await call('get_status')).result.structuredContent.status,'operational');
@@ -370,8 +374,192 @@ test('queue hands repository attempts to one durable Workflow and continues on t
   await runRepositoryExecution(f.env,attempt,step);
   assert.deepEqual(slices,[0,1]);
   const record=await f.get(id);
-  assert.equal(record.task.state,'failed');
+  assert.equal(record.task.state,'retry_wait');
   assert.equal(record.attempts.length,1);
   assert.equal(record.attempts[0].error,'Cloud runtime: execution_timeout');
-  assert.equal((await f.action(id,'start',{attempt_id:crypto.randomUUID()})).status,202);
+  assert.equal((await f.action(id,'start',{attempt_id:crypto.randomUUID()})).status,409);
+});
+
+async function deliver(f,body=f.env.DISPATCH_QUEUE.sent.at(-1)){
+  await worker.queue({messages:[{body,attempts:1,ack(){},retry(){assert.fail('unexpected delivery retry');}}]},f.env);
+}
+const due=(f,id)=>f.sql.prepare('UPDATE native_tasks SET retry_at=0 WHERE id=?').run(id);
+
+test('cron automatically admits Ready creation and transition, waits for capacity and releases downstream',async t=>{
+  const f=fixture(t),parent=crypto.randomUUID();
+  await nativeTasksForIdentity('tester@from-trees.com','POST','/api/tasks',{id:parent,title:'Created ready',instructions:'Run',data:{}},f.env,null,{initialPhase:'ready'});
+  const child=await f.create('Downstream'),other=await f.create('Capacity wait');
+  await f.action(child,'dependencies',{dependencies:[parent]});
+  await f.action(child,'ready');await f.action(other,'ready');
+  await worker.scheduled(null,f.env);
+  assert.equal((await f.get(parent)).task.state,'queued');
+  assert.equal((await f.get(child)).task.scheduling_status,'waiting_dependencies');
+  assert.equal((await f.get(other)).task.scheduling_status,'waiting_capacity');
+  assert.equal((await f.get(other)).task.state,'ready');
+  assert.equal((await f.get(other)).task.blocker,null);
+  await deliver(f,f.env.DISPATCH_QUEUE.sent.find(row=>row.taskId===(f.sql.prepare('SELECT id FROM native_task_attempts WHERE task_id=?').get(parent).id)));
+  await worker.scheduled(null,f.env);
+  assert.equal((await f.get(child)).task.state,'queued');
+  assert.equal((await f.get(parent)).task.state,'completed');
+});
+
+test('only latest dependency attempt with review integration and deployment of exact merge SHA releases children',async t=>{
+  const f=fixture(t),parent=await f.create(),child=await f.create();
+  await f.action(child,'dependencies',{dependencies:[parent]});
+  await f.action(parent,'ready');await f.action(child,'ready');await worker.scheduled(null,f.env);
+  const attempt=(await f.get(parent)).attempts[0].id;
+  const publication={state:'published',receipt:{review:{id:'1'}},observation:{review:{state:'integrated'},integration:{state:'integrated',revision:'merge'},deployment:{state:'succeeded',revision:'wrong'}}};
+  const save=()=>f.sql.prepare("UPDATE standalone_tasks SET state='completed',result_json=? WHERE id=?").run(JSON.stringify({repository:{publication}}),attempt);
+  save();await worker.scheduled(null,f.env);assert.equal((await f.get(child)).attempts.length,0);
+  publication.observation.deployment.revision='merge';save();
+  // A newer failed attempt invalidates an older successful dependency.
+  const newer=crypto.randomUUID();
+  f.sql.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor,result_json) VALUES (?,'Rework','failed','codex','{\"containerStopped\":true}')").run(newer);
+  f.sql.prepare("INSERT INTO native_task_attempts(id,task_id,requested_by) VALUES (?,?,'tester@from-trees.com')").run(newer,parent);
+  await worker.scheduled(null,f.env);assert.equal((await f.get(child)).attempts.length,0);
+  f.sql.prepare("UPDATE standalone_tasks SET state='completed',result_json=? WHERE id=?").run(JSON.stringify({repository:{publication}}),newer);
+  // Parent was persistently blocked by the failed rework: even completion cannot silently unblock.
+  await worker.scheduled(null,f.env);assert.equal((await f.get(child)).attempts.length,0);
+  await f.action(parent,'unblock',{request_id:crypto.randomUUID()});
+  await worker.scheduled(null,f.env);await worker.scheduled(null,f.env);
+  assert.equal((await f.get(child)).task.state,'queued');
+});
+
+test('transient stopped failure backs off durably, ignores duplicate deliveries, and retries as a new attempt',async t=>{
+  const f=fixture(t),id=await f.create();await f.action(id,'ready');await worker.scheduled(null,f.env);
+  const first=(await f.get(id)).attempts[0].id;
+  f.env.CODEX_RUNTIME.execute=async()=>({state:'failed',reason:'provider_rate_limited',result:{containerStopped:true}});
+  const message=f.env.DISPATCH_QUEUE.sent[0];await deliver(f,message);
+  let record=await f.get(id);assert.equal(record.task.state,'retry_wait');assert.ok(record.task.retry_at>Math.floor(Date.now()/1000));
+  await deliver(f,message);await worker.scheduled(null,f.env);assert.equal((await f.get(id)).attempts.length,1);
+  assert.equal((await f.get(id)).history.filter(e=>e.kind==='retry_scheduled').length,1);
+  due(f,id);await worker.scheduled(null,{...f.env});
+  record=await f.get(id);assert.equal(record.task.state,'queued');assert.equal(record.attempts.length,2);assert.notEqual(record.attempts[0].id,first);
+  f.env.CODEX_RUNTIME.execute=async task=>({state:'completed',result:{operation:'codex_exec',taskId:task.taskId,billingMode:'included_subscription',exitCode:0,turnCompleted:true,threadId:'recovered',commandCount:1,containerStopped:true}});
+  await deliver(f);assert.equal((await f.get(id)).task.state,'completed');assert.equal((await f.get(id)).task.retry_count,0);
+});
+
+test('ambiguous receipt retries preserve runtime identity and capacity, then escalate on configured evidence window',async t=>{
+  const f=fixture(t),id=await f.create();await f.action(id,'ready');await worker.scheduled(null,f.env);
+  const attempt=(await f.get(id)).attempts[0].id;let calls=0;
+  f.env.CODEX_RUNTIME.execute=async task=>{assert.equal(task.taskId,attempt);calls++;throw Error('private transport detail');};
+  await deliver(f);due(f,id);await worker.scheduled(null,{...f.env});await deliver(f);
+  assert.equal(calls,2);assert.equal((await f.get(id)).attempts.length,1);
+  f.env.NATIVE_RETRY_WINDOW_SECONDS='10';f.sql.prepare('UPDATE native_tasks SET retry_started_at=unixepoch()-11,retry_at=0 WHERE id=?').run(id);
+  await worker.scheduled(null,f.env);await deliver(f);
+  const blocked=await f.get(id);assert.equal(blocked.task.state,'blocked');assert.equal(blocked.task.blocker.mode,'receipt');
+  assert.ok(!JSON.stringify(blocked.history).includes('private transport detail'));
+  await worker.scheduled(null,{...f.env});await deliver(f);assert.equal(calls,3);
+  const request_id=crypto.randomUUID();await f.action(id,'unblock',{request_id});
+  assert.equal((await f.get(id)).task.state,'ready');
+  await worker.scheduled(null,f.env);await deliver(f);assert.equal(calls,4);assert.equal((await f.get(id)).attempts.length,1);
+});
+
+test('genuine blockers persist across restarts; authorized versioned idempotent programmatic and MCP unblock preserve audit',async t=>{
+  const f=fixture(t),id=await f.create();await f.action(id,'ready');await worker.scheduled(null,f.env);
+  const message=f.env.DISPATCH_QUEUE.sent[0];let calls=0;
+  f.env.CODEX_RUNTIME.execute=async()=>{calls++;return {state:'blocked',reason:'credential_reauthorization_required',result:{containerStopped:true}};};
+  await deliver(f,message);let record=await f.get(id);
+  assert.equal(record.task.state,'blocked');assert.equal(record.task.blocker.attempt_id,record.attempts[0].id);
+  for(let i=0;i<3;i++){await worker.scheduled(null,{...f.env});await deliver(f,message);}
+  assert.equal(calls,1);assert.equal((await f.action(id,'start',{attempt_id:crypto.randomUUID()})).status,409);
+  const request_id=crypto.randomUUID(),version=record.task.version;
+  assert.equal((await f.request('POST',`/${id}/unblock`,{request_id,version},'outsider@example.com')).status,403);
+  assert.equal((await f.request('POST',`/${id}/unblock`,{request_id,version:version-1})).status,409);
+  const responses=await Promise.all([f.request('POST',`/${id}/unblock`,{request_id,version}),f.request('POST',`/${id}/unblock`,{request_id:crypto.randomUUID(),version})]);
+  assert.deepEqual(responses.map(r=>r.status).sort(),[202,409]);
+  assert.equal((await f.request('POST',`/${id}/unblock`,{request_id,version})).status,202);
+  record=await f.get(id);assert.equal(record.task.state,'ready');assert.equal(record.attempts.length,1);
+  assert.equal(record.history.filter(e=>e.kind==='unblocked').length,1);assert.equal(record.history.at(-1).actor,'tester@from-trees.com');assert.ok(record.history.at(-1).created_at);
+  await worker.scheduled(null,f.env);assert.equal((await f.get(id)).attempts.length,2);await deliver(f);
+  record=await f.get(id);assert.equal(record.task.state,'blocked');
+  const rpc=await chatgptMcp('tester@from-trees.com',{jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'unblock_task',arguments:{task_id:id,version:record.task.version,request_id:crypto.randomUUID()}}},f.env);
+  assert.equal((await rpc.json()).result.structuredContent.state,'ready');assert.equal((await f.get(id)).attempts.length,2);
+});
+
+test('concurrent reconciliations and manual start admit one attempt and durable outbox recovers missed delivery',async t=>{
+  const f=fixture(t),id=await f.create();await f.action(id,'ready');
+  const version=(await f.get(id)).task.version;
+  const send=f.env.DISPATCH_QUEUE.send;f.env.DISPATCH_QUEUE.send=async()=>{throw Error('queue unavailable');};
+  await Promise.all([reconcileNativeTasks(f.env),reconcileNativeTasks(f.env),f.request('POST',`/${id}/start`,{version,attempt_id:crypto.randomUUID()})]);
+  assert.equal((await f.get(id)).attempts.length,1);
+  f.env.DISPATCH_QUEUE.send=send;await worker.scheduled(null,{...f.env});
+  assert.equal(f.env.DISPATCH_QUEUE.sent.length,1);const message=f.env.DISPATCH_QUEUE.sent[0];
+  await deliver(f,message);await deliver(f,message);assert.equal((await f.get(id)).attempts.length,1);assert.equal((await f.get(id)).task.state,'completed');
+});
+
+test('scheduler rotates bounded scans so waiting tasks cannot strand eligible work beyond the first page',async t=>{
+  const f=fixture(t),dependency=await f.create();
+  for(let i=0;i<101;i++){
+    const id=await f.create();await f.action(id,'dependencies',{dependencies:[dependency]});await f.action(id,'ready');
+  }
+  const last=await f.create('Eligible');await f.action(last,'ready');
+  await worker.scheduled(null,f.env);assert.equal((await f.get(last)).attempts.length,0);
+  await worker.scheduled(null,f.env);assert.equal((await f.get(last)).task.state,'queued');
+});
+
+test('migration retains legacy blockers and reconciles existing Ready work without resetting history',async t=>{
+  const sql=new DatabaseSync(':memory:');t.after(()=>sql.close());
+  for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql'])sql.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
+  const task=crypto.randomUUID(),attempt=crypto.randomUUID(),ready=crypto.randomUUID();
+  for(const id of [task,ready])sql.prepare("INSERT INTO native_tasks(id,title,instructions,created_by,phase) VALUES (?,'Legacy','Run','tester@from-trees.com','ready')").run(id);
+  sql.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor,result_json) VALUES (?,'Run','blocked','codex','{\"containerStopped\":true}')").run(attempt);
+  sql.prepare("INSERT INTO native_task_attempts(id,task_id,requested_by) VALUES (?,?,'tester@from-trees.com')").run(attempt,task);
+  sql.exec(readFileSync(new URL('../migrations/0028_native_scheduling.sql',import.meta.url),'utf8'));
+  assert.equal(sql.prepare('SELECT scheduling_state FROM native_tasks WHERE id=?').get(task).scheduling_state,'blocked');
+  assert.equal(sql.prepare('SELECT scheduling_state FROM native_tasks WHERE id=?').get(ready).scheduling_state,'eligible');
+  assert.equal(sql.prepare('SELECT kind FROM native_task_history WHERE task_id=?').get(task).kind,'blocked');
+});
+
+test('UI unblock proxy forwards the verified actor, version and idempotency key',async t=>{
+  const f=fixture(t),id=await f.create();await f.action(id,'ready');await worker.scheduled(null,f.env);
+  f.env.CODEX_RUNTIME.execute=async()=>({state:'blocked',reason:'credential_reauthorization_required',result:{containerStopped:true}});await deliver(f);
+  const version=(await f.get(id)).task.version,request_id=crypto.randomUUID();
+  const env={CONTROL_PLANE:{async nativeTasks(email,method,path,body){const response=await nativeTasksForIdentity(email,method,path,body,f.env);return {status:response.status,body:await response.text()};}}};
+  const response=await proxyApi(new Request(`https://ui/api/tasks/${id}/unblock`,{method:'POST',headers:{origin:'https://ui','content-type':'application/json'},body:JSON.stringify({version,request_id})}),env,{email:'automation@from-trees.com'});
+  assert.equal(response.status,202);assert.equal((await f.get(id)).task.state,'ready');assert.equal((await f.get(id)).history.at(-1).actor,'automation@from-trees.com');
+});
+
+test('publication transport retries retain the job, survive restart and preserve the execution receipt',async t=>{
+  const f=fixture(t),id=await f.create();await f.action(id,'ready');await worker.scheduled(null,f.env);
+  const attempt=(await f.get(id)).attempts[0].id,job=crypto.randomUUID();
+  const result={threadId:'retained-thread',repository:{binding:'example',publication:{state:'blocked',reason:'provider_transport_unknown'}}};
+  f.sql.prepare("UPDATE standalone_tasks SET state='completed',result_json=? WHERE id=?").run(JSON.stringify(result),attempt);
+  await f.action(id,'publish',{attempt_id:attempt,publication_id:job});
+  f.env.CODEX_RUNTIME.execute=async()=>{throw Error('transport');};await deliver(f,{type:'native_repository_publish',taskId:job});
+  assert.equal((await f.get(id)).task.state,'retry_wait');
+  due(f,id);await worker.scheduled(null,{...f.env});
+  assert.equal(f.sql.prepare('SELECT count(*) AS count FROM repository_publication_jobs').get().count,1);
+  f.env.CODEX_RUNTIME.execute=async task=>{assert.equal(task.taskId,job);return {state:'completed',result:{taskId:attempt,containerStopped:true,repository:{binding:'example',publication:{state:'published',receipt:{review:{id:'1'}}}}}};};
+  await deliver(f,{type:'native_repository_publish',taskId:job});
+  const record=await f.get(id);assert.equal(record.attempts[0].thread_id,'retained-thread');assert.equal(record.attempts[0].result.repository.publication.state,'published');
+});
+
+test('Workflow handoff and errored Workflow restart recover with the same attempt identity',async t=>{
+  const f=fixture(t),id=await f.create();
+  f.sql.prepare('UPDATE native_tasks SET data_json=? WHERE id=?').run(JSON.stringify({repositoryBinding:'example'}),id);
+  f.env.CODEX_RUNTIME.repositoryCapabilities=async()=>({configured:true});
+  await f.action(id,'ready');await worker.scheduled(null,f.env);
+  let status='unknown',restarted=0;
+  f.env.REPOSITORY_EXECUTION={async create(){throw Error('handoff unavailable');},async get(){return {async status(){return {status};},async restart(){restarted++;}};}};
+  await deliver(f);assert.equal((await f.get(id)).task.state,'retry_wait');
+  due(f,id);status='errored';await worker.scheduled(null,{...f.env});await deliver(f);
+  assert.equal(restarted,1);assert.equal((await f.get(id)).attempts.length,1);
+});
+
+
+test('reconciliation notices a saved blocked publication after an interruption before recovery was recorded',async t=>{
+  const f=fixture(t),id=await f.create();
+  await f.action(id,'ready');
+  await worker.scheduled(null,f.env);
+  const attempt=(await f.get(id)).attempts[0].id;
+  const publication={state:'blocked',reason:'provider_transport_unknown'};
+  f.sql.prepare("UPDATE standalone_tasks SET state='completed',result_json=? WHERE id=?")
+    .run(JSON.stringify({repository:{binding:'example',publication}}),attempt);
+  await worker.scheduled(null,{...f.env});
+  const record=await f.get(id);
+  assert.equal(record.task.state,'retry_wait');
+  assert.equal(record.task.blocker.mode,'publication');
+  assert.equal(record.task.blocker.attempt_id,attempt);
+  assert.equal(record.attempts.length,1);
 });

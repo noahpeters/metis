@@ -1,3 +1,4 @@
+import {recordNativeRecovery} from './native-recovery.mjs';
 import {executeNativeAttempt} from './native-tasks.mjs';
 
 export async function runRepositoryExecution(env,id,step){
@@ -12,7 +13,7 @@ export async function runRepositoryExecution(env,id,step){
     }
   } catch(error) {
     await step.do('record ambiguous repository execution',async()=>{
-      await env.DB.prepare("UPDATE standalone_tasks SET state='blocked',error='Cloud runtime receipt unavailable; inspect before retrying',updated_at=unixepoch() WHERE id=? AND state IN ('queued','running')").bind(id).run();
+      await recordNativeRecovery(env,id,{reason:'runtime_receipt_unavailable',evidence:'Workflow transport retries exhausted; reconcile original execution identity',mode:'receipt',recoverable:true});
     });
     throw error;
   }

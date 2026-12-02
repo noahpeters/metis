@@ -29,6 +29,17 @@ const styles = stylex.create({
   binding: { color: color.muted, fontSize: metrics.small },
 });
 
+const schedulingLabels = {
+  draft: 'Draft', ready: 'Ready for scheduling', waiting_dependencies: 'Waiting on dependencies',
+  waiting_capacity: 'Waiting for capacity', waiting_runtime: 'Waiting for the runner',
+  queued: 'Queued', running: 'Running', retry_wait: 'Waiting to retry',
+  completed: 'Completed', blocked: 'Blocked', failed: 'Failed', cancelled: 'Cancelled',
+};
+
+export function schedulingLabel(state) {
+  return schedulingLabels[state] ?? 'Status unavailable';
+}
+
 export function TaskBoard({ onOpenTask }) {
   const [cards, setCards] = useState(null);
   const [error, setError] = useState('');
@@ -53,6 +64,13 @@ export function TaskBoard({ onOpenTask }) {
     return () => { clearInterval(timer); controller.abort(); };
   }, [refresh]);
 
+  async function unblock(card) {
+    try {
+      const response=await fetch('/api/tasks/'+card.id+'/unblock',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({version:card.version,request_id:crypto.randomUUID()})});
+      if(!response.ok)throw Error((await response.json()).error?.message ?? 'Could not unblock task');
+      setRefresh(value=>value+1);
+    } catch(failure){setError(failure.message);}
+  }
   return <>
     {error && <Status tone="danger">{error} <Button onPress={() => setRefresh(value => value + 1)}>Retry</Button></Status>}
     {!cards && !error && <Status>Loading tasks…</Status>}
@@ -69,7 +87,10 @@ export function TaskBoard({ onOpenTask }) {
               }}>
                 <strong>{card.title}</strong>
                 <span {...stylex.props(styles.binding)}>{card.repositoryBinding || 'Standalone'}</span>
+                <span>{schedulingLabel(card.scheduling_status ?? card.lane)}</span>
+                {card.blocker && <span>{card.blocker.reason} · {card.blocker.intervention}</span>}
               </a>
+              {card.scheduling_status === 'blocked' && <Button onPress={() => unblock(card)}>Unblock</Button>}
             </li>)}
           </ul> : cards && <span {...stylex.props(styles.binding)}>No tasks</span>}
         </Panel>;

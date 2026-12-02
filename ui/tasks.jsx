@@ -4,12 +4,12 @@ import { Badge, Button, Panel, Section, Select, SidePanel, Status, WorkspaceHead
 import { dateTime, InventoryTable, styles, Workspace } from './workspace.jsx';
 import { TaskDialog, ReworkDialog } from './task-dialogs.jsx';
 import { AttemptPanel } from './task-attempt.jsx';
-import { TaskBoard } from './task-board.jsx';
+import { TaskBoard, schedulingLabel } from './task-board.jsx';
 
-const states = ['draft', 'ready', 'queued', 'running', 'completed', 'blocked', 'failed', 'cancelled'];
+const states = ['draft', 'ready', 'queued', 'running', 'retry_wait', 'completed', 'blocked', 'failed', 'cancelled'];
 const stateTone = state => ({ completed: 'success', blocked: 'warning', failed: 'danger' })[state] ?? 'neutral';
-const stateFilter = [{ id: 'state', label: 'Status', options: states.map(value => ({ value, label: value })) }];
-const stateColumn = { id: 'state', label: 'Status', kind: 'status', sortable: true, value: row => ({ label: row.state, tone: stateTone(row.state) }) };
+const stateFilter = [{ id: 'state', label: 'Status', options: states.map(value => ({ value, label: schedulingLabel(value) })) }];
+const stateColumn = { id: 'state', label: 'Status', kind: 'status', sortable: true, filterValue: row => row.state, value: row => ({ label: schedulingLabel(row.scheduling_status ?? row.state), tone: stateTone(row.state) }) };
 const taskColumns = [
   { id: 'title', label: 'Task', kind: 'text', sortable: true, fillWidth: true, value: row => row.title },
   stateColumn,
@@ -164,7 +164,7 @@ export function Tasks({ page = 'tasks' }) {
 function TaskOverview({ detail, busy, onEdit, act }) {
   const { task, attempts, dependencies } = detail;
   const latest = attempts[0];
-  const canRetry = ['blocked', 'failed'].includes(latest?.state) && latest?.result?.containerStopped === true;
+
   return <Panel title="Task details">
     <div {...stylex.props(layout.stack, gap.md)}>
       <div {...stylex.props(layout.row, layout.wrap, layout.alignCenter, gap.md)}>
@@ -177,12 +177,12 @@ function TaskOverview({ detail, busy, onEdit, act }) {
           <Button onPress={() => act('ready')} isDisabled={busy}>Mark ready</Button>
         </>}
         {!latest && task.phase !== 'cancelled' && <Button onPress={() => act('cancel')} isDisabled={busy}>Cancel task</Button>}
-        {task.phase === 'ready' && (!latest || canRetry) && <Button variant="primary"
-          onPress={() => act('start', { attempt_id: crypto.randomUUID() })}
-          isDisabled={busy || dependencies.some(dep => dep.state !== 'completed')}>
-          {latest ? 'Retry cloud execution' : task.data.repositoryBinding ? 'Run and submit change' : 'Start cloud execution'}
-        </Button>}
+        {task.state === 'blocked' && <Button variant="primary" onPress={() => act('unblock', { request_id: crypto.randomUUID() })} isDisabled={busy}>Unblock</Button>}
+
       </div>
+      <p>{task.scheduling_status === 'retry_wait' ? 'Automatic retry after ' + dateTime(task.retry_at) : schedulingLabel(task.scheduling_status ?? task.state)}</p>
+      {task.blocker && <Status tone={task.state === 'blocked' ? 'warning' : 'neutral'}>{task.blocker.reason}: {task.blocker.evidence} · {task.blocker.intervention}</Status>}
+      {detail.history?.length > 0 && <Section title="Recovery history" collapsible><ul>{detail.history.map(event => <li key={event.sequence}>{dateTime(event.created_at)} · {event.kind} · {event.actor} · {event.detail.reason ?? 'Returned to Ready'}</li>)}</ul></Section>}
       <Section title="Instructions"><pre {...stylex.props(styles.code)}>{task.instructions}</pre></Section>
       <Section title="Task data" collapsible><pre {...stylex.props(styles.code)}>{JSON.stringify(task.data, null, 2)}</pre></Section>
     </div>

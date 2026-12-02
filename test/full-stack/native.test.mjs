@@ -159,8 +159,7 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   await page.getByRole("button",{name:"Save dependencies",exact:true}).click();
   assert.equal((await depSaved).status(),200);
   await page.getByRole("button",{name:"Mark ready",exact:true}).click();
-  await page.getByRole("button",{name:"Start cloud execution",exact:true}).waitFor();
-  assert.equal(await page.getByRole("button",{name:"Start cloud execution",exact:true}).isDisabled(),true);
+  await page.getByRole("dialog",{name:"Execute dependent task"}).getByText("Waiting on dependencies",{exact:true}).waitFor();
   assert.equal((await db.prepare("SELECT dependency_id FROM native_task_dependencies WHERE task_id=?").bind(childId).first()).dependency_id,parentId);
   await page.screenshot({path:join(artifacts,"native-tasks-desktop.png"),fullPage:true});
   await page.setViewportSize({width:390,height:844});
@@ -274,9 +273,9 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   assert.deepEqual(await page.getByRole("region",{name:"Task board"}).getByRole("heading").allTextContents(),
     ["Ready","In progress","Needs human attention","Completed"]);
   const completed = page.getByRole("region",{name:"Completed",exact:true});
-  const card = completed.getByRole("link",{name:"Prepare task context example"});
+  const card = completed.getByRole("link",{name:/Prepare task context example Completed/});
   await card.waitFor();
-  assert.equal(await card.innerText(),"Prepare task context\nexample");
+  assert.equal(await card.innerText(),"Prepare task context\nexample\nCompleted");
   await card.click();
   const drawer = page.getByRole("dialog",{name:"Prepare task context"});
   assert.equal(await drawer.evaluate(node=>getComputedStyle(node).colorScheme),"dark");
@@ -301,6 +300,32 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   const queued=await mcp.nativeTasks(email,"POST",`/api/tasks/${continuationTask}/start`,{version:2,attempt_id:run});
   assert.equal(queued.status,202,queued.body);
   await expectContinued();
+
+  // Both Unblock entry points exercise the real UI-to-D1 route. No production
+  // task or scheduler is involved in these local fixtures.
+  const blockedTasks = ['Recover from the board','Recover from the drawer'];
+  for(const title of blockedTasks){
+    const id=crypto.randomUUID();
+    const response=await mcp.nativeTasks(email,"POST","/api/tasks",{id,title,instructions:"Fixture",data:{}});
+    assert.equal(response.status,201,response.body);
+    await db.prepare("UPDATE native_tasks SET phase='ready',scheduling_state='blocked',blocker_json=? WHERE id=?")
+      .bind(JSON.stringify({reason:'fixture_blocker',evidence:'Fixture evidence',intervention:'Resolve fixture',attempt_id:null}),id).run();
+  }
+  await page.goto("https://localhost/");
+  const attention=page.getByRole("region",{name:"Needs human attention",exact:true});
+  const boardItem=attention.locator("li").filter({hasText:blockedTasks[0]});
+  const boardUnblock=page.waitForResponse(response=>response.url().endsWith("/unblock"));
+  await boardItem.getByRole("button",{name:"Unblock",exact:true}).click();
+  assert.equal((await boardUnblock).status(),202);
+  await boardItem.waitFor({state:"hidden"});
+  await attention.getByRole("link",{name:/Recover from the drawer/}).click();
+  const unblockDrawer=page.getByRole("dialog",{name:blockedTasks[1]});
+  const drawerUnblock=page.waitForResponse(response=>response.url().endsWith("/unblock"));
+  await unblockDrawer.getByRole("button",{name:"Unblock",exact:true}).click();
+  assert.equal((await drawerUnblock).status(),202);
+  await unblockDrawer.getByRole("button",{name:"Unblock",exact:true}).waitFor({state:"hidden"});
+  const audit=await db.prepare("SELECT count(*) AS count FROM native_task_history WHERE kind='unblocked' AND actor=?").bind(email).first();
+  assert.equal(audit.count,2);
 
   async function expectContinued(){
     const deadline=Date.now()+10_000;
