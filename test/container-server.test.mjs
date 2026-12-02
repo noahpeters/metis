@@ -24,14 +24,15 @@ test('publisher server exposes no execution route and accepts no second command'
 });
 
 test('the real runner starts once and returns the same receipt on repeated matching polls',async()=>{
-  const child=fork(fileURLToPath(new URL('../runtime/container/server.mjs',import.meta.url)),[],{env:{PATH:process.env.PATH,PORT:'0'},stdio:['ignore','ignore','ignore','ipc']});
+  const key=crypto.randomUUID();
+  const child=fork(fileURLToPath(new URL('../runtime/container/server.mjs',import.meta.url)),[],{env:{PATH:process.env.PATH,PORT:'0',METIS_RUNNER_KEY:key},stdio:['ignore','ignore','ignore','ipc']});
   const timeout=setTimeout(()=>child.kill('SIGKILL'),5000);
   try{
     const {port}=await new Promise((resolve,reject)=>{child.once('message',resolve);child.once('error',reject);child.once('exit',()=>reject(Error('Server exited before listening')));});
     const host=`http://127.0.0.1:${port}`;
-    const status=attempt=>fetch(host+'/execution-result',{headers:{'x-metis-attempt':attempt}});
+    const status=attempt=>fetch(host+'/execution-result',{headers:{'x-metis-attempt':attempt,'x-metis-runner-key':key}});
     assert.equal((await status('fixture')).status,404);
-    const request={method:'POST',headers:{'content-type':'application/json','x-metis-execution-mode':'poll'},
+    const request={method:'POST',headers:{'content-type':'application/json','x-metis-execution-mode':'poll','x-metis-runner-key':key},
       body:JSON.stringify({taskId:'fixture',instructions:'Verify',repositoryBinding:'test'})};
     const replies=await Promise.all([fetch(host+'/execute',request),fetch(host+'/execute',request)]);
     assert.deepEqual(replies.map(response=>response.status).sort(),[202,409]);
@@ -44,6 +45,34 @@ test('the real runner starts once and returns the same receipt on repeated match
   }finally{
     clearTimeout(timeout);
     const exited=new Promise(resolve=>child.once('exit',resolve));
+    child.kill('SIGTERM');
+    await exited;
+  }
+});
+
+test('the private credential return atomically fences an unaccepted launch',async()=>{
+  const key=crypto.randomUUID();
+  const child=fork(fileURLToPath(new URL('../runtime/container/server.mjs',import.meta.url)),[],{
+    env:{PATH:process.env.PATH,PORT:'0',METIS_CREDENTIAL_JSON:'synthetic-credential',METIS_RUNNER_KEY:key},
+    stdio:['ignore','ignore','ignore','ipc'],
+  });
+  const timeout=setTimeout(()=>child.kill('SIGKILL'),5000);
+  const exited=new Promise(resolve=>child.once('exit',resolve));
+  try{
+    const {port}=await new Promise((resolve,reject)=>{child.once('message',resolve);child.once('error',reject);child.once('exit',()=>reject(Error('Server exited before listening')));});
+    const host=`http://127.0.0.1:${port}`;
+    const headers={'x-metis-attempt':'fixture','x-metis-runner-key':key};
+    const endpoint=host+'/credential-return';
+    assert.equal((await fetch(endpoint,{method:'POST',headers:{'x-metis-attempt':'fixture'}})).status,404);
+    assert.equal((await fetch(host+'/credential-update')).status,404);
+    const result=await fetch(endpoint,{method:'POST',headers});
+    assert.deepEqual(await result.json(),{sequence:0,auth:'synthetic-credential'});
+    assert.equal((await fetch(endpoint,{method:'POST',headers:{...headers,'x-metis-attempt':'other'}})).status,404);
+    const lateLaunch=await fetch(host+'/execute',{method:'POST',headers,body:JSON.stringify({taskId:'fixture',instructions:'run'})});
+    assert.equal(lateLaunch.status,409);
+    assert.deepEqual(await (await fetch(endpoint,{method:'POST',headers})).json(),{sequence:0,auth:'synthetic-credential'});
+  }finally{
+    clearTimeout(timeout);
     child.kill('SIGTERM');
     await exited;
   }

@@ -85,6 +85,54 @@ test('a polled run uses the final credential receipt and confirms shutdown',asyn
   assert.equal(receipt.result.credentialCheckin,'confirmed');
   assert.equal(receipt.result.containerStopped,true);
 });
+test('a rejected launch returns the original credential only after the runner fences it',async()=>{
+  const requests=[];
+  const checkins=[];
+  const broker={checkin:async(...args)=>{checkins.push(args);return true;}};
+  const receipt=await executeContainerTask(controller({
+    async fetchRunning(request){
+      requests.push(new URL(request.url).pathname);
+      if(request.url.endsWith('/execute'))return new Response(null,{status:403});
+      assert.equal(request.headers.get('x-metis-attempt'),'t');
+      return Response.json({sequence:0,auth:'original'});
+    },
+  }),task,'original',{}, {broker,grant:{slot:1,leaseId:'lease',requestId:'slice-id'}});
+  assert.deepEqual(requests,['/execute','/credential-return']);
+  assert.deepEqual(checkins,[['slice-id',1,'lease','original',0]]);
+  assert.equal(receipt.reason,'container_http_403');
+  assert.equal(receipt.result.credentialCheckin,'confirmed');
+});
+
+test('a lost check-in reply is reconciled, while an unconfirmed return blocks completion',async()=>{
+  for(const status of ['returned','active']){
+    let checkins=0;
+    const broker={
+      checkin:async()=>{checkins++;throw Error('lost check-in reply');},
+      returnStatus:async()=>status,
+    };
+    const receipt=await executeContainerTask(controller({
+      containerFetch:async()=>Response.json({
+        receipt:{state:'completed',result:{taskId:'t',operation:'codex_exec'}},
+        credential:{sequence:1,auth:'final'},
+      }),
+    }),task,'original',undefined,{broker,grant:{slot:1,leaseId:'lease'}});
+    assert.equal(receipt.state,status==='returned'?'completed':'blocked');
+    assert.equal(receipt.result.credentialCheckin,status==='returned'?'confirmed':'unconfirmed');
+    assert.equal(checkins,status==='returned'?1:3);
+    if(status==='active')assert.equal(receipt.reason,'credential_return_unconfirmed');
+  }
+});
+
+test('an accepted launch with no final credential never returns an older snapshot',async()=>{
+  const receipt=await executeContainerTask(controller({
+    fetchRunning:async request=>new Response(null,{status:request.url.endsWith('/execute')?403:204}),
+  }),task,'original',{},{
+    broker:{checkin:async()=>assert.fail('An older credential must not be returned')},
+    grant:{slot:1,leaseId:'lease'},
+  });
+  assert.equal(receipt.result.credentialCheckin,'unconfirmed');
+});
+
 test('cold instance acquisition gets its own bounded window before port readiness',async()=>{
   let options;
   const receipt=await executeContainerTask(controller({startAndWaitForPorts:async value=>{options=value;}}),task,'auth');
@@ -139,6 +187,25 @@ test('broker receives a private in-flight credential event and final check-in af
   assert.doesNotMatch(JSON.stringify(receipt),/synthetic|lease/);
 });
 
+
+test('the credential can return while the runner is still preparing its result',async()=>{
+  const config={executionTimeoutMs:90000};
+  let completeRun;
+  const receipt=await executeContainerTask(controller({
+    containerFetch:request=>request.url.endsWith('/credential-update')
+      ?Response.json({sequence:1,auth:'final',final:true})
+      :new Promise(resolve=>{completeRun=resolve;}),
+  }),task,'initial',config,{
+    grant:{slot:1,leaseId:'lease'},
+    broker:{async checkin(...args){
+      assert.deepEqual(args,['t',1,'lease','final',1]);
+      completeRun(Response.json({receipt:{state:'completed',result:{operation:'codex_exec'}}}));
+      return true;
+    }},
+  });
+  assert.equal(receipt.state,'completed');
+  assert.equal(receipt.result.credentialCheckin,'confirmed');
+});
 
 test('repository continuation requires container shutdown and credential checkin',async()=>{
   const request={...task,executionSlice:0};

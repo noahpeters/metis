@@ -1,8 +1,19 @@
 import {WorkerEntrypoint} from 'cloudflare:workers';
 import {Container} from '@cloudflare/containers';
 import {executeOnce, retireStoppedRunner, runnerRetirement} from './execution-ledger.mjs';
-import {executeContainerTask} from './container-task.mjs';
+import {confirmCredentialReturn,executeContainerTask} from './container-task.mjs';
 import {repositoryRequestTimeoutMs,repositorySleepAfter} from '../repositories/deadline.mjs';
+
+async function credentialRequestId(task) {
+  if(!task.executionSlice)return task.taskId;
+  const hash=new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(
+    JSON.stringify(['metis-credential-lease',task.taskId,task.executionSlice]),
+  )));
+  hash[6]=(hash[6]&15)|128;
+  hash[8]=(hash[8]&63)|128;
+  const id=Array.from(hash.subarray(0,16),byte=>byte.toString(16).padStart(2,'0')).join('');
+  return [id.slice(0,8),id.slice(8,12),id.slice(12,16),id.slice(16,20),id.slice(20)].join('-');
+}
 
 export class CodexContainer extends Container {
   defaultPort=8080;
@@ -35,7 +46,7 @@ export class CodexContainer extends Container {
       // Return its unchanged authorization without starting a container.
       if(checkout) {
         const {broker,grant}=checkout;
-        try {await broker.checkin(task.taskId,grant.slot,grant.leaseId,auth,0);}catch{}
+        await confirmCredentialReturn(broker,grant.requestId,grant,{auth,sequence:0});
       }
       return {state:'blocked',reason:'execution_retired'};
     }
@@ -59,16 +70,20 @@ export class CodexContainer extends Container {
       if(task.executionId)return this.#runContainer(task,'',repositoryConfig);
       const artifactsBroker=this.env.ARTIFACTS_BROKER;
       if(repositoryConfig?.artifactsCredential&&!artifactsBroker)return {state:'blocked',reason:'artifacts_credential_broker_unconfigured',result:{containerStopped:true}};
+      const requestId=await credentialRequestId(task);
       let grant;
-      try {grant=await broker.waitForCredential(task.taskId);}
-      catch{return {state:'blocked',reason:'credential_broker_unavailable',result:{containerStopped:true}};}
+      // Replay an interrupted grant reply with the original request identity.
+      for(let transportAttempt=0;transportAttempt<3;transportAttempt++){
+        try {grant=await broker.waitForCredential(requestId);break;}catch{}
+      }
+      if(!grant)return {state:'blocked',reason:'credential_broker_unavailable',result:{containerStopped:true}};
       if(grant.kind!=='granted')return {state:'blocked',reason:grant.kind==='validation_failed'?'credential_validation_failed':'credential_reauthorization_required',result:{containerStopped:true}};
       const artifacts=repositoryConfig?.artifactsCredential?{
         broker:artifactsBroker,
         request:{taskId:task.taskId,repository:repositoryConfig.source.repository,
           deadline:Date.now()+repositoryRequestTimeoutMs(repositoryConfig,task.executionSlice!=null)+180_000},
       }:undefined;
-      return this.#runContainer(task,grant.auth,repositoryConfig,{broker,grant,artifacts});
+      return this.#runContainer(task,grant.auth,repositoryConfig,{broker,grant:{...grant,requestId},artifacts});
     },fn=>this.ctx.blockConcurrencyWhile(fn));
   }
 }
