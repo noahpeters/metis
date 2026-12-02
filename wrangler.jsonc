@@ -42,7 +42,7 @@
     ]
   },
   "vars": {
-    "NATIVE_CODEX_CAPACITY": "3",
+    "NATIVE_CODEX_CAPACITY": "1",
     "PUBLIC_BASE_URL": "https://metis-control-plane.gr4gwzrfq2.workers.dev"
   },
   "services": [

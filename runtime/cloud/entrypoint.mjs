@@ -1,6 +1,6 @@
 import {WorkerEntrypoint} from 'cloudflare:workers';
 import {Container} from '@cloudflare/containers';
-import {executeOnce} from './execution-ledger.mjs';
+import {executeOnce, hasTerminalRunnerReceipt} from './execution-ledger.mjs';
 import {executeContainerTask} from './container-task.mjs';
 import {repositoryRequestTimeoutMs,repositorySleepAfter} from '../repositories/deadline.mjs';
 
@@ -14,6 +14,10 @@ export class CodexContainer extends Container {
     this.inFlightIdentity=identity;
     this.inFlight=this.#runTask(task).finally(()=>{this.inFlight=null;this.inFlightIdentity=null;});
     return this.inFlight;
+  }
+  async reconcileStoppedRunner(id,reason) {
+    const terminal=await hasTerminalRunnerReceipt(this.ctx.storage,id,reason);
+    return terminal&&!this.inFlight&&this.ctx.container?.running===false;
   }
   async #runTask(task) {
     const broker=this.env.CREDENTIAL_BROKER;
@@ -33,8 +37,9 @@ export class CodexContainer extends Container {
       const artifactsBroker=this.env.ARTIFACTS_BROKER;
       if(repositoryConfig?.artifactsCredential&&!artifactsBroker)return {state:'blocked',reason:'artifacts_credential_broker_unconfigured',result:{containerStopped:true}};
       let grant;
-      try {grant=await broker.waitForCredential(task.taskId);}catch{return {state:'blocked',reason:'credential_broker_unavailable'};}
-      if(grant.kind!=='granted')return {state:'blocked',reason:grant.kind==='validation_failed'?'credential_validation_failed':'credential_reauthorization_required'};
+      try {grant=await broker.waitForCredential(task.taskId);}
+      catch{return {state:'blocked',reason:'credential_broker_unavailable',result:{containerStopped:true}};}
+      if(grant.kind!=='granted')return {state:'blocked',reason:grant.kind==='validation_failed'?'credential_validation_failed':'credential_reauthorization_required',result:{containerStopped:true}};
       const artifacts=repositoryConfig?.artifactsCredential?{
         broker:artifactsBroker,
         request:{taskId:task.taskId,repository:repositoryConfig.source.repository,
@@ -51,6 +56,10 @@ export default class CodexRuntime extends WorkerEntrypoint {
   discoverRepositoryTrackingOptions(input){return this.env.REPOSITORY_SERVICE.discoverRepositoryTrackingOptions(input);}
   repositoryCatalog(){return this.env.REPOSITORY_SERVICE.repositoryCatalog();}
   validateRepositoryRegistration(settings){return this.env.REPOSITORY_SERVICE.validateRepositoryRegistration(settings);}
+  async reconcileStoppedRunner(id,reason) {
+    if(typeof id!=='string'||!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id))return false;
+    return this.env.CODEX_CONTAINER.getByName(id).reconcileStoppedRunner(id,reason);
+  }
   async repositoryCapabilities(binding) {
     try{
       const available=await this.env.REPOSITORY_SERVICE?.capabilities(binding);

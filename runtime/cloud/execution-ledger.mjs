@@ -1,3 +1,12 @@
+// Historical receipts for the initial execution use the unsuffixed key.
+export async function hasTerminalRunnerReceipt(storage,id,reason) {
+  const key='task:'+id;
+  const {receipt}=await storage.get(key)??{};
+  if(!receipt||!['blocked','failed'].includes(receipt.state)||receipt.reason!==reason)return false;
+  const later=await storage.list({prefix:key+':',limit:1});
+  return later.size===0;
+}
+
 // Persist acceptance before launching arbitrary side effects. A process crash
 // after acceptance is ambiguous: never automatically launch the task again.
 export async function executeOnce(storage,task,run,lock=fn=>fn()) {

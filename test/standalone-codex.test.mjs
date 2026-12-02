@@ -3,12 +3,12 @@ import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {readFileSync} from 'node:fs';
 import {executeStandaloneCodex} from '../src/standalone-codex.mjs';
-import {executeOnce} from '../runtime/cloud/execution-ledger.mjs';
+import {executeOnce,hasTerminalRunnerReceipt} from '../runtime/cloud/execution-ledger.mjs';
 import worker from '../src/index.mjs';
 
 function fixture(t) {
   const sqlite=new DatabaseSync(':memory:');t.after(()=>sqlite.close());
-  for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql'])sqlite.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
+  for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql'])sqlite.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
   let failCompletion=false;
   const DB={prepare(sql){let args=[];return {bind(...values){args=values;return this;},async first(){return sqlite.prepare(sql).get(...args)??null;},async run(){if(failCompletion&&sql.includes('result_json=?'))throw new Error('D1 unavailable');return {meta:{changes:Number(sqlite.prepare(sql).run(...args).changes)}};}};}};
   const result={operation:'codex_exec',taskId:'123',exitCode:0,turnCompleted:true,threadId:'actual-thread',commandCount:2,finalMessage:'Verified',billingMode:'included_subscription',artifacts:[],containerStopped:true};
@@ -31,6 +31,8 @@ test('Codex submission persists its executor and uses separate queue message',as
   const f=fixture(t);const r=await f.post({instructions:'do real work',executor:'codex'});assert.equal(r.status,202);
   const {id}=await r.json();assert.equal(f.sqlite.prepare('SELECT executor FROM standalone_tasks WHERE id=?').get(id).executor,'codex');
   assert.deepEqual(f.env.DISPATCH_QUEUE.sent,[{type:'standalone_codex',taskId:id}]);
+  assert.equal((await f.post({instructions:'A second execution',executor:'codex'})).status,409);
+  assert.equal(f.env.DISPATCH_QUEUE.sent.length,1);
 });
 test('cloud receipt is persisted independently in D1 and API exposes execution evidence',async t=>{
   const f=fixture(t);f.insert();await executeStandaloneCodex(f.env,'123');
@@ -80,4 +82,21 @@ test('ambiguous runtime transport does not trigger a second execution',async()=>
   const run=async()=>{calls++;throw new Error('connection lost after spawn');};
   assert.equal((await executeOnce(storage,task,run)).state,'blocked');
   assert.equal((await executeOnce(storage,task,run)).state,'blocked');assert.equal(calls,1);
+});
+
+test('runner reconciliation requires a matching terminal receipt and no later slice',async()=>{
+  const rows=new Map();
+  const storage={
+    get:async key=>rows.get(key),
+    list:async ({prefix})=>new Map([...rows].filter(([key])=>key.startsWith(prefix))),
+  };
+  const id='attempt',key='task:'+id,reason='credential_broker_unavailable';
+  assert.equal(await hasTerminalRunnerReceipt(storage,id,reason),false);
+  rows.set(key,{acceptedAt:'now'});
+  assert.equal(await hasTerminalRunnerReceipt(storage,id,reason),false);
+  rows.set(key,{receipt:{state:'blocked',reason}});
+  assert.equal(await hasTerminalRunnerReceipt(storage,id,'different_reason'),false);
+  assert.equal(await hasTerminalRunnerReceipt(storage,id,reason),true);
+  rows.set(key+':1',{acceptedAt:'now'});
+  assert.equal(await hasTerminalRunnerReceipt(storage,id,reason),false);
 });

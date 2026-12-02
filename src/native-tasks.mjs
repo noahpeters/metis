@@ -1,3 +1,4 @@
+import {codexCapacity,codexCapacityAvailableSQL} from './codex-capacity.mjs';
 import { latestAttemptSQL as latestSQL, repositoryBindingSQL as bindingSQL, taskBoard } from './native-task-board.mjs';
 import { emailAllowed } from './ui/auth.mjs';
 import { executeStandaloneCodex } from './standalone-codex.mjs';
@@ -121,12 +122,8 @@ export async function nativeTasksForIdentity(email,method,path,body,env,reposito
     if(!uuid.test(body.attempt_id??''))return fail('An attempt UUID is required');
     const existing=await env.DB.prepare('SELECT task_id FROM native_task_attempts WHERE id=?').bind(body.attempt_id).first();
     if(existing)return existing.task_id===id?json({id,attempt_id:body.attempt_id},202):fail('Attempt ID conflict',409);
-    // Count ambiguous shutdowns against capacity until reconciled. Each
-    // occupies one slot; it cannot be retried as a new execution.
-    const configuredCapacity=Number(env.NATIVE_CODEX_CAPACITY??1);
-    const capacity=Number.isSafeInteger(configuredCapacity)&&configuredCapacity>=1&&configuredCapacity<=16?configuredCapacity:1;
     const result=await env.DB.batch([
-      env.DB.prepare(`INSERT OR IGNORE INTO standalone_tasks(id,instructions,state,executor) SELECT ?,${action==='rework'||prior?.rework_reason?'?':'instructions'},'queued','codex' FROM native_tasks t WHERE t.id=? AND t.version=? AND t.phase='ready' AND (NOT EXISTS (SELECT 1 FROM native_task_attempts WHERE task_id=t.id) OR ${action==='rework'?"EXISTS (SELECT 1 FROM standalone_tasks prior WHERE prior.id="+latestSQL+" AND prior.state='completed')":'0'} OR EXISTS (SELECT 1 FROM standalone_tasks prior WHERE prior.id=${latestSQL} AND prior.state IN ('blocked','failed') AND json_extract(prior.result_json,'$.containerStopped')=1)) AND (SELECT COUNT(*) FROM standalone_tasks WHERE executor='codex' AND (state IN ('queued','running') OR (id IN (SELECT id FROM native_task_attempts) AND state IN ('blocked','failed') AND COALESCE(json_extract(result_json,'$.containerStopped'),0)<>1))) < ? AND NOT EXISTS (SELECT 1 FROM native_task_dependencies d WHERE d.task_id=t.id AND NOT EXISTS (SELECT 1 FROM native_task_attempts a JOIN standalone_tasks s ON s.id=a.id WHERE a.task_id=d.dependency_id AND s.state='completed'))`).bind(body.attempt_id,...(action==='rework'||prior?.rework_reason?[body.instructions]:[]),id,body.version,capacity),
+      env.DB.prepare(`INSERT OR IGNORE INTO standalone_tasks(id,instructions,state,executor) SELECT ?,${action==='rework'||prior?.rework_reason?'?':'instructions'},'queued','codex' FROM native_tasks t WHERE t.id=? AND t.version=? AND t.phase='ready' AND (NOT EXISTS (SELECT 1 FROM native_task_attempts WHERE task_id=t.id) OR ${action==='rework'?"EXISTS (SELECT 1 FROM standalone_tasks prior WHERE prior.id="+latestSQL+" AND prior.state='completed')":'0'} OR EXISTS (SELECT 1 FROM standalone_tasks prior WHERE prior.id=${latestSQL} AND prior.state IN ('blocked','failed') AND json_extract(prior.result_json,'$.containerStopped')=1)) AND ${codexCapacityAvailableSQL} AND NOT EXISTS (SELECT 1 FROM native_task_dependencies d WHERE d.task_id=t.id AND NOT EXISTS (SELECT 1 FROM native_task_attempts a JOIN standalone_tasks s ON s.id=a.id WHERE a.task_id=d.dependency_id AND s.state='completed'))`).bind(body.attempt_id,...(action==='rework'||prior?.rework_reason?[body.instructions]:[]),id,body.version,codexCapacity(env)),
       env.DB.prepare('INSERT OR IGNORE INTO native_task_attempts(id,task_id,requested_by,rework_reason,repository_authority_json) SELECT id,?,?,?,? FROM standalone_tasks WHERE id=? AND changes()=1').bind(id,email,action==='rework'?body.reason:prior?.rework_reason??null,repositoryAuthority?JSON.stringify(repositoryAuthority):null,body.attempt_id),
       env.DB.prepare('UPDATE native_tasks SET version=version+1,updated_at=unixepoch() WHERE id=? AND EXISTS (SELECT 1 FROM native_task_attempts WHERE id=? AND task_id=?) AND version=?').bind(id,body.attempt_id,id,body.version)
     ]);
@@ -139,6 +136,30 @@ export async function nativeTasksForIdentity(email,method,path,body,env,reposito
 async function sendNativeAttempt(env,id) {
   await env.DISPATCH_QUEUE.send({type:'native_codex',taskId:id});
   await env.DB.prepare('UPDATE native_task_attempts SET sent_at=unixepoch() WHERE id=?').bind(id).run();
+}
+// Only reconcile the historical authentication paths with a known terminal
+// receipt format. Receipt-less transport and shutdown errors remain reserved.
+export async function reconcileNativeRunnerStops(env) {
+  if(!env.CODEX_RUNTIME)return;
+  const prefix='Cloud runtime: ';
+  const rows=await env.DB.prepare(`SELECT s.id,s.error FROM standalone_tasks s
+    JOIN native_task_attempts a ON a.id=s.id
+    WHERE s.executor='codex' AND s.state='blocked'
+      AND COALESCE(json_extract(s.result_json,'$.containerStopped'),0)<>1
+      AND COALESCE(json_type(s.result_json),'null') IN ('null','object')
+      AND s.error IN (?,?) ORDER BY s.updated_at DESC LIMIT 10`)
+    .bind(prefix+'credential_broker_unavailable',prefix+'codex_execution_not_verified_exit_1_authentication').all();
+  for(const {id,error} of rows.results) {
+    let stopped;
+    try {stopped=await env.CODEX_RUNTIME.reconcileStoppedRunner(id,error.slice(prefix.length));}catch{continue;}
+    if(stopped!==true)continue;
+    await env.DB.prepare(`UPDATE standalone_tasks
+      SET result_json=json_set(COALESCE(NULLIF(result_json,'null'),'{}'),
+        '$.containerStopped',json('true'),'$.containerStopVerifiedBy','runtime_reconciliation')
+      WHERE id=? AND state='blocked' AND error=?
+        AND COALESCE(json_extract(result_json,'$.containerStopped'),0)<>1
+        AND COALESCE(json_type(result_json),'null') IN ('null','object')`).bind(id,error).run();
+  }
 }
 export async function flushNativeOutbox(env) {
   const rows=await env.DB.prepare("SELECT a.id FROM native_task_attempts a JOIN standalone_tasks s ON s.id=a.id WHERE s.state='queued' AND (a.sent_at IS NULL OR a.sent_at<unixepoch()-60) LIMIT 10").all();

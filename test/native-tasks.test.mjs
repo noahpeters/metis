@@ -85,6 +85,42 @@ test('three-slot admission counts an ambiguous shutdown as one slot and preserve
   assert.equal((await f.action(c,'start',{attempt_id:crypto.randomUUID()})).status,409);
   assert.equal((await f.get(old)).attempts[0].error,'unconfirmed shutdown');
 });
+test('reconciled authentication failures release the only slot and keep the original history',async t=>{
+  const f=fixture(t),older=await f.create('Older authentication failure'),target=await f.create('Broker outage');
+  for(const id of [older,target])await f.action(id,'ready');
+  const oldRun=crypto.randomUUID(),firstAttempt=crypto.randomUUID();
+  f.env.NATIVE_CODEX_CAPACITY='2';
+  assert.equal((await f.action(older,'start',{attempt_id:oldRun})).status,202);
+  assert.equal((await f.action(target,'start',{attempt_id:firstAttempt})).status,202);
+  f.env.NATIVE_CODEX_CAPACITY='1';
+  const block=f.sql.prepare("UPDATE standalone_tasks SET state='blocked',error=?,result_json=? WHERE id=?");
+  block.run('Cloud runtime: codex_execution_not_verified_exit_1_authentication','{"threadId":"old-thread"}',oldRun);
+  block.run('Cloud runtime: credential_broker_unavailable','null',firstAttempt);
+  const nextAttempt=crypto.randomUUID();
+  assert.equal((await f.action(target,'start',{attempt_id:nextAttempt})).status,409);
+
+  f.env.CODEX_RUNTIME.reconcileStoppedRunner=async (id,reason)=>id===firstAttempt&&reason==='credential_broker_unavailable';
+  await worker.scheduled(null,f.env);
+  assert.equal((await f.get(target)).attempts[0].result.containerStopped,true);
+  assert.equal((await f.action(target,'start',{attempt_id:nextAttempt})).status,409);
+
+  f.env.CODEX_RUNTIME.reconcileStoppedRunner=async (id,reason)=>id===oldRun&&reason==='codex_execution_not_verified_exit_1_authentication';
+  await worker.scheduled(null,f.env);
+  assert.deepEqual((await f.get(older)).attempts[0].result,
+    {threadId:'old-thread',containerStopped:true,containerStopVerifiedBy:'runtime_reconciliation'});
+  const version=(await f.get(target)).task.version;
+  assert.equal((await f.action(target,'start',{attempt_id:nextAttempt})).status,202);
+  assert.equal((await f.request('POST',`/${target}/start`,{version,attempt_id:crypto.randomUUID()})).status,409);
+  assert.equal((await f.action(older,'start',{attempt_id:crypto.randomUUID()})).status,409);
+  f.env.STANDALONE_DISPATCH_TOKEN='test-token';
+  const standalone=await worker.fetch(new Request('https://example.com/v1/standalone/tasks',{
+    method:'POST',headers:{authorization:'Bearer test-token'},
+    body:JSON.stringify({instructions:'Parallel diagnostic',executor:'codex'}),
+  }),f.env);
+  assert.equal(standalone.status,409);
+  assert.deepEqual((await f.get(target)).attempts.map(a=>a.state),['queued','blocked']);
+  assert.equal((await f.get(older)).attempts.length,1);
+});
 test('cancelled native and standalone Codex records ignore late queue deliveries',async t=>{
   const f=fixture(t),id=await f.create();
   await f.action(id,'ready');
