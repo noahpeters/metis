@@ -19,6 +19,11 @@ export class CodexContainer extends Container {
     return this.ctx.blockConcurrencyWhile(()=>retireStoppedRunner(this.ctx.storage,id,reason,
       ()=>!this.runnerActive&&this.ctx.container?.running===false));
   }
+  fetchRunning(request) {
+    const runner=this.ctx.container;
+    if(runner?.running!==true)throw new Error('container_process_exited');
+    return runner.getTcpPort(this.defaultPort).fetch(request);
+  }
   async #runContainer(task,auth,repositoryConfig,checkout) {
     const reserved=await this.ctx.blockConcurrencyWhile(async()=>{
       if(await runnerRetirement(this.ctx.storage,task.taskId))return false;

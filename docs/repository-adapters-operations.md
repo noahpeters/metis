@@ -186,8 +186,11 @@ slice. Retrying transport reads the slice's durable receipt or reports ambiguity
 90 seconds and keeps the existing 1–600 second API range. Observable Codex
 events count as activity. A running shell command can continue without output.
 Each slice allows up to 10 minutes of Codex execution, with a 13-minute
-container request for preparation, capture and publication. Private read-only
-diagnostics keep their separate wall-clock budget.
+container window for preparation, capture and publication. The runtime sends
+one short launch request and polls the same runner for its receipt. A lost
+launch response is reconciled by reading status. Polls cannot start another
+runner or replay the execution. Private read-only diagnostics keep their
+separate wall-clock budget.
 
 A timed-out slice saves source edits against the pinned base using the existing
 binary-safe change manifest. Once container shutdown and credential return are
