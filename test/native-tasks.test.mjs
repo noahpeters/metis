@@ -8,7 +8,7 @@ import {chatgptMcp} from '../src/chatgpt-mcp.mjs';
 import {proxyApi} from '../src/ui/api.mjs';
 function fixture(t){
   const sql=new DatabaseSync(':memory:');t.after(()=>sql.close());
-  for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql','0027_repository_registrations.sql'])sql.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
+  for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql'])sql.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
   const DB={prepare(query){let args=[];return {bind(...v){args=v;return this;},async first(){return sql.prepare(query).get(...args)??null;},async all(){return {results:sql.prepare(query).all(...args)};},async run(){return {meta:{changes:Number(sql.prepare(query).run(...args).changes)}};},async batchResult(){return query.startsWith('SELECT') ? this.all() : this.run();}};},async batch(statements){sql.exec('BEGIN');try{const out=[];for(const s of statements)out.push(await s.batchResult());sql.exec('COMMIT');return out;}catch(e){sql.exec('ROLLBACK');throw e;}}};
   const env={DB,STANDALONE_CODEX_ENABLED:'true',CODEX_RUNTIME:{async execute(task){return {state:'completed',result:{operation:'codex_exec',taskId:task.taskId,billingMode:'included_subscription',exitCode:0,turnCompleted:true,threadId:'real-thread-test',commandCount:2,containerStopped:true}};}},DISPATCH_QUEUE:{sent:[],async send(body){this.sent.push(body);}}};
   const request=(method,path='',body,email='tester@from-trees.com')=>nativeTasksForIdentity(email,method,'/api/tasks'+path,body,env);
@@ -70,7 +70,70 @@ test('ambiguous native runtime fails closed and keeps the execution slot reserve
   const f=fixture(t),a=await f.create(),b=await f.create();await f.action(a,'ready');await f.action(b,'ready');
   f.env.CODEX_RUNTIME.execute=async()=>{throw Error('transport interrupted');};await f.action(a,'start',{attempt_id:crypto.randomUUID()});let retries=0;
   await worker.queue({messages:[{body:f.env.DISPATCH_QUEUE.sent[0],attempts:4,ack(){assert.fail('must retry to DLQ');},retry(){retries++;}}]},f.env);
-  assert.equal(retries,1);assert.equal((await f.get(a)).task.state,'blocked');assert.equal((await f.action(b,'start',{attempt_id:crypto.randomUUID()})).status,409);
+  assert.equal(retries,1);assert.equal((await f.get(a)).task.state,'blocked');
+  f.env.CODEX_RUNTIME.reconcileStoppedRunner=async()=>null;
+  await worker.scheduled(null,f.env);
+  assert.equal((await f.action(b,'start',{attempt_id:crypto.randomUUID()})).status,409);
+
+  f.env.CODEX_RUNTIME.reconcileStoppedRunner=async()=>({retrySafe:false});
+  await worker.scheduled(null,f.env);
+  const blocked=await f.get(a);
+  assert.equal(blocked.attempts[0].result.runnerRetired,true);
+  assert.equal(blocked.attempts[0].result.containerStopped,undefined);
+  assert.equal((await f.action(a,'start',{attempt_id:crypto.randomUUID()})).status,409);
+  assert.equal((await f.action(b,'start',{attempt_id:crypto.randomUUID()})).status,202);
+});
+test('a human can unblock while the sole slot is reserved without changing attempts',async t=>{
+  const f=fixture(t),dependency=await f.create('Unfinished prerequisite'),target=await f.create('Blocked');
+  await f.action(target,'ready');
+  const attempt=crypto.randomUUID();
+  assert.equal((await f.action(target,'start',{attempt_id:attempt})).status,202);
+  f.sql.prepare("UPDATE standalone_tasks SET state='blocked',error='no receipt' WHERE id=?").run(attempt);
+  f.sql.prepare("INSERT INTO native_task_dependencies(task_id,dependency_id) VALUES (?,?)").run(target,dependency);
+  delete f.env.CODEX_RUNTIME;
+  assert.equal((await f.request('POST',`/${target}/unblock`,{},'outsider@example.com')).status,403);
+  const result=await chatgptMcp('tester@from-trees.com',{
+    jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'unblock_task',arguments:{task_id:target}},
+  },f.env);
+  assert.equal((await result.json()).result.structuredContent.id,target);
+  const detail=await f.get(target);
+  assert.equal(detail.task.state,'ready');
+  assert.equal(detail.task.manual_unblocked_by,'tester@from-trees.com');
+  assert.equal(detail.attempts[0].state,'blocked');
+  assert.equal(detail.attempts[0].error,'no receipt');
+  assert.equal(f.env.DISPATCH_QUEUE.sent.length,1);
+  assert.equal((await (await f.request('GET','/board')).json()).cards.find(card=>card.id===target).lane,'ready');
+});
+test('confirmed force runs launch directly up to three and ordinary admission stays at one',async t=>{
+  const f=fixture(t),[ordinary,fast,second,overflow]=await Promise.all(['ordinary','force','second','overflow'].map(f.create));
+  for(const id of [ordinary,fast,second,overflow])await f.action(id,'ready');
+  const launches=[];
+  f.env.REPOSITORY_EXECUTION={async create(input){launches.push(input);}};
+  const regular=crypto.randomUUID(),direct=crypto.randomUUID(),third=crypto.randomUUID();
+  assert.equal((await f.action(ordinary,'start',{attempt_id:regular})).status,202);
+  assert.equal((await f.action(fast,'start',{attempt_id:direct})).status,409);
+  assert.equal((await f.action(fast,'force-run',{attempt_id:direct})).status,400);
+  const firstVersion=(await f.get(fast)).task.version;
+  assert.equal((await f.action(fast,'force-run',{attempt_id:direct,confirmed:true})).status,202);
+  assert.equal((await f.action(fast,'force-run',{attempt_id:direct,confirmed:true,version:firstVersion})).status,202);
+  assert.equal((await f.action(fast,'force-run',{attempt_id:crypto.randomUUID(),confirmed:true})).status,409);
+  assert.equal((await f.action(second,'force-run',{attempt_id:third,confirmed:true})).status,202);
+  const denied=await f.action(overflow,'force-run',{attempt_id:crypto.randomUUID(),confirmed:true});
+  assert.equal(denied.status,409);
+  assert.equal((await denied.json()).error.message,'All three runners are in use.');
+  assert.deepEqual(launches,[{id:direct,params:{id:direct}},{id:third,params:{id:third}}]);
+  assert.deepEqual(f.env.DISPATCH_QUEUE.sent,[{type:'native_codex',taskId:regular}]);
+  assert.equal((await f.get(fast)).attempts[0].state,'running');
+  assert.equal((await f.get(overflow)).attempts.length,0);
+  const forced=await f.get(fast);
+  assert.equal(forced.attempts[0].force_immediate,1);
+  assert.equal(forced.attempts[0].queued_at,null);
+  assert.deepEqual(forced.events.map(event=>event.state),['running']);
+
+  f.sql.prepare('UPDATE standalone_tasks SET updated_at=unixepoch()-121 WHERE id=?').run(direct);
+  await worker.scheduled(null,f.env);
+  assert.equal((await f.get(fast)).attempts[0].state,'blocked');
+  assert.equal((await f.get(fast)).attempts[0].error,'Immediate execution did not start');
 });
 test('three-slot admission counts an ambiguous shutdown as one slot and preserves history',async t=>{
   const f=fixture(t);f.env.NATIVE_CODEX_CAPACITY='3';
@@ -84,6 +147,42 @@ test('three-slot admission counts an ambiguous shutdown as one slot and preserve
   assert.equal((await f.action(b,'start',{attempt_id:crypto.randomUUID()})).status,202);
   assert.equal((await f.action(c,'start',{attempt_id:crypto.randomUUID()})).status,409);
   assert.equal((await f.get(old)).attempts[0].error,'unconfirmed shutdown');
+});
+test('reconciled authentication failures release the only slot and keep the original history',async t=>{
+  const f=fixture(t),older=await f.create('Older authentication failure'),target=await f.create('Broker outage');
+  for(const id of [older,target])await f.action(id,'ready');
+  const oldRun=crypto.randomUUID(),firstAttempt=crypto.randomUUID();
+  f.env.NATIVE_CODEX_CAPACITY='2';
+  assert.equal((await f.action(older,'start',{attempt_id:oldRun})).status,202);
+  assert.equal((await f.action(target,'start',{attempt_id:firstAttempt})).status,202);
+  f.env.NATIVE_CODEX_CAPACITY='1';
+  const block=f.sql.prepare("UPDATE standalone_tasks SET state='blocked',error=?,result_json=? WHERE id=?");
+  block.run('Cloud runtime: codex_execution_not_verified_exit_1_authentication','{"threadId":"old-thread"}',oldRun);
+  block.run('Cloud runtime: credential_broker_unavailable','null',firstAttempt);
+  const nextAttempt=crypto.randomUUID();
+  assert.equal((await f.action(target,'start',{attempt_id:nextAttempt})).status,409);
+
+  f.env.CODEX_RUNTIME.reconcileStoppedRunner=async (id,reason)=>id===firstAttempt&&reason==='credential_broker_unavailable'?{retrySafe:true}:null;
+  await worker.scheduled(null,f.env);
+  assert.equal((await f.get(target)).attempts[0].result.containerStopped,true);
+  assert.equal((await f.action(target,'start',{attempt_id:nextAttempt})).status,409);
+
+  f.env.CODEX_RUNTIME.reconcileStoppedRunner=async (id,reason)=>id===oldRun&&reason==='codex_execution_not_verified_exit_1_authentication'?{retrySafe:true}:null;
+  await worker.scheduled(null,f.env);
+  assert.deepEqual((await f.get(older)).attempts[0].result,
+    {threadId:'old-thread',runnerRetired:true,containerStopped:true,containerStopVerifiedBy:'runtime_reconciliation'});
+  const version=(await f.get(target)).task.version;
+  assert.equal((await f.action(target,'start',{attempt_id:nextAttempt})).status,202);
+  assert.equal((await f.request('POST',`/${target}/start`,{version,attempt_id:crypto.randomUUID()})).status,409);
+  assert.equal((await f.action(older,'start',{attempt_id:crypto.randomUUID()})).status,409);
+  f.env.STANDALONE_DISPATCH_TOKEN='test-token';
+  const standalone=await worker.fetch(new Request('https://example.com/v1/standalone/tasks',{
+    method:'POST',headers:{authorization:'Bearer test-token'},
+    body:JSON.stringify({instructions:'Parallel diagnostic',executor:'codex'}),
+  }),f.env);
+  assert.equal(standalone.status,409);
+  assert.deepEqual((await f.get(target)).attempts.map(a=>a.state),['queued','blocked']);
+  assert.equal((await f.get(older)).attempts.length,1);
 });
 test('cancelled native and standalone Codex records ignore late queue deliveries',async t=>{
   const f=fixture(t),id=await f.create();
@@ -270,7 +369,7 @@ test('ChatGPT MCP exposes the operator workflows and keeps Ready separate from e
   assert.equal((await (await rpc('initialize',{protocolVersion:'2025-06-18'})).json()).result.protocolVersion,'2025-06-18');
   assert.equal((await (await rpc('server/discover')).json()).result.supportedVersions[0],'2026-07-28');
   const {result:{tools}}=await (await rpc('tools/list')).json();
-  assert.equal(tools.length,18);
+  assert.equal(tools.length,19);
   assert.equal(tools.find(tool=>tool.name==='get_execution_attempt').annotations.readOnlyHint,true);
   assert.equal(tools.find(tool=>tool.name==='start_task_execution').annotations.destructiveHint,true);
   assert.equal((await call('get_status')).result.structuredContent.status,'operational');

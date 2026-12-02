@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { Badge, Button, Panel, Section, Select, SidePanel, Status, WorkspaceHeader, gap, layout } from '@from-trees/ui';
 import { dateTime, InventoryTable, styles, Workspace } from './workspace.jsx';
-import { TaskDialog, ReworkDialog } from './task-dialogs.jsx';
+import { TaskDialog, ReworkDialog, ForceRunDialog } from './task-dialogs.jsx';
 import { AttemptPanel } from './task-attempt.jsx';
 import { TaskBoard } from './task-board.jsx';
 
@@ -133,7 +133,7 @@ export function Tasks({ page = 'tasks' }) {
         {loadError && <Status tone="danger">{loadError} <Button onPress={refresh}>Retry</Button></Status>}
         {!detail && !loadError && <Status>Loading task…</Status>}
         {detail && <>
-        <TaskOverview detail={detail} busy={busy} onEdit={() => setDialog({ kind: 'edit', task })} act={act} />
+        <TaskOverview detail={detail} busy={busy} onEdit={() => setDialog({ kind: 'edit', task })} onForceRun={() => setDialog({kind:'force-run',task,attemptId:crypto.randomUUID()})} act={act} />
         <Dependencies key={task.id + ':' + task.version} detail={detail} tasks={snapshot.tasks} busy={busy} act={act} />
         <Panel title="Execution attempts">
           {detail.attempts.length ? <InventoryTable label="Execution attempts" columns={attemptColumns} rows={detail.attempts}
@@ -152,7 +152,11 @@ export function Tasks({ page = 'tasks' }) {
       setDialog(null);
       navigate('/tasks/' + dialog.task.id);
     })} />}
-    {dialog && dialog.kind !== 'rework' && <TaskDialog task={dialog.task} onClose={() => setDialog(null)} onSave={fields => mutate(async () => {
+    {dialog?.kind === 'force-run' && <ForceRunDialog onClose={() => setDialog(null)} onConfirm={() => mutate(async () => {
+      await request('/' + dialog.task.id + '/force-run', {body:{version:dialog.task.version, attempt_id:dialog.attemptId, confirmed:true}});
+      setDialog(null);
+    })} />}
+    {dialog && ['new','edit'].includes(dialog.kind) && <TaskDialog task={dialog.task} onClose={() => setDialog(null)} onSave={fields => mutate(async () => {
       const editing = dialog.task;
       const result = await request(editing ? '/' + editing.id + '/edit' : '', { body: { ...fields, id: editing?.id ?? crypto.randomUUID(), version: editing?.version } });
       setDialog(null);
@@ -161,7 +165,7 @@ export function Tasks({ page = 'tasks' }) {
   </Workspace>;
 }
 
-function TaskOverview({ detail, busy, onEdit, act }) {
+function TaskOverview({ detail, busy, onEdit, onForceRun, act }) {
   const { task, attempts, dependencies } = detail;
   const latest = attempts[0];
   const canRetry = ['blocked', 'failed'].includes(latest?.state) && latest?.result?.containerStopped === true;
@@ -176,13 +180,18 @@ function TaskOverview({ detail, busy, onEdit, act }) {
           <Button onPress={onEdit} isDisabled={busy}>Edit task</Button>
           <Button onPress={() => act('ready')} isDisabled={busy}>Mark ready</Button>
         </>}
+        {['blocked','failed'].includes(task.state) && <Button onPress={() => act('unblock')} isDisabled={busy}>Unblock</Button>}
         {!latest && task.phase !== 'cancelled' && <Button onPress={() => act('cancel')} isDisabled={busy}>Cancel task</Button>}
+        {task.state === 'ready' && <Button onPress={onForceRun} isDisabled={busy}>Force Immediate Run</Button>}
         {task.phase === 'ready' && (!latest || canRetry) && <Button variant="primary"
           onPress={() => act('start', { attempt_id: crypto.randomUUID() })}
           isDisabled={busy || dependencies.some(dep => dep.state !== 'completed')}>
           {latest ? 'Retry cloud execution' : task.data.repositoryBinding ? 'Run and submit change' : 'Start cloud execution'}
         </Button>}
       </div>
+      {latest?.result?.runnerRetired === true && !canRetry && <p {...stylex.props(styles.text)}>
+        The runner stopped and its execution slot is free. The attempt outcome is still unknown. Review the attempt before running this work again.
+      </p>}
       <Section title="Instructions"><pre {...stylex.props(styles.code)}>{task.instructions}</pre></Section>
       <Section title="Task data" collapsible><pre {...stylex.props(styles.code)}>{JSON.stringify(task.data, null, 2)}</pre></Section>
     </div>
