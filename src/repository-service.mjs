@@ -80,8 +80,8 @@ export function repositoryBinding(env,binding){
   requireValue(config.source.ref&&config.source.ref!=='HEAD');return {...config,binding};
 }
 async function priorCheckpointAttempt(db,task) {
-  // A checkpoint is eligible only for the same native task and before this
-  // attempt, after its most recent completed attempt (if any).
+  // Do not replay work from before a completion or a confirmed checkpoint
+  // conflict. The next retry starts clean and can save a new checkpoint.
   const row=await db.prepare(`
     SELECT prior.id FROM native_task_attempts current
     JOIN native_task_attempts prior ON prior.task_id=current.task_id AND prior.rowid<current.rowid
@@ -92,8 +92,12 @@ async function priorCheckpointAttempt(db,task) {
       AND json_extract(record.value,'$.state') IN ('blocked','failed')
       AND json_type(record.value,'$.changeSet')='object'
       AND NOT EXISTS (
-        SELECT 1 FROM native_task_attempts done JOIN standalone_tasks finished ON finished.id=done.id
-        WHERE done.task_id=current.task_id AND done.rowid>prior.rowid AND done.rowid<current.rowid AND finished.state='completed'
+        SELECT 1 FROM native_task_attempts intervening JOIN standalone_tasks outcome ON outcome.id=intervening.id
+        WHERE intervening.task_id=current.task_id AND intervening.rowid>prior.rowid AND intervening.rowid<current.rowid
+          AND (outcome.state='completed' OR (
+            outcome.state='blocked' AND outcome.error='Cloud runtime: repository_checkpoint_conflict'
+            AND json_extract(outcome.result_json,'$.containerStopped')=1
+          ))
       )
     ORDER BY prior.rowid DESC LIMIT 1`).bind(task.taskId,task.logicalTaskId).first();
   return row?.id??null;
