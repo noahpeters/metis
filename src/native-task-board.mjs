@@ -9,8 +9,13 @@ const deployedSQL = `(${observation('review.state')}='integrated'
   AND ${observation('deployment.state')}='succeeded'
   AND ${observation('deployment.revision')}=${observation('integration.revision')})`;
 
+export const taskStateSQL = `CASE
+  WHEN s.id=t.manual_unblocked_attempt_id AND s.state IN ('blocked','failed') THEN 'ready'
+  ELSE COALESCE(s.state,t.phase)
+END`;
+
 const laneSQL = `CASE
-  WHEN COALESCE(s.state,t.phase)='ready' THEN 'ready'
+  WHEN (${taskStateSQL})='ready' THEN 'ready'
   WHEN s.state IN ('queued','running') THEN 'in_progress'
   WHEN s.state IN ('blocked','failed') THEN 'attention'
   WHEN s.state='completed' AND json_extract(s.result_json,'$.repository.publication.state')='blocked' THEN 'attention'

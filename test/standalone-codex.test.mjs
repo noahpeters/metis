@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {readFileSync} from 'node:fs';
 import {executeStandaloneCodex} from '../src/standalone-codex.mjs';
-import {executeOnce,hasTerminalRunnerReceipt} from '../runtime/cloud/execution-ledger.mjs';
+import {executeOnce,retireStoppedRunner} from '../runtime/cloud/execution-ledger.mjs';
 import worker from '../src/index.mjs';
 
 function fixture(t) {
@@ -84,19 +84,39 @@ test('ambiguous runtime transport does not trigger a second execution',async()=>
   assert.equal((await executeOnce(storage,task,run)).state,'blocked');assert.equal(calls,1);
 });
 
-test('runner reconciliation requires a matching terminal receipt and no later slice',async()=>{
+test('retirement refuses an active runner and prevents every later delivery from launching',async()=>{
   const rows=new Map();
   const storage={
     get:async key=>rows.get(key),
+    put:async (key,value)=>rows.set(key,value),
     list:async ({prefix})=>new Map([...rows].filter(([key])=>key.startsWith(prefix))),
   };
-  const id='attempt',key='task:'+id,reason='credential_broker_unavailable';
-  assert.equal(await hasTerminalRunnerReceipt(storage,id,reason),false);
+  const task={taskId:'attempt',instructions:'work'};
+  const key='task:'+task.taskId;
   rows.set(key,{acceptedAt:'now'});
-  assert.equal(await hasTerminalRunnerReceipt(storage,id,reason),false);
-  rows.set(key,{receipt:{state:'blocked',reason}});
-  assert.equal(await hasTerminalRunnerReceipt(storage,id,'different_reason'),false);
-  assert.equal(await hasTerminalRunnerReceipt(storage,id,reason),true);
-  rows.set(key+':1',{acceptedAt:'now'});
-  assert.equal(await hasTerminalRunnerReceipt(storage,id,reason),false);
+  assert.equal(await retireStoppedRunner(storage,task.taskId,null,()=>false),null);
+  assert.equal(rows.has('retired:'+task.taskId),false);
+  assert.deepEqual(await retireStoppedRunner(storage,task.taskId,null,()=>true),{retrySafe:false});
+  const shouldNotLaunch=()=>assert.fail('Retired attempt must never reach the runner');
+  for(const executionSlice of [undefined,0,1,5]){
+    const receipt=await executeOnce(storage,{...task,executionSlice},shouldNotLaunch);
+    assert.equal(receipt.reason,'execution_retired');
+  }
+});
+
+test('only a known matching terminal failure with no later slice confirms safe retry',async()=>{
+  const rows=new Map();
+  const storage={
+    get:async key=>rows.get(key),
+    put:async (key,value)=>rows.set(key,value),
+    list:async ({prefix})=>new Map([...rows].filter(([key])=>key.startsWith(prefix))),
+  };
+  const reason='credential_broker_unavailable';
+  rows.set('task:known',{receipt:{state:'blocked',reason}});
+  rows.set('task:later',{receipt:{state:'blocked',reason}});
+  rows.set('task:later:1',{acceptedAt:'now'});
+  rows.set('task:ambiguous',{receipt:{state:'blocked',reason:'execution_transport_ambiguous'}});
+  assert.deepEqual(await retireStoppedRunner(storage,'known',reason,()=>true),{retrySafe:true});
+  assert.deepEqual(await retireStoppedRunner(storage,'later',reason,()=>true),{retrySafe:false});
+  assert.deepEqual(await retireStoppedRunner(storage,'ambiguous','execution_transport_ambiguous',()=>true),{retrySafe:false});
 });

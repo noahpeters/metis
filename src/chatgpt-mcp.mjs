@@ -94,7 +94,7 @@ define('get_execution_attempt', 'Read one attempt’s latest progress, blockers,
     if (!row) return fail('Execution attempt not found for this task.', 404);
     const progress = row.result?.executionProgress ?? row.observed_progress?.executionProgress;
     return Response.json({
-      ...summarizeAttempt(row), containerStopped: row.result?.containerStopped,
+      ...summarizeAttempt(row), containerStopped: row.result?.containerStopped, runnerRetired: row.result?.runnerRetired,
       blockers: row.result?.blockers, observedAt: row.observed_progress?.updated_at,
       progress: progress && { elapsedMs: progress.elapsedMs, lastEvent: progress.lastEvent, commandCount: progress.commands?.length },
       events: events.filter(event => event.task_id === row.id).slice(-50).map(event => ({ state: event.state, at: event.created_at })),
@@ -135,6 +135,8 @@ define('mark_task_ready', 'Mark a draft Ready at its observed version. This free
   edit, ['task_id', 'version'], (ctx, args) => changeTask(ctx, args, 'ready'), { ...write, destructiveHint: true });
 define('cancel_unexecuted_task', 'Cancel a task before its first execution at its observed version. Use only when explicitly requested.',
   edit, ['task_id', 'version'], (ctx, args) => changeTask(ctx, args, 'cancel'), { ...write, destructiveHint: true });
+define('unblock_task', 'Clear a Métis task blocker immediately. Use only when a human explicitly asks to unblock the task.', task, ['task_id'],
+  (ctx,args)=>changeTask(ctx,args,'unblock'), write);
 define('start_task_execution', 'Start a Ready task or retry a failed or blocked attempt whose runner has stopped. Use only when explicitly requested. Repository work may submit a review. Generate a unique request_id once per attempt and reuse it on retry.',
   attempt, ['task_id', 'version', 'request_id'], (ctx, { request_id, ...args }) => changeTask(ctx, { ...args, attempt_id: request_id }, 'start'),
   { ...externalWrite, idempotentHint: true });

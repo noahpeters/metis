@@ -176,6 +176,7 @@ function TaskOverview({ detail, busy, onEdit, act }) {
           <Button onPress={onEdit} isDisabled={busy}>Edit task</Button>
           <Button onPress={() => act('ready')} isDisabled={busy}>Mark ready</Button>
         </>}
+        {['blocked','failed'].includes(task.state) && <Button onPress={() => act('unblock')} isDisabled={busy}>Unblock</Button>}
         {!latest && task.phase !== 'cancelled' && <Button onPress={() => act('cancel')} isDisabled={busy}>Cancel task</Button>}
         {task.phase === 'ready' && (!latest || canRetry) && <Button variant="primary"
           onPress={() => act('start', { attempt_id: crypto.randomUUID() })}
@@ -183,6 +184,9 @@ function TaskOverview({ detail, busy, onEdit, act }) {
           {latest ? 'Retry cloud execution' : task.data.repositoryBinding ? 'Run and submit change' : 'Start cloud execution'}
         </Button>}
       </div>
+      {latest?.result?.runnerRetired === true && !canRetry && <p {...stylex.props(styles.text)}>
+        The runner stopped and its execution slot is free. The attempt outcome is still unknown. Review the attempt before running this work again.
+      </p>}
       <Section title="Instructions"><pre {...stylex.props(styles.code)}>{task.instructions}</pre></Section>
       <Section title="Task data" collapsible><pre {...stylex.props(styles.code)}>{JSON.stringify(task.data, null, 2)}</pre></Section>
     </div>

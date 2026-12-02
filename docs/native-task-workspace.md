@@ -18,8 +18,17 @@ alias or standalone work. Historical task bindings remain available.
 6. A failed or blocked attempt can be explicitly retried only when its receipt
    confirms `containerStopped: true`. Each retry gets a new attempt UUID.
    Ordinary completed executions cannot be rerun. A published, updateable GitHub
-   change can now start a separate rework attempt through the adapter workflow. An ambiguous shutdown continues to occupy one native
-   slot until operator reconciliation; this release has no override UI.
+   change can now start a separate rework attempt through the adapter workflow.
+   A terminal attempt with an unconfirmed shutdown reserves capacity until the
+   scheduled check verifies its Cloudflare container is inactive. The check runs
+   every ten minutes and permanently retires the old attempt ID before releasing
+   capacity, including when the final receipt was lost. A runner that is starting,
+   active, or unreachable keeps its reservation. The task stays blocked when its
+   outcome is unknown. The task details show when the slot has been released.
+7. Use **Unblock** on a blocked task to return it to Ready immediately.
+   This is also available through the `unblock_task` operator tool. The action
+   records the operator and time, preserves earlier attempts, and requires no
+   runner, dependency, or capacity check.
 
 Task data is not silently injected into the model prompt. A configured
 `repositoryBinding` now explicitly selects repository preparation and review
@@ -100,8 +109,7 @@ The provider receipt in tests is a fixture; these tests do not run paid or
 subscription inference and are not a production end-to-end execution claim.
 
 This slice does not add projects, pagination beyond the latest 200 tasks,
-automatic scheduling, running-task cancellation, ambiguous-run reconciliation,
-or full session archives. Repository adapter execution is now available through
+automatic scheduling, running-task cancellation, or full session archives. Repository adapter execution is now available through
 configured bindings. GitHub and Cloudflare Artifacts /
 Cabinitron adapters should each declare context inputs and output publication
 contracts, including producing a branch/PR or an artifact review without a

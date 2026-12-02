@@ -63,6 +63,7 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
                 : {ok:true,checks:['verify'],workflows:['Publish catalog'],checksAvailable:true,workflowsAvailable:true};
             }
             repositoryCapabilities(binding) { return {configured:binding==="continuation-test"}; }
+            reconcileStoppedRunner() { return {retrySafe:false}; }
             execute(task) {
               if(task.repositoryBinding!=="continuation-test")throw Error("unexpected binding");
               if(task.executionSlice===0)return {state:"continuing",reason:"execution_timeout",
@@ -301,6 +302,25 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   const queued=await mcp.nativeTasks(email,"POST",`/api/tasks/${continuationTask}/start`,{version:2,attempt_id:run});
   assert.equal(queued.status,202,queued.body);
   await expectContinued();
+
+  const retiredTask=crypto.randomUUID(),retiredId=crypto.randomUUID();
+  await db.batch([
+    db.prepare("INSERT INTO native_tasks(id,title,instructions,phase,created_by) VALUES (?,'Interrupted task','Review its result','ready','tester@from-trees.com')").bind(retiredTask),
+    db.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor,error) VALUES (?,'fixture execution','blocked','codex','Cloud runtime receipt unavailable; inspect before retrying')").bind(retiredId),
+    db.prepare("INSERT INTO native_task_attempts(id,task_id,requested_by) VALUES (?,?,'tester@from-trees.com')").bind(retiredId,retiredTask),
+  ]);
+  await mcp.scheduled({cron:"*/10 * * * *",scheduledTime:Date.now()});
+  const retired=(await db.prepare("SELECT result_json FROM standalone_tasks WHERE id=?").bind(retiredId).first()).result_json;
+  assert.equal(JSON.parse(retired).runnerRetired,true);
+  await page.goto(`https://localhost/tasks/${retiredTask}`);
+  await page.getByText(/The runner stopped and its execution slot is free/).waitFor();
+  assert.equal(await page.getByRole("button",{name:"Retry cloud execution"}).count(),0);
+  const unblock=page.waitForResponse(response=>response.url().endsWith('/unblock')&&response.request().method()==='POST');
+  await page.getByRole("button",{name:"Unblock",exact:true}).click();
+  assert.equal((await unblock).status(),200);
+  await page.getByRole("button",{name:"Unblock",exact:true}).waitFor({state:"hidden"});
+  assert.equal((await db.prepare("SELECT manual_unblocked_attempt_id FROM native_tasks WHERE id=?").bind(retiredTask).first()).manual_unblocked_attempt_id,retiredId);
+
 
   async function expectContinued(){
     const deadline=Date.now()+10_000;

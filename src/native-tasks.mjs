@@ -1,5 +1,5 @@
 import {codexCapacity,codexCapacityAvailableSQL} from './codex-capacity.mjs';
-import { latestAttemptSQL as latestSQL, repositoryBindingSQL as bindingSQL, taskBoard } from './native-task-board.mjs';
+import { latestAttemptSQL as latestSQL, repositoryBindingSQL as bindingSQL, taskBoard, taskStateSQL } from './native-task-board.mjs';
 import { emailAllowed } from './ui/auth.mjs';
 import { executeStandaloneCodex } from './standalone-codex.mjs';
 import {safeExecutionProgress} from './repository-adapters/progress.mjs';
@@ -7,13 +7,13 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const json = (body,status=200)=>new Response(JSON.stringify(body),{status,headers:{'content-type':'application/json','cache-control':'no-store'}});
 const fail = (message,status=400)=>json({error:{message}},status);
 const attemptsSQL = `SELECT a.*,s.state,s.error,s.created_at AS queued_at,s.execution_started_at,s.updated_at,s.result_json,p.value AS progress_json,p.updated_at AS progress_updated_at,(SELECT j.state FROM repository_publication_jobs j WHERE j.attempt_id=a.id ORDER BY j.created_at DESC,j.rowid DESC LIMIT 1) AS publication_job_state FROM native_task_attempts a JOIN standalone_tasks s ON s.id=a.id LEFT JOIN repository_records p ON p.key='progress:'||a.id`;
-const tasksSQL = `SELECT t.*,s.state AS execution_state,s.error,s.id AS attempt_id FROM native_tasks t LEFT JOIN standalone_tasks s ON s.id=${latestSQL}`;
+const tasksSQL = `SELECT t.*,s.state AS execution_state,s.error,s.id AS attempt_id,${taskStateSQL} AS effective_state FROM native_tasks t LEFT JOIN standalone_tasks s ON s.id=${latestSQL}`;
 const bindingPattern = /^[a-z][a-z0-9_-]{0,63}$/;
 const taskLimit = 200;
 
 function taskView(row) {
-  const {data_json,mutation_token,...task}=row;
-  return {...task,data:JSON.parse(data_json),state:task.execution_state??task.phase};
+  const {data_json,mutation_token,effective_state,...task}=row;
+  return {...task,data:JSON.parse(data_json),state:effective_state};
 }
 function attemptView(row) {
   const {result_json,progress_json,progress_updated_at,repository_authority_json,...attempt}=row;
@@ -44,7 +44,7 @@ export async function nativeTasksForIdentity(email,method,path,body,env,reposito
     }
     const row=await env.DB.prepare(tasksSQL+' WHERE t.id=?').bind(id).first();
     if(!row)return fail('Task not found',404);
-    const dependencies=await env.DB.prepare(`SELECT t.id,t.title,COALESCE(s.state,t.phase) AS state FROM native_task_dependencies d JOIN native_tasks t ON t.id=d.dependency_id LEFT JOIN standalone_tasks s ON s.id=${latestSQL} WHERE d.task_id=? ORDER BY t.title`).bind(id).all();
+    const dependencies=await env.DB.prepare(`SELECT t.id,t.title,${taskStateSQL} AS state FROM native_task_dependencies d JOIN native_tasks t ON t.id=d.dependency_id LEFT JOIN standalone_tasks s ON s.id=${latestSQL} WHERE d.task_id=? ORDER BY t.title`).bind(id).all();
     const attempts=await env.DB.prepare(attemptsSQL+' WHERE a.task_id=? ORDER BY a.created_at DESC,a.rowid DESC').bind(id).all();
     const events=await env.DB.prepare('SELECT e.* FROM standalone_task_events e JOIN native_task_attempts a ON a.id=e.task_id WHERE a.task_id=? ORDER BY e.sequence').bind(id).all();
     return json({task:taskView(row),dependencies:dependencies.results,attempts:attempts.results.map(attemptView),events:events.results});
@@ -69,6 +69,12 @@ export async function nativeTasksForIdentity(email,method,path,body,env,reposito
   }
   const task=await env.DB.prepare('SELECT * FROM native_tasks WHERE id=?').bind(id).first();
   if(!task)return fail('Task not found',404);
+  if(action==='unblock') {
+    await env.DB.prepare(`UPDATE native_tasks AS t SET phase='ready',
+      manual_unblocked_attempt_id=${latestSQL},manual_unblocked_by=?,manual_unblocked_at=unixepoch(),
+      version=version+1,updated_at=unixepoch() WHERE t.id=?`).bind(email,id).run();
+    return json({id});
+  }
   if(['start','rework'].includes(action)&&uuid.test(body.attempt_id??'')) {
     const existing=await env.DB.prepare('SELECT task_id FROM native_task_attempts WHERE id=?').bind(body.attempt_id).first();
     if(existing)return existing.task_id===id?json({id,attempt_id:body.attempt_id},202):fail('Attempt ID conflict',409);
@@ -137,28 +143,31 @@ async function sendNativeAttempt(env,id) {
   await env.DISPATCH_QUEUE.send({type:'native_codex',taskId:id});
   await env.DB.prepare('UPDATE native_task_attempts SET sent_at=unixepoch() WHERE id=?').bind(id).run();
 }
-// Only reconcile the historical authentication paths with a known terminal
-// receipt format. Receipt-less transport and shutdown errors remain reserved.
+// Releasing capacity is independent of authorizing a retry. An unknown
+// execution outcome stays blocked even after its runner is retired.
 export async function reconcileNativeRunnerStops(env) {
   if(!env.CODEX_RUNTIME)return;
   const prefix='Cloud runtime: ';
-  const rows=await env.DB.prepare(`SELECT s.id,s.error FROM standalone_tasks s
+  const rows=await env.DB.prepare(`SELECT s.id,s.state,s.error FROM standalone_tasks s
     JOIN native_task_attempts a ON a.id=s.id
-    WHERE s.executor='codex' AND s.state='blocked'
+    WHERE s.executor='codex' AND s.state IN ('blocked','failed')
       AND COALESCE(json_extract(s.result_json,'$.containerStopped'),0)<>1
+      AND COALESCE(json_extract(s.result_json,'$.runnerRetired'),0)<>1
       AND COALESCE(json_type(s.result_json),'null') IN ('null','object')
-      AND s.error IN (?,?) ORDER BY s.updated_at DESC LIMIT 10`)
-    .bind(prefix+'credential_broker_unavailable',prefix+'codex_execution_not_verified_exit_1_authentication').all();
-  for(const {id,error} of rows.results) {
-    let stopped;
-    try {stopped=await env.CODEX_RUNTIME.reconcileStoppedRunner(id,error.slice(prefix.length));}catch{continue;}
-    if(stopped!==true)continue;
+    ORDER BY s.updated_at,s.id LIMIT 16`).all();
+  for(const {id,state,error} of rows.results) {
+    const reason=error?.startsWith(prefix)?error.slice(prefix.length):null;
+    let retirement;
+    try {retirement=await env.CODEX_RUNTIME.reconcileStoppedRunner(id,reason);}catch{continue;}
+    if(typeof retirement?.retrySafe!=='boolean')continue;
+    const evidence={runnerRetired:true,containerStopVerifiedBy:'runtime_reconciliation',
+      ...(retirement.retrySafe&&{containerStopped:true})};
     await env.DB.prepare(`UPDATE standalone_tasks
-      SET result_json=json_set(COALESCE(NULLIF(result_json,'null'),'{}'),
-        '$.containerStopped',json('true'),'$.containerStopVerifiedBy','runtime_reconciliation')
-      WHERE id=? AND state='blocked' AND error=?
+      SET result_json=json_patch(COALESCE(NULLIF(result_json,'null'),'{}'),?)
+      WHERE id=? AND state=? AND error IS ?
         AND COALESCE(json_extract(result_json,'$.containerStopped'),0)<>1
-        AND COALESCE(json_type(result_json),'null') IN ('null','object')`).bind(id,error).run();
+        AND COALESCE(json_extract(result_json,'$.runnerRetired'),0)<>1
+        AND COALESCE(json_type(result_json),'null') IN ('null','object')`).bind(JSON.stringify(evidence),id,state,error).run();
   }
 }
 export async function flushNativeOutbox(env) {

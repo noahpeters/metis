@@ -1,6 +1,6 @@
 import {WorkerEntrypoint} from 'cloudflare:workers';
 import {Container} from '@cloudflare/containers';
-import {executeOnce, hasTerminalRunnerReceipt} from './execution-ledger.mjs';
+import {executeOnce, retireStoppedRunner, runnerRetirement} from './execution-ledger.mjs';
 import {executeContainerTask} from './container-task.mjs';
 import {repositoryRequestTimeoutMs,repositorySleepAfter} from '../repositories/deadline.mjs';
 
@@ -16,8 +16,26 @@ export class CodexContainer extends Container {
     return this.inFlight;
   }
   async reconcileStoppedRunner(id,reason) {
-    const terminal=await hasTerminalRunnerReceipt(this.ctx.storage,id,reason);
-    return terminal&&!this.inFlight&&this.ctx.container?.running===false;
+    return this.ctx.blockConcurrencyWhile(()=>retireStoppedRunner(this.ctx.storage,id,reason,
+      ()=>!this.runnerActive&&this.ctx.container?.running===false));
+  }
+  async #runContainer(task,auth,repositoryConfig,checkout) {
+    const reserved=await this.ctx.blockConcurrencyWhile(async()=>{
+      if(await runnerRetirement(this.ctx.storage,task.taskId))return false;
+      this.runnerActive=true;
+      return true;
+    });
+    if(!reserved) {
+      // A delayed checkout may finish after the old attempt was retired.
+      // Return its unchanged authorization without starting a container.
+      if(checkout) {
+        const {broker,grant}=checkout;
+        try {await broker.checkin(task.taskId,grant.slot,grant.leaseId,auth,0);}catch{}
+      }
+      return {state:'blocked',reason:'execution_retired'};
+    }
+    try {return await executeContainerTask(this,task,auth,repositoryConfig,checkout);}
+    finally {this.runnerActive=false;}
   }
   async #runTask(task) {
     const broker=this.env.CREDENTIAL_BROKER;
@@ -33,7 +51,7 @@ export class CodexContainer extends Container {
     }
     this.sleepAfter=repositoryConfig?repositorySleepAfter(repositoryConfig,task.executionSlice!=null):'3m';
     return executeOnce(this.ctx.storage,task,async()=>{
-      if(task.executionId)return executeContainerTask(this,task,'',repositoryConfig);
+      if(task.executionId)return this.#runContainer(task,'',repositoryConfig);
       const artifactsBroker=this.env.ARTIFACTS_BROKER;
       if(repositoryConfig?.artifactsCredential&&!artifactsBroker)return {state:'blocked',reason:'artifacts_credential_broker_unconfigured',result:{containerStopped:true}};
       let grant;
@@ -45,7 +63,7 @@ export class CodexContainer extends Container {
         request:{taskId:task.taskId,repository:repositoryConfig.source.repository,
           deadline:Date.now()+repositoryRequestTimeoutMs(repositoryConfig,task.executionSlice!=null)+180_000},
       }:undefined;
-      return executeContainerTask(this,task,grant.auth,repositoryConfig,{broker,grant,artifacts});
+      return this.#runContainer(task,grant.auth,repositoryConfig,{broker,grant,artifacts});
     },fn=>this.ctx.blockConcurrencyWhile(fn));
   }
 }
