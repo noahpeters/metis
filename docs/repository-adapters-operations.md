@@ -196,7 +196,16 @@ attempt. Each turn uses a new ephemeral Codex session and reruns setup. Source
 checkpoints exclude ignored files, package caches, and the previous conversation.
 Only a completed and verified turn can submit the review. Repeated timeout
 without source progress surfaces as Failed and preserves the last checkpoint.
-A new manual attempt starts with a fresh workspace. Ambiguous cleanup keeps
+A manual Retry for an initial repository change checks for the most recent
+usable checkpoint from a stopped, Blocked or Failed attempt of the same task.
+It prepares the current registered branch head and restores the checkpoint when
+each affected path still matches its recorded starting state. This preserves
+changes on unrelated paths, such as fixes merged after the first attempt. If
+the source branch or a touched path changed, the runner reports a checkpoint
+blocker before starting Codex. A successful restore is recorded as
+`result.checkpointRecovery` with the previous attempt ID, restored file count,
+and new base revision. A first attempt, a retry without a saved checkpoint,
+or a review rework uses its normal preparation path. Ambiguous cleanup keeps
 the attempt Blocked for inspection.
 
 For a controlled verification after deployment, start a test repository task
