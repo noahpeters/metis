@@ -326,11 +326,18 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   await page.goto(`https://localhost/tasks/${retiredTask}`);
   await page.getByText(/The runner stopped and its execution slot is free/).waitFor();
   assert.equal(await page.getByRole("button",{name:"Retry cloud execution"}).count(),0);
+  await page.getByRole("button",{name:"Unblock with revised instructions",exact:true}).click();
+  const revise=page.getByRole("dialog",{name:"Unblock with revised instructions",exact:true});
+  const revisedInstructions='Verify the repository changes and hand off client checks separately.';
+  await revise.getByRole("textbox",{name:"Retry instructions",exact:true}).fill(revisedInstructions);
   const unblock=page.waitForResponse(response=>response.url().endsWith('/unblock')&&response.request().method()==='POST');
-  await page.getByRole("button",{name:"Unblock",exact:true}).click();
+  await revise.getByRole("button",{name:"Save instructions and unblock",exact:true}).click();
   assert.equal((await unblock).status(),200);
   await page.getByRole("button",{name:"Unblock",exact:true}).waitFor({state:"hidden"});
-  assert.equal((await db.prepare("SELECT manual_unblocked_attempt_id FROM native_tasks WHERE id=?").bind(retiredTask).first()).manual_unblocked_attempt_id,retiredId);
+  const revised=await db.prepare("SELECT manual_unblocked_attempt_id,instructions FROM native_tasks WHERE id=?").bind(retiredTask).first();
+  assert.equal(revised.manual_unblocked_attempt_id,retiredId);
+  assert.equal(revised.instructions,revisedInstructions);
+  assert.equal((await db.prepare("SELECT instructions FROM standalone_tasks WHERE id=?").bind(retiredId).first()).instructions,'fixture execution');
 
 
   const occupied=crypto.randomUUID();

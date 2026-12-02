@@ -138,7 +138,7 @@ define('mark_task_ready', 'Mark a draft Ready at its observed version. This free
   edit, ['task_id', 'version'], (ctx, args) => changeTask(ctx, args, 'ready'), { ...write, destructiveHint: true });
 define('cancel_unexecuted_task', 'Cancel a task before its first execution at its observed version. Use only when explicitly requested.',
   edit, ['task_id', 'version'], (ctx, args) => changeTask(ctx, args, 'cancel'), { ...write, destructiveHint: true });
-define('unblock_task', 'Resolve a persistent blocker and return the task to the automatic queue. Supply the observed version and a stable request_id for safe retries. Authorized automation may use this after resolving the recorded condition.', {...edit,request_id:uuid}, ['task_id'],
+define('unblock_task', 'Resolve a persistent blocker and return the task to the automatic queue. Supply the observed version and a stable request_id for safe retries. Authorized automation may use this after resolving the recorded condition.', {...edit,request_id:uuid,instructions:text(10_000)}, ['task_id'],
   (ctx,args)=>changeTask(ctx,args,'unblock'), write);
 define('start_task_execution', 'Request immediate admission of Ready work. Persistent blockers require Unblock first. Use only when explicitly requested. Repository work may submit a review. Generate a unique request_id once per attempt and reuse it on retry.',
   attempt, ['task_id', 'version', 'request_id'], (ctx, { request_id, ...args }) => changeTask(ctx, { ...args, attempt_id: request_id }, 'start'),

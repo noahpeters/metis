@@ -7,7 +7,7 @@ import { npmRegistrySandboxOverrides } from '../../runtime/container/execute.mjs
 
 const playwrightPath=createRequire(import.meta.url).resolve('playwright');
 const root=mkdtempSync(join(tmpdir(),'metis-registry-'));
-const [initial,restored]=['initial','restored'].map(name=>join(root,name));
+const [initial,restored,pnpmInitial,pnpmRestored]=['initial','restored','pnpm-initial','pnpm-restored'].map(name=>join(root,name));
 const npmOptions='--no-audit --no-fund --fetch-retries=0 --fetch-timeout=15000';
 
 function run(cwd,commands){
@@ -78,5 +78,14 @@ try{
     check().catch(error=>{ console.error(error); process.exitCode=1; });
   `);
   run(restored,['npm ci '+npmOptions,assertVersion('7.0.0'),'node check-browser.cjs']);
-  console.log('Pinned CLI installed and updated a package, denied other hosts, and rebuilt dependencies for a browser check.');
+  mkdirSync(pnpmInitial);mkdirSync(pnpmRestored);
+  writeFileSync(join(pnpmInitial,'package.json'),JSON.stringify({
+    name:'metis-pnpm-test',version:'1.0.0',private:true,
+    dependencies:{'is-number':'7.0.0'},
+    scripts:{check:'node -e \'require("node:assert/strict").equal(require("is-number")(7), true)\''},
+  }));
+  run(pnpmInitial,['pnpm install --lockfile-only']);
+  for(const file of ['package.json','pnpm-lock.yaml'])copyFileSync(join(pnpmInitial,file),join(pnpmRestored,file));
+  run(pnpmRestored,['pnpm install --frozen-lockfile','pnpm run check']);
+  console.log('Pinned CLI installed npm and pnpm packages, denied other hosts, and rebuilt dependencies for checks.');
 }finally{rmSync(root,{recursive:true,force:true});}

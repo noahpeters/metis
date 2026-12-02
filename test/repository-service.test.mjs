@@ -152,6 +152,13 @@ test('Cabinitron enrollment admits machine publication and only the isolated pub
   return Response.json({revision:url.pathname.endsWith(reviewId)?revision:{...revision,branch:'codex/another-task'}});
  }};
  assert.equal(repositoryCapabilities(f.env,'cabinitron').configured,true);
+ const cabinitronAuthority=repositoryCapabilities(f.env,'cabinitron').repositoryAuthority;
+ const admitted={...claims,repositoryAuthority:cabinitronAuthority};
+ assert.equal((await prepareRepositoryExecution(f.env,'cabinitron',admitted)).packageRegistry,'npm');
+ f.env.REPOSITORY_PROVIDERS_JSON=JSON.stringify({...JSON.parse(f.env.REPOSITORY_PROVIDERS_JSON),cabinitron_alias:{
+   source,remote,origin:'https://reviews.example',store:f.config.store,session:'fixture',
+ }});
+ assert.equal((await prepareRepositoryExecution(f.env,'cabinitron_alias',admitted)).packageRegistry,undefined);
  const authority={source,remote},assignment={...claims,binding:'cabinitron',source,repositoryAuthority:authority};
  const execution=await prepareRepositoryExecution(f.env,'cabinitron',assignment);
  assert.equal(execution.reviewOrigin,'https://cabinitron.com');
