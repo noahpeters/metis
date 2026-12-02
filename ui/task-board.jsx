@@ -53,6 +53,13 @@ export function TaskBoard({ onOpenTask }) {
     return () => { clearInterval(timer); controller.abort(); };
   }, [refresh]);
 
+  async function unblock(card) {
+    try {
+      const response=await fetch('/api/tasks/'+card.id+'/unblock',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({version:card.version,request_id:crypto.randomUUID()})});
+      if(!response.ok)throw Error((await response.json()).error?.message||'Unblock failed');
+      setRefresh(value=>value+1);
+    } catch(failure) {setError(failure.message);}
+  }
   return <>
     {error && <Status tone="danger">{error} <Button onPress={() => setRefresh(value => value + 1)}>Retry</Button></Status>}
     {!cards && !error && <Status>Loading tasks…</Status>}
@@ -69,7 +76,10 @@ export function TaskBoard({ onOpenTask }) {
               }}>
                 <strong>{card.title}</strong>
                 <span {...stylex.props(styles.binding)}>{card.repositoryBinding || 'Standalone'}</span>
+                <span>{card.state}{card.waiting_reason ? ' · Waiting: '+card.waiting_reason.replaceAll('_',' ') : ''}</span>
+                {card.blocker && <span>{card.blocker.reason}. {card.blocker.required_intervention}</span>}
               </a>
+              {['blocked','failed'].includes(card.state) && <Button onPress={()=>unblock(card)}>Unblock</Button>}
             </li>)}
           </ul> : cards && <span {...stylex.props(styles.binding)}>No tasks</span>}
         </Panel>;

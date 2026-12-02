@@ -6,13 +6,14 @@ import { TaskDialog, ReworkDialog, ForceRunDialog } from './task-dialogs.jsx';
 import { AttemptPanel } from './task-attempt.jsx';
 import { TaskBoard } from './task-board.jsx';
 
-const states = ['draft', 'ready', 'queued', 'running', 'completed', 'blocked', 'failed', 'cancelled'];
+const states = ['draft', 'ready', 'queued', 'running', 'retry_wait', 'completed', 'blocked', 'failed', 'cancelled'];
 const stateTone = state => ({ completed: 'success', blocked: 'warning', failed: 'danger' })[state] ?? 'neutral';
 const stateFilter = [{ id: 'state', label: 'Status', options: states.map(value => ({ value, label: value })) }];
 const stateColumn = { id: 'state', label: 'Status', kind: 'status', sortable: true, value: row => ({ label: row.state, tone: stateTone(row.state) }) };
 const taskColumns = [
   { id: 'title', label: 'Task', kind: 'text', sortable: true, fillWidth: true, value: row => row.title },
   stateColumn,
+  { id: 'waiting', label: 'Waiting for', kind: 'text', value: row => row.waiting_reason?.replaceAll('_', ' ') ?? '—' },
   { id: 'repository', label: 'Repository binding', kind: 'text', sortable: true, value: row => row.data.repositoryBinding ?? 'Standalone' },
   { id: 'created', label: 'Created', kind: 'date', sortable: true, value: row => row.created_at ? row.created_at * 1000 : null },
 ];
@@ -140,6 +141,14 @@ export function Tasks({ page = 'tasks' }) {
             getRowId={row => row.id} getRowLabel={row => 'Attempt ' + row.id} onOpenRow={row => navigate(row.url)} />
             : <p {...stylex.props(styles.text)}>No execution attempts yet.</p>}
         </Panel>
+        {!!detail.history?.length && <Panel title="Task history">
+          <ol {...stylex.props(layout.stack, gap.sm)}>
+            {detail.history.map(event => <li key={event.sequence}>
+              {event.kind.replaceAll('_', ' ')} · {event.actor} · {dateTime(event.created_at)}
+              {event.attempt_id && <> · Attempt {event.attempt_id}</>}
+            </li>)}
+          </ol>
+        </Panel>}
         {attemptId && !selectedAttempt && <Status tone="warning">This execution attempt is unavailable.</Status>}
         {selectedAttempt && <AttemptPanel key={selectedAttempt.id} attempt={selectedAttempt}
           events={detail.events.filter(event => event.task_id === selectedAttempt.id)} latest={selectedAttempt === detail.attempts[0]}
@@ -180,10 +189,10 @@ function TaskOverview({ detail, busy, onEdit, onForceRun, act }) {
           <Button onPress={onEdit} isDisabled={busy}>Edit task</Button>
           <Button onPress={() => act('ready')} isDisabled={busy}>Mark ready</Button>
         </>}
-        {['blocked','failed'].includes(task.state) && <Button onPress={() => act('unblock')} isDisabled={busy}>Unblock</Button>}
+        {['blocked','failed'].includes(task.state) && <Button onPress={() => act('unblock', {request_id:crypto.randomUUID()})} isDisabled={busy}>Unblock</Button>}
         {!latest && task.phase !== 'cancelled' && <Button onPress={() => act('cancel')} isDisabled={busy}>Cancel task</Button>}
         {task.state === 'ready' && <Button onPress={onForceRun} isDisabled={busy}>Force Immediate Run</Button>}
-        {task.phase === 'ready' && (!latest || canRetry) && <Button variant="primary"
+        {task.state === 'ready' && (!latest || canRetry) && <Button variant="primary"
           onPress={() => act('start', { attempt_id: crypto.randomUUID() })}
           isDisabled={busy || dependencies.some(dep => dep.state !== 'completed')}>
           {latest ? 'Retry cloud execution' : task.data.repositoryBinding ? 'Run and submit change' : 'Start cloud execution'}
@@ -192,6 +201,10 @@ function TaskOverview({ detail, busy, onEdit, onForceRun, act }) {
       {latest?.result?.runnerRetired === true && !canRetry && <p {...stylex.props(styles.text)}>
         The runner stopped and its execution slot is free. The attempt outcome is still unknown. Review the attempt before running this work again.
       </p>}
+      {task.manual_unblocked_at && <p>Unblocked by {task.manual_unblocked_by} · {dateTime(task.manual_unblocked_at)}</p>}
+      {task.waiting_reason && <p>Waiting: {task.waiting_reason.replaceAll('_', ' ')}</p>}
+      {task.blocker && <p role="status">{task.blocker.reason}. {task.blocker.required_intervention}</p>}
+      {latest?.retry_at && task.state === 'retry_wait' && <p>Automatic retry after {dateTime(latest.retry_at)}</p>}
       <Section title="Instructions"><pre {...stylex.props(styles.code)}>{task.instructions}</pre></Section>
       <Section title="Task data" collapsible><pre {...stylex.props(styles.code)}>{JSON.stringify(task.data, null, 2)}</pre></Section>
     </div>

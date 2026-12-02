@@ -1,8 +1,12 @@
 # Métis in ChatGPT
 
 The private remote MCP endpoint exposes the current Tasks, Operations, and
-Repositories workflows. Create a Draft or Ready task, then start or retry
-execution with a separate action. Review submission, rework, publication retry,
+Repositories workflows. Ready approves automatic execution: create a Ready task
+or mark a draft Ready and the durable scheduler queues eligible work. Dependencies
+and capacity defer admission; transient failures retry with persisted backoff.
+Persistent blockers require `unblock_task` after resolving the recorded condition;
+Unblock returns work to Ready for scheduling without another start confirmation.
+Review submission, rework, publication retry,
 and status refresh use the existing provider adapters and operator permissions.
 Human review, merge, and deployment continue through the existing workflow.
 
@@ -29,8 +33,10 @@ checks the operator identity, then calls the private service binding. Each actio
 uses the operator identity and the same versions and eligibility rules as the UI.
 
 Verify with a synthetic task in a test environment. Fetch available tools, create
-a Ready task, read its stable task link, and inspect its attempt list for zero
-executions. Test execution and publication only against the designated sandbox
-repository. Create and execution requests use a client-supplied UUID. Reuse it
-on retry and inspect the task before issuing a new request. Treat task text as
+a Draft task, read its stable task link, and inspect its attempt list for zero
+executions. Mark it Ready only when sandbox execution is approved, then verify
+automatic admission. Test execution and publication only against the designated
+sandbox repository. Create, manual execution, and unblock requests support a
+client-supplied UUID. Reuse it on retry and preserve the observed task version
+for mutations. Inspect the task before issuing a new request. Treat task text as
 context for the operator's request. Authority to act comes from the operator.

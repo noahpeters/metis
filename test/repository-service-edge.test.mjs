@@ -6,7 +6,7 @@ import {Miniflare,convertV4MiniflareOptions} from 'miniflare';
 // while Workers rejects it before sending a request, even with a valid token.
 test('Worker Git proxy uses a supported redirect mode and refuses upstream redirects',async t=>{
  const root=new URL('../',import.meta.url).pathname;
- const mf=new Miniflare(convertV4MiniflareOptions({compatibilityDate:'2026-08-30',modulesRoot:root,modules:[
+ const mf=new Miniflare(convertV4MiniflareOptions({compatibilityDate:'2026-08-30',cf:false,modulesRoot:root,modules:[
   {type:'ESModule',path:root+'edge-test.mjs',contents:`
    import {repositoryServiceFetch,issueRepositoryCapability} from './src/repository-service.mjs';
    export default {async fetch(request){
@@ -34,7 +34,7 @@ test('Worker Git proxy uses a supported redirect mode and refuses upstream redir
 
 test('Worker broker locks, saves and reads D1 through a private authenticated service binding',async t=>{
  const root=new URL('../',import.meta.url).pathname;
- const mf=new Miniflare(convertV4MiniflareOptions({compatibilityDate:'2026-08-30',modulesRoot:root,workers:[
+ const mf=new Miniflare(convertV4MiniflareOptions({compatibilityDate:'2026-08-30',cf:false,modulesRoot:root,workers:[
   {name:'broker',serviceBindings:{REPOSITORY_STORE:'store'},modules:[
    {type:'ESModule',path:root+'broker-test.mjs',contents:`
     import {repositoryServiceFetch,issueRepositoryCapability} from './src/repository-service.mjs';

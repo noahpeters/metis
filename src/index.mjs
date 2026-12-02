@@ -1,5 +1,5 @@
 import { scheduleBoardObservations } from './native-task-board.mjs';
-import { executeNativeAttempt, flushNativeOutbox, reconcileNativeRunnerStops, expireUnstartedForceRuns } from './native-tasks.mjs';
+import { executeNativeAttempt, flushNativeOutbox, reconcileNativeRunnerStops, expireUnstartedForceRuns, reconcileNativeTasks } from './native-tasks.mjs';
 import { executeRepositoryPublication, flushRepositoryPublications } from './repository-publication.mjs';
 import { repositoryStore } from './repository-store.mjs';
 import { executeStandaloneCodex } from './standalone-codex.mjs';
@@ -47,6 +47,7 @@ export default {
     const outboxes = [
       ['Unstarted force runs', expireUnstartedForceRuns],
       ['Native runner reconciliation', reconcileNativeRunnerStops],
+      ['Native scheduler', reconcileNativeTasks],
       ['Native task', flushNativeOutbox],
       ['Repository observation scheduling', scheduleBoardObservations],
       ['Repository publication', flushRepositoryPublications],

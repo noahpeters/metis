@@ -159,6 +159,8 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   const depSaved=page.waitForResponse(r=>r.url().endsWith('/dependencies'));
   await page.getByRole("button",{name:"Save dependencies",exact:true}).click();
   assert.equal((await depSaved).status(),200);
+  // Read the updated version before the next optimistic mutation.
+  await page.reload();
   await page.getByRole("button",{name:"Mark ready",exact:true}).click();
   await page.getByRole("button",{name:"Start cloud execution",exact:true}).waitFor();
   assert.equal(await page.getByRole("button",{name:"Start cloud execution",exact:true}).isDisabled(),true);
@@ -277,7 +279,7 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   const completed = page.getByRole("region",{name:"Completed",exact:true});
   const card = completed.getByRole("link",{name:"Prepare task context example"});
   await card.waitFor();
-  assert.equal(await card.innerText(),"Prepare task context\nexample");
+  assert.equal(await card.innerText(),"Prepare task context\nexample\ncompleted");
   await card.click();
   const drawer = page.getByRole("dialog",{name:"Prepare task context"});
   assert.equal(await drawer.evaluate(node=>getComputedStyle(node).colorScheme),"dark");
@@ -340,6 +342,23 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   await expectContinued(forceRun);
   const forced=await db.prepare("SELECT sent_at,force_immediate FROM native_task_attempts WHERE id=?").bind(forceRun).first();
   assert.deepEqual(forced,{sent_at:null,force_immediate:1});
+
+  // Operations provides the same one-click, versioned unblock without opening
+  // task details or directly launching a runner.
+  const boardTask=crypto.randomUUID(),boardAttempt=crypto.randomUUID();
+  await db.batch([
+    db.prepare("INSERT INTO native_tasks(id,title,instructions,phase,created_by) VALUES (?,'Board blocker','Resolve credential','ready','tester@from-trees.com')").bind(boardTask),
+    db.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor,error,result_json) VALUES (?,'fixture','blocked','codex','credential_reauthorization_required','{\"containerStopped\":true}')").bind(boardAttempt),
+    db.prepare("INSERT INTO native_task_attempts(id,task_id,requested_by) VALUES (?,?,'tester@from-trees.com')").bind(boardAttempt,boardTask),
+  ]);
+  await page.goto('https://localhost/');
+  const blockedCard=page.getByRole('listitem').filter({has:page.getByText('Board blocker',{exact:true})});
+  await blockedCard.getByRole('button',{name:'Unblock',exact:true}).click();
+  await blockedCard.getByRole('button',{name:'Unblock',exact:true}).waitFor({state:'hidden'});
+  assert.equal((await db.prepare("SELECT phase,manual_unblocked_attempt_id FROM native_tasks WHERE id=?").bind(boardTask).first()).manual_unblocked_attempt_id,boardAttempt);
+  assert.equal((await db.prepare("SELECT count(*) AS n FROM native_task_attempts WHERE task_id=?").bind(boardTask).first()).n,1);
+  const audit=await db.prepare("SELECT actor,created_at FROM native_task_history WHERE task_id=? AND kind='unblocked'").bind(boardTask).first();
+  assert.equal(audit.actor,'tester@from-trees.com');assert.ok(audit.created_at);
 
   async function expectContinued(run){
     const deadline=Date.now()+10_000;
