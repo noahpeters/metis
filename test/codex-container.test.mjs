@@ -77,6 +77,35 @@ test('repository execution requires a structured outcome and preserves explicit 
   const malformed=await runCodex({taskId:'repository',repositoryBinding:'example',instructions:'work'},auth,{spawnProcess:fakeSpawn()});assert.equal(malformed.state,'blocked');assert.equal(malformed.reason,'repository_outcome_invalid');
 });
 
+
+const completedRepositoryEvents=summary=>events.map(event=>event.item?.type==='agent_message'
+  ?{...event,item:{...event.item,text:JSON.stringify({status:'completed',summary,blockers:[]})}}:event);
+
+test('repository runs accept more than 1 MB of CLI stdout without retaining the transcript',async()=>{
+  const stream=completedRepositoryEvents('Verified in Cloudflare');
+  stream.splice(1,0,...Array.from({length:4},(_,i)=>({type:'item.completed',item:{id:'command-'+i,
+    type:'command_execution',status:'completed',exit_code:0,aggregated_output:'private-output '.repeat(40000)}})));
+  const receipt=await runCodex({taskId:'repo',repositoryBinding:'example',instructions:'verify'},auth,
+    {spawnProcess:fakeSpawn({stream})});
+  assert.equal(receipt.state,'completed');
+  assert.equal(receipt.result.commandCount,5);
+  assert.equal(receipt.result.finalMessage,'Verified in Cloudflare');
+  assert.doesNotMatch(JSON.stringify(receipt),/private-output/);
+});
+
+test('repository event streaming rejects credential echoes and keeps a per-record ceiling',async()=>{
+  const task={taskId:'repo',repositoryBinding:'example',instructions:'verify'};
+  const command=output=>({type:'item.completed',item:{type:'command_execution',status:'completed',exit_code:0,aggregated_output:output}});
+  for(const [output,reason] of [['x'.repeat(1100000)+'test-access-token','credential_output_rejected'],['x'.repeat(8*1024*1024),'execution_output_limit']]){
+    const stream=completedRepositoryEvents('This must not complete');
+    stream.splice(1,0,command(output));
+    const receipt=await runCodex(task,auth,{spawnProcess:fakeSpawn({stream})});
+    assert.equal(receipt.state,'blocked');
+    assert.equal(receipt.reason,reason);
+    assert.doesNotMatch(JSON.stringify(receipt),/test-access-token/);
+  }
+});
+
 test('execution limits retain the first fixed failure category and clean up subscription auth',async t=>{
   for(const first of ['timeout','output'])await t.test(first,async t=>{
     t.mock.timers.enable({apis:['setTimeout']});
