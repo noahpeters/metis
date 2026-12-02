@@ -63,8 +63,27 @@ export class GitRepository {
   async files(snapshot){validateSnapshot(snapshot);const descriptor=JSON.parse((await this.store.get(snapshot.content)).toString());
     check(snapshot.adapterVersion==='git-reference-v1'&&descriptor.kind==='git-reference-v1'&&descriptor.revision===snapshot.revision&&descriptor.source.adapter===this.source.adapter&&descriptor.source.repository===this.source.repository&&descriptor.source.ref===this.source.ref,'invalid_git_reference');return this.repository(snapshot.revision,root=>this.tree(root,snapshot.revision));
   }
-  async prepare(snapshot,workspace){check((await readdir(workspace)).length===0,'workspace_must_be_empty');check((await lstat(workspace)).isDirectory()&&!(await lstat(workspace)).isSymbolicLink(),'invalid_workspace');await this.files(snapshot);
-    return this.repository(snapshot.revision,async root=>{for(const f of await this.tree(root,snapshot.revision)){const path=join(workspace,f.path);await mkdir(dirname(path),{recursive:true});await writeFile(path,await this.run(['-C',root,'cat-file','blob',f.blob]),{flag:'wx',mode:f.mode==='100755'?0o755:0o644});}return workspace;});
+  async prepare(snapshot,workspace,{localBaseline=false}={}){
+    check((await readdir(workspace)).length===0,'workspace_must_be_empty');
+    check((await lstat(workspace)).isDirectory()&&!(await lstat(workspace)).isSymbolicLink(),'invalid_workspace');
+    await this.files(snapshot);
+    return this.repository(snapshot.revision,async root=>{
+      for(const f of await this.tree(root,snapshot.revision)){
+        const path=join(workspace,f.path);
+        await mkdir(dirname(path),{recursive:true});
+        await writeFile(path,await this.run(['-C',root,'cat-file','blob',f.blob]),{flag:'wx',mode:f.mode==='100755'?0o755:0o644});
+      }
+      if(localBaseline){
+        // Preserve the exact base for affected-test selection. Fetch from the
+        // local object store without installing a remote or provider auth.
+        await this.run(['init','--template=',workspace]);
+        await this.run(['-C',workspace,'fetch','--depth=1','--no-tags','--no-recurse-submodules','--no-write-fetch-head',root,snapshot.revision],
+          {env:{GIT_ALLOW_PROTOCOL:'file'}});
+        await this.run(['-C',workspace,'update-ref','--no-deref','HEAD',snapshot.revision]);
+        await this.run(['-C',workspace,'read-tree',snapshot.revision]);
+      }
+      return workspace;
+    });
   }
   async fingerprint(workspace,path,algorithm='sha1'){
     validatePath(path);let current=resolve(workspace);for(const part of path.split('/').slice(0,-1)){current=join(current,part);try{const stat=await lstat(current);check(stat.isDirectory()&&!stat.isSymbolicLink(),'unsafe_workspace_entry');}catch(e){if(e.code==='ENOENT')return null;throw e;}}

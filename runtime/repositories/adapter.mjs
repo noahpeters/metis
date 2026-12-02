@@ -7,7 +7,7 @@ import {GitHubReviews,ArtifactsReviews} from './providers.mjs';
 import {check,AdapterError} from './store.mjs';
 import {cabinitronRepository} from './cabinitron-review.mjs';
 const originsFor=provider=>[provider.origin];
-export function createRepositoryAdapter({source,remote,store,authorization,retainedRoot,refreshAuthorization,provider,mediaPublisher,mediaOrigins=[],allowPublicMediaBranch=false,allowFileRemote=false}) {
+export function createRepositoryAdapter({source,remote,store,authorization,retainedRoot,refreshAuthorization,provider,mediaPublisher,mediaOrigins=[],allowPublicMediaBranch=false,allowFileRemote=false,localBaseline=false}) {
   validateSource(source);check(['github','artifacts'].includes(source.adapter),'unsupported_repository_adapter');
   const git=new GitRepository({source,remote,store,authorization,retainedRoot,refreshAuthorization,allowFileRemote}),origins=originsFor(provider);
   if(!mediaPublisher&&source.adapter==='github'&&allowPublicMediaBranch){mediaOrigins=['https://raw.githubusercontent.com'];mediaPublisher=async({intent})=>{await provider.assertPublic();return git.publishMedia(intent);};}
@@ -69,7 +69,7 @@ export function createRepositoryAdapter({source,remote,store,authorization,retai
   };
   const adapter=defineRepositoryAdapter({id:source.adapter,version:'git-v1',
     async resolve({source:requested}){check(requested.adapter===source.adapter&&requested.repository===source.repository&&requested.ref===source.ref,'repository_not_configured');if(provider.assertRepository)await provider.assertRepository();return git.snapshot(await git.head());},
-    async prepare({snapshot,workspaceHandle}){bound(snapshot);return git.prepare(snapshot,workspaceHandle);},
+    async prepare({snapshot,workspaceHandle}){bound(snapshot);return git.prepare(snapshot,workspaceHandle,{localBaseline});},
     async collect({snapshot,workspaceHandle,excludePaths=[],resumedConflictPaths,checkpoint=false}){bound(snapshot);for(const path of checkpoint?[]:(resumedConflictPaths??conflictPaths.get(workspaceHandle)??[])){const file=await git.readWorkspace(workspaceHandle,path);if(file)check(!/^(<<<<<<< |=======\r?$|>>>>>>> )/m.test(file.bytes.toString('utf8')),'rework_conflicts_unresolved');}return {changeSet:await git.collect(snapshot,workspaceHandle,excludePaths),evidence:[]};},
     publish:({intent})=>{check(intent.operation==='create','create_intent_required');return publish(intent);},
     readChange:({publication})=>read(publication),
