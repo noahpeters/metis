@@ -124,17 +124,28 @@ export class GitRepository {
       return Array.from(images.values(),image=>({...image.content,url:'https://raw.githubusercontent.com/'+this.source.repository+'/'+head+'/'+image.content.sha256+'.png'}));
     });
   }
+  async changeTree(root,intent){
+    await this.run(['-C',root,'read-tree',intent.snapshot.revision]);
+    const baseline=new Map((await this.files(intent.snapshot)).map(f=>[f.path,f]));
+    let index='';for(const file of intent.changeSet.changes){const previous=baseline.get(file.path);if(previous?.blob)previous.sha256=sha256(await this.run(['-C',root,'cat-file','blob',previous.blob]));check(file.before?previous?.sha256===file.before.sha256&&previous.mode===file.before.mode:!previous,'source_content_changed');
+      if(!file.after){index+=`0 ${'0'.repeat(40)}\t${file.path}\0`;continue;}
+      const bytes=await this.store.get({ref:file.after.contentRef,sha256:file.after.sha256});
+      const blob=(await this.run(['-C',root,'hash-object','-w','--stdin'],{input:bytes})).toString().trim();check(oid.test(blob),'invalid_blob');index+=`${file.after.mode} ${blob}\t${file.path}\0`;
+    }
+    await this.run(['-C',root,'update-index','-z','--index-info'],{input:index});
+    return (await this.run(['-C',root,'write-tree'])).toString().trim();
+  }
+  async matchesReview(intent,revision,number){
+    return this.repository(intent.snapshot.revision,async root=>{
+      const tree=await this.changeTree(root,intent);
+      await this.run(['-C',root,'fetch','--depth=1','--no-tags','--no-recurse-submodules',this.remote,'refs/pull/'+number+'/head'],{auth:true});
+      const head=(await this.run(['-C',root,'rev-parse','FETCH_HEAD'])).toString().trim();
+      return head===revision&&(await this.run(['-C',root,'rev-parse',head+'^{tree}'])).toString().trim()===tree;
+    });
+  }
   async push(intent,branch,expected){
     return this.repository(intent.snapshot.revision,async root=>{
-      await this.run(['-C',root,'read-tree',intent.snapshot.revision]);
-      const baseline=new Map((await this.files(intent.snapshot)).map(f=>[f.path,f]));
-      let index='';for(const file of intent.changeSet.changes){const previous=baseline.get(file.path);if(previous?.blob)previous.sha256=sha256(await this.run(['-C',root,'cat-file','blob',previous.blob]));check(file.before?previous?.sha256===file.before.sha256&&previous.mode===file.before.mode:!previous,'source_content_changed');
-        if(!file.after){index+=`0 ${'0'.repeat(40)}\t${file.path}\0`;continue;}
-        const bytes=await this.store.get({ref:file.after.contentRef,sha256:file.after.sha256});
-        const blob=(await this.run(['-C',root,'hash-object','-w','--stdin'],{input:bytes})).toString().trim();check(oid.test(blob),'invalid_blob');index+=`${file.after.mode} ${blob}\t${file.path}\0`;
-      }
-      await this.run(['-C',root,'update-index','-z','--index-info'],{input:index});
-      const tree=(await this.run(['-C',root,'write-tree'])).toString().trim();
+      const tree=await this.changeTree(root,intent);
       const message=intent.review.title+'\n\nMetis-Operation: '+intent.idempotencyKey+'\n';
       const commit=(await this.run(['-C',root,'commit-tree',tree,'-p',intent.snapshot.revision],{input:message,env:{GIT_AUTHOR_NAME:'Metis',GIT_AUTHOR_EMAIL:'metis@example.invalid',GIT_COMMITTER_NAME:'Metis',GIT_COMMITTER_EMAIL:'metis@example.invalid',GIT_AUTHOR_DATE:'2000-01-01T00:00:00Z',GIT_COMMITTER_DATE:'2000-01-01T00:00:00Z'}})).toString().trim();
       const current=await this.branchHead(branch);if(current===commit)return commit;

@@ -111,7 +111,8 @@ export async function prepareRepositoryExecution(env,binding,task){
   const origin=new URL(env.REPOSITORY_PUBLIC_ORIGIN);requireValue(origin.protocol==='https:'&&origin.origin===env.REPOSITORY_PUBLIC_ORIGIN);
   const checkpointAttemptId=task.executionSlice===0&&!task.executionId&&!task.reworkReason&&!config.readOnlyDiagnostic
     ?await priorCheckpointAttempt(env.DB,task):null;
-  const token=await issueRepositoryCapability(env,{binding,taskId:task.taskId,logicalTaskId:task.logicalTaskId,executionId:task.executionId??task.taskId,source:config.source,repositoryAuthority:task.repositoryAuthority,...(checkpointAttemptId?{checkpointAttemptId}:{})});const prefix=origin.origin+'/v1/repositories/'+binding;
+  const executionSlice=!task.executionId&&!config.readOnlyDiagnostic&&Number.isSafeInteger(task.executionSlice)&&task.executionSlice>=0?task.executionSlice:null;
+  const token=await issueRepositoryCapability(env,{binding,taskId:task.taskId,logicalTaskId:task.logicalTaskId,executionId:task.executionId??task.taskId,source:config.source,repositoryAuthority:task.repositoryAuthority,...(executionSlice!==null&&{executionSlice}),...(task.repositoryOperation==='reconcile'?{reviewNumber:task.reviewNumber}:{}),...(checkpointAttemptId?{checkpointAttemptId}:{})});const prefix=origin.origin+'/v1/repositories/'+binding;
   const artifacts=config.source.adapter==='artifacts';
   const npmRegistry=config.readOnlyDiagnostic!==true&&(
     (binding==='metis'&&!artifacts&&config.source.repository==='noahpeters/metis')||
@@ -231,8 +232,8 @@ export async function providerAuthorization(env,config,write=false,fetchImpl=fet
   return githubAuthorization(env,config,permissions,write?config.token:config.readToken,fetchImpl);
 }
 
-export async function providerObservationAuthorization(env,config,fetchImpl=fetch){
-  const permissions={pull_requests:'read'};
+export async function providerObservationAuthorization(env,config,fetchImpl=fetch,readSource=false){
+  const permissions={pull_requests:'read',...(readSource?{contents:'read'}:{})};
   if(config.requiredDeploymentWorkflows?.length)permissions.actions='read';
   if(config.requiredChecks?.length)Object.assign(permissions,{checks:'read',statuses:'read'});
   return githubAuthorization(env,config,permissions,config.token??config.readToken,fetchImpl);
@@ -301,15 +302,27 @@ export async function repositoryServiceFetch(request,env,{fetchImpl=fetch,publis
         return json({snapshot:record.snapshot,changeSet:record.changeSet});
       }
       if(body.action==='read')requireValue(body.key===execution||body.key==='change:'+claims.logicalTaskId||/^publication:metis-review-[a-f0-9]{64}$/.test(body.key));
-      else if(body.action==='save')requireValue((body.key===execution||body.key==='progress:'+claims.executionId)&&body.changeId===execution);
+      else if(body.action==='save'){
+        const slice=claims.executionSlice;
+        const checkpoint=Number.isSafeInteger(slice)&&slice>=0&&body.key==='checkpoint:'+claims.executionId+':'+slice;
+        requireValue((body.key===execution||body.key==='progress:'+claims.executionId||checkpoint)&&body.changeId===execution);
+        if(checkpoint){
+          const {executionSlice,status,startedAtMs,endedAtMs}=body.value??{};
+          requireValue(executionSlice===slice&&Number.isSafeInteger(startedAtMs)&&startedAtMs>0&&
+            (status==='started'?endedAtMs===undefined:
+              ['saved','no_progress','collection_failed'].includes(status)&&Number.isSafeInteger(endedAtMs)&&endedAtMs>=startedAtMs));
+          body.value={executionSlice,status,startedAtMs,endedAtMs};
+        }
+      }
       else if(['lock','unlock'].includes(body.action))requireValue(body.changeId===execution);
       else throw Error('store_action_rejected');
       if(body.action==='lock')body.leaseSeconds=repositoryLeaseSeconds(config);
       const value=await storeCall(env,config,body);if(body.action==='read'&&body.key.startsWith('publication:'))requireValue(!value||(value.intent?.taskId??value.receipt?.taskId)===claims.logicalTaskId);return json(value);
     }
-    const body=await boundedJSON(request);requireValue(['publish','update','readChange','observe'].includes(body.operation));
-    requireValue(config.readOnlyDiagnostic!==true||!['publish','update'].includes(body.operation));
-    if(['publish','update'].includes(body.operation))await requireGrantedContent(env,objectScope(claims),body.intent);
+    const body=await boundedJSON(request);requireValue(['publish','update','reconcile','readChange','observe'].includes(body.operation));
+    requireValue(config.readOnlyDiagnostic!==true||!['publish','update','reconcile'].includes(body.operation));
+    if(body.operation==='reconcile')requireValue(Number.isSafeInteger(claims.reviewNumber)&&claims.reviewNumber>0&&config.source.adapter==='github');
+    if(['publish','update','reconcile'].includes(body.operation))await requireGrantedContent(env,objectScope(claims),body.intent);
     const value=await publish({claims,operation:body.operation,intent:body.intent,publication:body.publication});if(value.ok)await grantReturnedContent(env,objectScope(claims),value.value);return json(value);
   }catch{return json({error:'repository_service_rejected'},403);}
 }

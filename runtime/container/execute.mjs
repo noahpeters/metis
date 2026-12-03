@@ -1,3 +1,4 @@
+import {readWorkerNotes,postWorkerBlocker,workerNoteContext} from './task-notes.mjs';
 import {spawn} from 'node:child_process';
 import {createHash,randomBytes,randomInt} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
@@ -161,7 +162,7 @@ export const npmRegistrySandboxOverrides=Object.freeze([
   'permissions.metis-npm={ extends = ":workspace", network = { enabled = true, mode = "full", allow_local_binding = false, allow_upstream_proxy = false, enable_socks5 = false, domains = { "registry.npmjs.org" = "allow" } } }',
 ]);
 
-export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=90000,idleTimeoutMs,workspacePath,onProgress,onCredentialSnapshot,captureCommandOutput=false,packageRegistry}={}) {
+export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=90000,idleTimeoutMs,workspacePath,onProgress,onCredentialSnapshot,captureCommandOutput=false,packageRegistry,notesFetch=fetch}={}) {
   let auth;
   try {auth=validateSubscriptionAuth(rawAuth);} catch {return {state:'blocked',reason:'subscription_auth_required'};}
   const root=await mkdtemp('/tmp/metis-codex-');
@@ -170,6 +171,7 @@ export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=90000,
     if(!workspacePath)await mkdir(workspace,{mode:0o700});await mkdir(authDir,{mode:0o700});
     const authFile=join(authDir,'auth.json');
     await writeFile(authFile,rawAuth,{mode:0o600});
+    const credentialValues=[...Object.values(auth.tokens),task.notes?.token].filter(value=>typeof value==='string'&&value.length>=8);
     const captureCredential=async(final=false)=>{
       if(!onCredentialSnapshot)return;
       let handle;
@@ -189,17 +191,38 @@ export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=90000,
       } finally {await handle?.close();}
     };
     const startedAt=new Date().toISOString();
+    let notesContext='',notesRead=null;
+    // Native tasks must never fall through to model work if notes cannot be read.
+    if(task.notes) {
+      let notes;
+      try{notes=await readWorkerNotes(task.notes,notesFetch);}catch{
+        await captureCredential(true);
+        return {state:'failed',reason:'task_notes_unavailable'};
+      }
+      notesContext=workerNoteContext(task.notes,notes);
+      notesRead={taskId:task.notes.taskId,attemptId:task.notes.attemptId,count:notes.length,lastSequence:notes.at(-1)?.sequence??0};
+    }else if(task.logicalTaskId){
+      await captureCredential(true);
+      return {state:'failed',reason:'task_notes_unavailable'};
+    }
     const args=['exec','--json','--ephemeral','--ignore-user-config','--skip-git-repo-check','-c','approval_policy="never"','-c','forced_login_method="chatgpt"','-C',workspace];
     const environment=cliEnvironment(authDir);
+    if(task.notes){
+      environment.METIS_TASK_NOTES_TOKEN=task.notes.token;
+      args.push('-c','mcp_servers.metis_notes.url='+JSON.stringify(task.notes.url),
+        '-c','mcp_servers.metis_notes.bearer_token_env_var="METIS_TASK_NOTES_TOKEN"',
+        '-c','mcp_servers.metis_notes.required=true',
+        '-c','mcp_servers.metis_notes.default_tools_approval_mode="approve"');
+    }
     if(task.repositoryBinding&&packageRegistry==='npm'){
       environment.npm_config_cache=join(root,'npm-cache');
       args.push(...npmRegistrySandboxOverrides.flatMap(value=>['-c',value]),
         '-c','projects.'+JSON.stringify(workspace)+'.trust_level="untrusted"');
     }else args.push('--sandbox','workspace-write');
-    if(task.repositoryBinding){const schema=join(root,'outcome.schema.json');await writeFile(schema,JSON.stringify({type:'object',properties:{status:{type:'string',enum:['completed','blocked'],description:'Choose blocked if work is incomplete or project instructions require unresolved human input or approval.'},summary:{type:'string'},blockers:{type:'array',items:{type:'string'}}},required:['status','summary','blockers'],additionalProperties:false}),{mode:0o600});args.push('--output-schema',schema);}
+    if(task.repositoryBinding||task.notes){const schema=join(root,'outcome.schema.json');await writeFile(schema,JSON.stringify({type:'object',properties:{status:{type:'string',enum:['completed','blocked'],description:'Choose blocked if work is incomplete or project instructions require unresolved human input or approval.'},summary:{type:'string'},blockers:{type:'array',items:{type:'string'}}},required:['status','summary','blockers'],additionalProperties:false}),{mode:0o600});args.push('--output-schema',schema);}
     args.push('-');
     let output='';let diagnostic='';let bytes=0;let terminationReason=null;
-    const credentialValues=Object.values(auth.tokens).filter(value=>typeof value==='string'&&value.length>=8),progress=createExecutionProgress(credentialValues,Date.now,{captureCommandOutput});
+    const progress=createExecutionProgress(credentialValues,Date.now,{captureCommandOutput});
     const refreshCredentials=async()=>{try{for(const v of Object.values(validateSubscriptionAuth(await readFile(join(authDir,'auth.json'),'utf8')).tokens))if(typeof v==='string'&&v.length>=8&&!credentialValues.includes(v))credentialValues.push(v);}catch{}};
     const child=spawnProcess('codex',args,{cwd:workspace,env:environment,stdio:['pipe','pipe','pipe'],detached:true});
     const kill=reason=>{if(terminationReason)return;terminationReason=reason;try{process.kill(-child.pid,'SIGKILL');}catch{child.kill('SIGKILL');}};
@@ -210,7 +233,7 @@ export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=90000,
     const streamEvidence=emptyEvidence();
     let invalidStream=false,credentialEcho=false,outputCategory=3;
     const containsCredential=text=>credentialValues.some(value=>text.includes(value));
-    const stream=task.repositoryBinding?repositoryEventStream(line=>{
+    const stream=(task.repositoryBinding||task.notes)?repositoryEventStream(line=>{
       if(containsCredential(line))credentialEcho=true;
       outputCategory=Math.min(outputCategory,cliFailureCategory(line));
       try{
@@ -237,7 +260,7 @@ export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=90000,
       if(!pendingSnapshot)pendingSnapshot=captureCredential().finally(()=>{pendingSnapshot=null;});
     },500):null;
     child.stdin.on('error',()=>{});
-    child.stdin.end('Execute the task below in this isolated workspace. Do not use GitHub, merge, deploy, or request API keys. Use shell commands to verify your work. If blocked, explain why.\n\n'+task.instructions);
+    child.stdin.end('Execute the task below in this isolated workspace. Do not use GitHub, merge, deploy, or request API keys. Use shell commands to verify your work. If blocked, explain why.\n\n'+task.instructions+notesContext);
     let exitCode;
     try {exitCode=await exited;} finally {
       clearTimeout(timer);
@@ -264,16 +287,20 @@ export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=90000,
       evidence=stream?streamEvidence:parseEvents(output);
     } catch {return {state:'failed',reason:'invalid_codex_event_stream'};}
     await rm(authDir,{recursive:true,force:true});
-    if (exitCode!==0 || evidence.failed || !evidence.turnCompleted || !evidence.threadId || (!task.repositoryBinding&&evidence.commandCount<1) || !evidence.finalMessage) {
+    if (exitCode!==0 || evidence.failed || !evidence.turnCompleted || !evidence.threadId || (!task.repositoryBinding&&!task.notes&&evidence.commandCount<1) || !evidence.finalMessage) {
       const category=['unsupported_option','authentication','sandbox','unclassified'][Math.min(outputCategory,cliFailureCategory(diagnostic+'\n'+output))];
       return {state:'blocked',reason:`codex_execution_not_verified_exit_${Number.isInteger(exitCode)?exitCode:'unknown'}_${category}`,result:progress.snapshot()};
     }
     let agentOutcome=null;
-    if(task.repositoryBinding){
+    if(task.repositoryBinding||task.notes){
       try{agentOutcome=JSON.parse(evidence.finalMessage);}catch{return {state:'blocked',reason:'repository_outcome_invalid'};}
       if(!agentOutcome||typeof agentOutcome!=='object'||Object.keys(agentOutcome).some(k=>!['status','summary','blockers'].includes(k))||Buffer.byteLength(JSON.stringify(agentOutcome))>32000||!['completed','blocked'].includes(agentOutcome.status)||typeof agentOutcome.summary!=='string'||!agentOutcome.summary.trim()||!Array.isArray(agentOutcome.blockers)||agentOutcome.blockers.length>20||agentOutcome.blockers.some(item=>typeof item!=='string'||!item.trim()||item.length>1000))return {state:'blocked',reason:'repository_outcome_invalid'};
       evidence.finalMessage=agentOutcome.summary;
-      if(agentOutcome.status==='blocked')return {state:'blocked',reason:'repository_agent_blocked',result:{operation:'codex_exec',taskId:task.taskId,billingMode:'included_subscription',startedAt,completedAt:new Date().toISOString(),exitCode,...evidence,executionProgress:progress.snapshot().executionProgress,blockers:agentOutcome.blockers.length?agentOutcome.blockers:[agentOutcome.summary]}};
+      if(agentOutcome.status==='blocked'&&task.notes){
+        try{await postWorkerBlocker(task.notes,agentOutcome,createHash('sha256').update(JSON.stringify([task.notes.attemptId,task.executionSlice??0,'blocker'])).digest('hex').slice(0,32).replace(/(.{8})(.{4})(.{4})(.{4})(.{12})/,'$1-$2-$3-$4-$5'),notesFetch);}
+        catch{return {state:'failed',reason:'task_notes_unavailable',result:progress.snapshot()};}
+      }
+      if(agentOutcome.status==='blocked')return {state:'blocked',reason:task.repositoryBinding?'repository_agent_blocked':'task_agent_blocked',result:{...(notesRead?{notesRead}:{}),operation:'codex_exec',taskId:task.taskId,billingMode:'included_subscription',startedAt,completedAt:new Date().toISOString(),exitCode,...evidence,executionProgress:progress.snapshot().executionProgress,blockers:agentOutcome.blockers.length?agentOutcome.blockers:[agentOutcome.summary]}};
       if(agentOutcome.blockers.length)return {state:'blocked',reason:'repository_outcome_inconsistent'};
       if(evidence.commandCount<1)return {state:'blocked',reason:'repository_no_successful_verification_command'};
     }
@@ -284,7 +311,7 @@ export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=90000,
     }
     const artifacts=task.repositoryBinding?[]:(await Promise.all(['result.json','solution.mjs'].map(name=>collectArtifact(workspace,name)))).filter(Boolean);
     if(artifacts.some(file=>containsCredential(file.content)))return {state:'blocked',reason:'credential_output_rejected'};
-    const result={operation:'codex_exec',taskId:task.taskId,billingMode:'included_subscription',startedAt,completedAt:new Date().toISOString(),exitCode,...evidence,artifacts,verification,...(agentOutcome?{agentOutcome,executionProgress:progress.snapshot().executionProgress}:{})};
+    const result={...(notesRead?{notesRead}:{}),operation:'codex_exec',taskId:task.taskId,billingMode:'included_subscription',startedAt,completedAt:new Date().toISOString(),exitCode,...evidence,artifacts,verification,...(agentOutcome?{agentOutcome,executionProgress:progress.snapshot().executionProgress}:{})};
     if (Buffer.byteLength(JSON.stringify(result))>48000) return {state:'blocked',reason:'codex_result_exceeded_limit'};
     return {state:'completed',result};
   } catch {return {state:'blocked',reason:'runtime_execution_error'};}

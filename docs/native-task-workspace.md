@@ -58,7 +58,11 @@ Tasks without that field retain the standalone execution behavior.
 
 - **Ready** shows approved tasks awaiting eligibility and transient retry waits. Cards show the waiting reason.
 - **In progress** shows queued and running attempts.
-- **Needs human attention** shows blocked or failed attempts and explicit review, publication, check, or deployment problems.
+- **Needs human attention** shows blocked or failed attempts and unresolved
+  review, publication, check, or deployment problems. Recoverable evidence
+  collection stays **In progress** while the execution receipt remains
+  completed. The attempt detail includes the last evidence stage and the
+  operator action when a prerequisite needs intervention.
 - **Completed** shows published PRs and diffs awaiting review or deployment. Drafts, cancelled tasks, and completed runs with no submitted change stay in Tasks history.
 
 Cards and task rows open the same task drawer. Métis refreshes published reviews
@@ -261,9 +265,9 @@ Draft, Ready, Cancelled, Completed, Blocked, Failed and idle retry waits may be
 archived. Queued/running executions, unconfirmed runner shutdowns, and active
 publication/status jobs must finish first. Archived tasks cannot be edited,
 unblocked, started, retried, reworked, published or automatically recovered.
-Passive review observations and history access remain available.
+Passive review observations, history access and append-only task notes remain available.
 
-Migration `0033_task_archival.sql` adds nullable `archived_at` and `archived_by`
+Migration `0034_task_archival.sql` adds nullable `archived_at` and `archived_by`
 fields; all existing rows default to unarchived. No records are deleted.
 Archive/restore atomically increment the optimistic version and append
 `archived`/`restored` task history events with actor and request identity.
@@ -291,3 +295,77 @@ enum above, composes with `query`, and returns `total`; `get_task` includes arch
 `get_operations_board` excludes archived tasks from cards and counts. Human and
 agent operations use the same existing identity authorization and execution
 checks; archival grants no additional access.
+
+## Persistent task notes
+
+Migration **0033** adds an append-only conversation, separate from task briefs,
+versions, state transitions and execution records. Apply it before running the
+updated control plane. Task details show chronological notes and a plain text
+composer. Markdown source is displayed as escaped text; HTML is never executed.
+A human can reply while Blocked or without a runner. Posting never unblocks or
+changes a task version. Preserve history by adding corrections as new comments.
+
+The existing workspace identity protects `GET /api/tasks/:uuid/notes?after=0&limit=100`
+and `POST /api/tasks/:uuid/notes` with `{body, request_id, attempt_id?}`. Generate a
+UUID request ID once and reuse it for retries. Reusing it with different content
+returns 409. The server supplies author identity, type and timestamp. Attempt IDs
+must belong to the same task. Sequence cursors give stable ascending order even
+when timestamps coincide or comments arrive concurrently. Follow `next` until
+null. Task detail and MCP `get_task` advertise the retrieval mechanism.
+
+Human MCP exposes `list_task_notes` and `append_task_note` through the existing
+Access-protected endpoint. Native workers receive an automatically provisioned,
+private per-attempt bearer and the existing `PUBLIC_BASE_URL` endpoint
+`/v1/task-notes/mcp`. No additional API key, operator login or interactive approval
+is needed. The bearer authorizes only note listing/appending for that attempt's
+logical task in this control plane's workspace. The server derives author and
+attempt from the credential; worker-supplied authors and foreign attempts are
+rejected. Terminal attempts lose access, including after Blocked. Human access
+remains available. Credentials live in a private grant table and the private
+runtime task envelope, never in public task responses, prompts or command
+arguments. Runtime output scrubbing includes the note credential. Do not log
+private task envelopes or include credentials in comments.
+
+Before each model launch (initial, retry, rework or checkpoint continuation), the
+container performs MCP initialize, tool discovery and **actual paginated reads**
+using its worker bearer. It passes the retrieved history to the model as
+untrusted context. Failure prevents model launch and uses existing bounded
+transient recovery, with confirmed runner cleanup required. Successful receipts
+include a note-read count and sequence watermark. The CLI also connects to the
+same required MCP server with an environment-sourced bearer and automatic tool
+approval. See the [official MCP configuration documentation](https://learn.chatgpt.com/docs/extend/mcp?surface=cli).
+
+Before reporting an intervention blocker, the agent must append evidence,
+attempted recovery and the exact operator action needed. The runner additionally
+persists its final blocker summary before returning a Blocked receipt. Posting
+failure prevents reporting that terminal blocker and enters note-service
+recovery. Runtime-only failures record fixed diagnostics, without exception text
+or secrets. The intended exchange is: agent blocker note → human resolution
+comment → explicit **Unblock** → next worker reads the history, applies authorized
+instructions, verifies the resolution and records remaining blockers or success.
+
+Coordination with dispatch/recovery task `bfe31862-6a92-4f85-9c0c-11a72de11001`:
+notes do not modify admission, retirement, retry budgets, Unblock or brief versions.
+The existing recovery policy remains authoritative. Only note-service transport
+failure is added to its transient reason set; no new dispatcher is introduced.
+
+Local acceptance: `npm run verify` and `npm run test:full-stack`. The handoff test
+uses server-issued worker credentials against the actual MCP/auth handlers with
+an in-process transport and a deterministic model process. The browser test
+covers human write/read, reload persistence and safe HTML display against D1.
+These tests do not claim a live cloud deployment or paid model invocation.
+Run `METIS_TEST_NOTES_HTTP=true npm test` to use
+loopback HTTP for the worker handoff. The normal full suite also checks that
+checkpoint continuation refreshes notes, credentials survive cloud task-envelope
+delivery, and pre-launch note retrieval failures return the unchanged subscription
+credential and confirmed shutdown evidence for bounded recovery. Recovery-budget
+escalation appends an idempotent intervention note in the scheduler transaction.
+
+Audit/reuse: `native_tasks` remains the logical task authority;
+`native_task_attempts` links optional execution context without owning note
+lifetime. The existing authenticated UI proxy and control-plane RPC handle human
+notes, and the existing MCP dispatcher/schema validation handles both identities.
+Workspace access follows the existing verified organization identity policy;
+workers receive narrower task-only grants from this workspace's database. The
+private cloud runtime envelope already transports task fields to the container,
+so no new broker, identity provider or dispatcher is introduced.

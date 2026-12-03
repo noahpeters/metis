@@ -6,8 +6,12 @@ or mark a draft Ready and the durable scheduler queues eligible work. Dependenci
 and capacity defer admission; transient failures retry with persisted backoff.
 Persistent blockers require `unblock_task` after resolving the recorded condition;
 Unblock returns work to Ready for scheduling without another start confirmation.
-Review submission, rework, publication retry,
-and status refresh use the existing provider adapters and operator permissions.
+Use `get_execution_attempt` to inspect a publication blocker, evidence and
+retry status. `recover_review_evidence` queues capture against the original
+completed change. `retry_review_publication` retries delivery. For an already
+merged GitHub PR, `reconcile_review_publication` verifies its tree against the
+saved change and links its existing review. These operations use the existing
+provider adapters and operator permissions.
 Human review, merge, and deployment continue through the existing workflow.
 
 ## Configure the direct connection
@@ -50,3 +54,11 @@ use `"archived"` or `"all"` to find retained tasks. `get_task` reads archived ta
 and returns archival metadata; Operations excludes them. See
 [native task archival](native-task-workspace.md#reversible-archival) for conflicts,
 repeat behavior, dependency rules and native API equivalents.
+
+After a release, compare the authenticated direct endpoint's `tools/list`
+with the installed connector's tool inventory. Verify `unblock_task`,
+`recover_review_evidence`, `retry_review_publication`, and
+`reconcile_review_publication`. The server generates this inventory from
+`src/chatgpt-mcp.mjs`. If these tools are present on the direct endpoint and
+absent in the installed private app, refresh its imported tool definitions and
+republish the private app. The Worker release updates the direct endpoint.

@@ -1,7 +1,9 @@
+import {recordRuntimeNote,recoveryBudgetNote} from './task-notes.mjs';
 // Only explicit transport/service failures with shutdown evidence permit a new
 // execution. Authentication, authority, model blockers and ambiguous outcomes
 // require intervention. Never infer retry safety from free capacity alone.
 const transientReasons=new Set([
+  'task_notes_unavailable',
   'credential_broker_unavailable','container_result_timeout','container_process_exited','container_receipt_missing',
   ...['startup','request','response','result','launch','proxy','proxy_startup'].flatMap(phase=>
     ['capacity','unavailable','timeout','connection'].map(category=>`container_${phase}_${category}`)),
@@ -54,7 +56,8 @@ export async function persistNativeReceipt(env,native,receipt,encoded,error,exec
     env.DB.prepare(`INSERT INTO native_task_history(task_id,attempt_id,kind,actor,evidence_json)
       SELECT id,?,'retry_budget_exhausted','scheduler',scheduling_blocker_json
       FROM native_tasks WHERE id=? AND changes()=1 AND json_extract(scheduling_blocker_json,'$.attempt_id')=?`)
-      .bind(native.id,native.task_id,native.id)
+      .bind(native.id,native.task_id,native.id),
+    recoveryBudgetNote(env.DB,native.task_id)
   ]);
 }
 
@@ -63,6 +66,7 @@ export async function planNativeRpcRecovery(env,native,expectedSlice=native.rpc_
   if(!task || task.archived_at!==null)return;
   const since=native.rpc_failure_since??Math.floor(Date.now()/1000);
   if(Math.floor(Date.now()/1000)-since>=recoveryPolicy(env).budget) {
+    await recordRuntimeNote(env,native,{state:'blocked',reason:'receipt_recovery_budget_exhausted'},expectedSlice);
     await env.DB.prepare("UPDATE standalone_tasks SET state='blocked',error='Dispatch/runtime receipt recovery budget exhausted; restore service, inspect evidence and retire runner, then Unblock',updated_at=unixepoch() WHERE id=? AND state IN ('queued','running') AND EXISTS (SELECT 1 FROM native_task_attempts a WHERE a.id=standalone_tasks.id AND a.rpc_execution_slice IS ?)").bind(native.id,expectedSlice).run();
   } else {
     await env.DB.batch([

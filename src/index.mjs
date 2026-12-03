@@ -1,3 +1,5 @@
+import {authenticateNoteWorker,taskNotes} from './task-notes.mjs';
+import {chatgptMcp} from './chatgpt-mcp.mjs';
 import { scheduleBoardObservations } from './native-task-board.mjs';
 import { executeNativeAttempt, flushNativeOutbox, reconcileNativeRunnerStops, expireUnstartedForceRuns, reconcileNativeTasks } from './native-tasks.mjs';
 import { executeRepositoryPublication, flushRepositoryPublications } from './repository-publication.mjs';
@@ -16,6 +18,29 @@ const retiredMessageTypes = new Set(['intake', 'dispatch', 'revision']);
 export default {
   async fetch(request, env) {
     const { pathname } = new URL(request.url);
+    const notePath=/^\/v1\/tasks\/([0-9a-f-]+)\/notes$/.exec(pathname);
+    if(notePath) {
+      const identity=await authenticateNoteWorker(request,env);
+      if(!identity)return Response.json({error:'Unauthorized'},{status:401});
+      let body={};
+      if(request.method==='GET') {
+        const params=new URL(request.url).searchParams;
+        for(const key of ['after','limit'])if(params.has(key))body[key]=Number(params.get(key));
+      }else if(request.method==='POST') {
+        const raw=await request.text();if(new TextEncoder().encode(raw).length>40000)return new Response(null,{status:413});
+        try{body=JSON.parse(raw);}catch{return new Response(null,{status:400});}
+      }else return new Response(null,{status:405});
+      return taskNotes(identity,request.method,notePath[1],body,env);
+    }
+    if(pathname==='/v1/task-notes/mcp') {
+      const identity=await authenticateNoteWorker(request,env);
+      if(!identity)return Response.json({error:'Unauthorized'},{status:401});
+      if(request.method!=='POST')return new Response(null,{status:405});
+      const raw=await request.text();
+      if(new TextEncoder().encode(raw).length>40000)return new Response(null,{status:413});
+      let message;try{message=JSON.parse(raw);}catch{return new Response(null,{status:400});}
+      return chatgptMcp(identity,message,env);
+    }
     if (request.method === 'POST' && pathname === '/v1/repositories/store') return repositoryStore(request, env);
     if (request.method === 'POST' && pathname === '/v1/standalone/tasks') return submitStandalone(request, env);
     if (request.method === 'GET' && /^\/v1\/standalone\/tasks\/[0-9a-f-]+$/.test(pathname)) {

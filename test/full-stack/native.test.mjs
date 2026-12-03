@@ -41,7 +41,7 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   const mf = new Miniflare(convertV4MiniflareOptions({
     compatibilityDate: "2026-08-30", cf: false, log: new Log(LogLevel.WARN),
     workers: [
-      { name: "control-plane", compatibilityFlags: ["rpc"], modules: controlPlaneModules, modulesRoot: root, d1Databases: { DB: "round-trip" }, bindings: { STANDALONE_CODEX_ENABLED: "true", NATIVE_CODEX_CAPACITY: "1", REPOSITORY_ADMIN_EMAILS: "tester@from-trees.com" }, serviceBindings: { CODEX_RUNTIME: "repository-fixture" },
+      { name: "control-plane", compatibilityFlags: ["rpc"], modules: controlPlaneModules, modulesRoot: root, d1Databases: { DB: "round-trip" }, bindings: { PUBLIC_BASE_URL:"http://control-plane", STANDALONE_CODEX_ENABLED: "true", NATIVE_CODEX_CAPACITY: "1", REPOSITORY_ADMIN_EMAILS: "tester@from-trees.com" }, serviceBindings: { CODEX_RUNTIME: "repository-fixture" },
         queueProducers: { DISPATCH_QUEUE: "repository-dispatch" },
         queueConsumers: { "repository-dispatch": { maxBatchTimeout: 0, retryDelay: 0 } },
         workflows: { REPOSITORY_EXECUTION: { name: "test-repository-execution", className: "RepositoryExecution" } } },
@@ -149,6 +149,14 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   await page.getByRole("heading",{name:/^#[0-9]+ Prepare task context$/}).waitFor();
   const parentId=new URL(page.url()).pathname.split('/')[2];
   assert.equal(JSON.parse((await db.prepare("SELECT data_json FROM native_tasks WHERE id=?").bind(parentId).first()).data_json).project,"Metis");
+  await page.getByRole('textbox',{name:'Comment',exact:true}).fill('Human resolution: use fixture v2. <script>window.notesInjected=true</script> **Markdown**');
+  await page.getByRole('button',{name:'Post comment',exact:true}).click();
+  await page.getByRole('list',{name:'Task notes',exact:true}).getByText(/Human resolution: use fixture v2/).waitFor();
+  assert.equal(await page.evaluate(()=>window.notesInjected),undefined);
+  await page.reload();
+  await page.getByRole('list',{name:'Task notes',exact:true}).getByText(/Human resolution: use fixture v2/).waitFor();
+  const noteRow=await db.prepare('SELECT author_id,author_type,body FROM native_task_notes WHERE task_id=?').bind(parentId).first();
+  assert.equal(noteRow.author_id,'tester@from-trees.com');assert.equal(noteRow.author_type,'human');
   await page.getByRole("button",{name:"New task",exact:true}).click();
   await page.getByLabel("Title",{exact:true}).fill("Execute dependent task");
   await page.getByRole("textbox",{name:"Instructions",exact:true}).fill("Use the prepared context to write and test code.");
@@ -341,6 +349,27 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
     .bind(JSON.stringify({review:{state:'integrated'},integration:{state:'integrated',revision:'landed'},deployment:{state:'succeeded',revision:'landed'}}),attemptId).run();
   await card.waitFor({state:"hidden",timeout:10000});
   assert.equal(diagnostics.filter((line) => line.startsWith("[pageerror]")).length, 0);
+
+  const missingEvidence = {state:'recovering',reason:'review_ui_evidence_required',detail:{
+    message:'The completed change needs a valid before/after UI comparison.',
+    evidence:{attemptId,stage:'after',code:'ui_capture_failed'},
+  }};
+  const setPublication = value => db.prepare(`UPDATE standalone_tasks
+    SET result_json=json_set(result_json,'$.repository.publication',json(?)) WHERE id=?`)
+    .bind(JSON.stringify(value),attemptId).run();
+  await setPublication(missingEvidence);
+  const recoveringCard = page.getByRole('region',{name:'In progress',exact:true}).getByRole('link',{name:/Prepare task context/});
+  await recoveringCard.getByText('Automatic review publication recovery',{exact:true}).waitFor();
+  await setPublication({...missingEvidence,state:'blocked',detail:{
+    ...missingEvidence.detail,
+    whyAutomationStopped:'The repository has no usable trusted capture command.',
+    requiredAction:'Configure the trusted review capture command, then request evidence recovery.',
+  }});
+  const attentionCard = page.getByRole('region',{name:'Needs human attention',exact:true}).getByRole('link',{name:/Prepare task context/});
+  await attentionCard.getByText(/Configure the trusted review capture command/).waitFor();
+  await page.goto(`https://localhost/tasks/${parentId}/attempts/${attemptId}`);
+  await page.getByText('The repository has no usable trusted capture command.',{exact:true}).waitFor();
+  await page.getByRole('button',{name:'Recover review evidence',exact:true}).waitFor();
 
   const continuationTask=crypto.randomUUID(),run=crypto.randomUUID(),email="tester@from-trees.com";
   const created=await mcp.nativeTasks(email,"POST","/api/tasks",{

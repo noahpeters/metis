@@ -100,7 +100,7 @@ const server=createServer(async(req,res)=>{
     if(used)return send({state:'blocked',reason:'container_already_used'},409);
     const config=publisherConfig??repositoryConfig;
     const delivery=req.headers['x-metis-artifacts-delivery'];
-    if(config?.artifactsCredential&&(publisherConfig||!task.executionId)){
+    if(config?.artifactsCredential&&(publisherConfig||task.repositoryOperation!=='observe')){
       if(typeof delivery!=='string')return send({state:'blocked',reason:'artifacts_credential_delivery_missing'},403);
       artifactsInbox=createArtifactsInbox(delivery,{remote:config.remote,scope:publisherConfig?'write':'read'});
     }
