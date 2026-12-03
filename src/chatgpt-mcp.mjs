@@ -98,6 +98,9 @@ define('get_execution_attempt', 'Read one attempt’s latest progress, blockers,
     const progress = row.result?.executionProgress ?? row.observed_progress?.executionProgress;
     return Response.json({
       ...summarizeAttempt(row), containerStopped: row.result?.containerStopped, runnerRetired: row.result?.runnerRetired,
+      containerStopForced: row.result?.containerStopForced, credentialCheckin: row.result?.credentialCheckin,
+      artifactsCredentialRevocation: row.result?.artifactsCredentialRevocation,
+      executionRecord: row.execution_record, checkpoint: row.checkpoint, containerPoll: row.result?.containerPoll,
       blockers: row.result?.blockers, observedAt: row.observed_progress?.updated_at,
       progress: progress && { elapsedMs: progress.elapsedMs, lastEvent: progress.lastEvent, commandCount: progress.commands?.length },
       events: events.filter(event => event.task_id === row.id).slice(-50).map(event => ({ state: event.state, at: event.created_at })),

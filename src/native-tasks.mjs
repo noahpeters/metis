@@ -11,7 +11,17 @@ const fail = (message,status=400)=>json({error:{message}},status);
 const attemptsSQL = `SELECT a.*,s.state,s.error,CASE WHEN a.force_immediate=0 THEN s.created_at END AS queued_at,s.execution_started_at,s.updated_at,s.result_json,p.value AS progress_json,CASE WHEN json_extract(s.result_json,'$.repository.publication.reason')='${uiEvidenceRequired}'
   AND json_extract(s.result_json,'$.repository.publication.detail') IS NULL THEN
     ${legacyUiEvidenceSQL}
-  END AS evidence_record_json,p.updated_at AS progress_updated_at,(SELECT j.state FROM repository_publication_jobs j WHERE j.attempt_id=a.id ORDER BY j.created_at DESC,j.rowid DESC LIMIT 1) AS publication_job_state,(SELECT j.retry_at FROM repository_publication_jobs j WHERE j.attempt_id=a.id AND j.state IN ('queued','running')) AS publication_retry_at FROM native_task_attempts a JOIN standalone_tasks s ON s.id=a.id LEFT JOIN repository_records p ON p.key='progress:'||a.id`;
+  END AS evidence_record_json,p.updated_at AS progress_updated_at,
+  CASE WHEN json_valid(r.value) THEN json_object('state',json_extract(r.value,'$.state'),
+    'executionSlice',json_extract(r.value,'$.slice'),'updatedAt',r.updated_at) END AS execution_record_json,
+  CASE WHEN json_valid(c.value) THEN json_object('status',json_extract(c.value,'$.status'),
+    'executionSlice',json_extract(c.value,'$.executionSlice'),'startedAtMs',json_extract(c.value,'$.startedAtMs'),
+    'endedAtMs',json_extract(c.value,'$.endedAtMs')) END AS checkpoint_json,
+  (SELECT j.state FROM repository_publication_jobs j WHERE j.attempt_id=a.id ORDER BY j.created_at DESC,j.rowid DESC LIMIT 1) AS publication_job_state,(SELECT j.retry_at FROM repository_publication_jobs j WHERE j.attempt_id=a.id AND j.state IN ('queued','running')) AS publication_retry_at FROM native_task_attempts a JOIN standalone_tasks s ON s.id=a.id LEFT JOIN repository_records p ON p.key='progress:'||a.id
+  LEFT JOIN repository_records r ON r.key='execution:'||a.id
+  LEFT JOIN repository_records c ON c.key=(SELECT key FROM repository_records
+    WHERE key>='checkpoint:'||a.id||':' AND key<'checkpoint:'||a.id||';'
+    ORDER BY updated_at DESC,CAST(substr(key,length('checkpoint:'||a.id||':')+1) AS INTEGER) DESC LIMIT 1)`;
 const tasksSQL = `SELECT t.*,s.state AS execution_state,s.error,json_object('containerStopped',json_extract(s.result_json,'$.containerStopped'),'runnerRetired',json_extract(s.result_json,'$.runnerRetired'),'blockers',json_extract(s.result_json,'$.blockers'),'credentialCheckin',json_extract(s.result_json,'$.credentialCheckin')) AS blocker_evidence_json,s.id AS attempt_id,${taskStateSQL} AS effective_state,${eligibilitySQL} AS waiting_reason FROM native_tasks t LEFT JOIN standalone_tasks s ON s.id=${latestSQL}`;
 const bindingPattern = /^[a-z][a-z0-9_-]{0,63}$/;
 const taskLimit = 200;
@@ -21,14 +31,17 @@ function taskView(row) {
   return {...task,data:JSON.parse(data_json),state:effective_state,blocker:task.scheduling_blocker_json?JSON.parse(task.scheduling_blocker_json):['blocked','failed'].includes(effective_state)?{reason:task.error,attempt_id:task.attempt_id,evidence:JSON.parse(blocker_evidence_json),required_intervention:'Inspect evidence, resolve the condition, then Unblock. Runner retirement is required before dispatch.'}:null};
 }
 function attemptView(row) {
-  const {result_json,progress_json,progress_updated_at,evidence_record_json,repository_authority_json,...attempt}=row;
+  const {result_json,progress_json,progress_updated_at,evidence_record_json,repository_authority_json,execution_record_json,checkpoint_json,...attempt}=row;
   const result=result_json?JSON.parse(result_json):null;
   const publication=result?.repository?.publication;
   if(publication?.reason===uiEvidenceRequired&&!publication.detail)publication.detail=legacyUiEvidenceDetail(row.id,evidence_record_json?JSON.parse(evidence_record_json):null);
   if(publication?.observation&&!publication.detail)publication.detail=reviewAttentionDetail(publication.observation,row.id);
   let progress=null;try{progress=safeExecutionProgress(JSON.parse(progress_json));}catch{}
   const observed_progress=progress?{...progress,updated_at:progress_updated_at,running:row.state==='running'}:null;
-  return {...attempt,result,observed_progress,thread_id:result?.threadId??observed_progress?.threadId??null,url:`/tasks/${row.task_id}/attempts/${row.id}`};
+  return {...attempt,result,observed_progress,
+    execution_record:execution_record_json?JSON.parse(execution_record_json):null,
+    checkpoint:checkpoint_json?JSON.parse(checkpoint_json):null,
+    thread_id:result?.threadId??observed_progress?.threadId??null,url:`/tasks/${row.task_id}/attempts/${row.id}`};
 }
 export async function nativeTasksForIdentity(email,method,path,body,env,repositoryBinding=null,{initialPhase='draft',includeCreationState=false,query=null}={}) {
   if (!emailAllowed(email)) return fail('A verified from-trees.com identity is required',403);

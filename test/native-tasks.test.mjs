@@ -285,7 +285,12 @@ test('authenticated task API exposes isolated progress while running, preserves 
  const f=fixture(t),id=await f.create('Live'),other=await f.create('Other');await f.action(id,'ready');const attempt=crypto.randomUUID();await f.action(id,'start',{attempt_id:attempt});f.sql.prepare("UPDATE standalone_tasks SET state='running' WHERE id=?").run(attempt);
  const progress={threadId:'11111111-1111-4111-8111-111111111111',commandCount:1,private:'do not expose',executionProgress:{elapsedMs:5000,idleMs:1000,lastEvent:'item.completed:command_execution',commands:[{hint:'pnpm_test',status:'running',elapsedMs:4000,startedMs:1000,outputTail:'<script>test failure</script>'}],commandsTruncated:0,lastCommand:null}};
  f.sql.prepare('INSERT INTO repository_records(key,value,updated_at) VALUES(?,?,?)').run('progress:'+attempt,JSON.stringify(progress),100);
+ const insert=f.sql.prepare('INSERT INTO repository_records(key,value,updated_at) VALUES(?,?,?)');
+ insert.run('execution:'+attempt,JSON.stringify({slice:0,state:'running',private:'do not expose'}),90);
+ insert.run('checkpoint:'+attempt+':0',JSON.stringify({executionSlice:0,status:'started',startedAtMs:101000,private:'do not expose'}),101);
  let d=await f.get(id);assert.equal(d.attempts[0].state,'running');assert.equal(d.attempts[0].result,null);assert.equal(d.attempts[0].thread_id,progress.threadId);assert.equal(d.attempts[0].observed_progress.updated_at,100);assert.equal(d.attempts[0].observed_progress.running,true);assert.equal(d.attempts[0].observed_progress.private,undefined);assert.equal((await f.get(other)).attempts.length,0);assert.equal((await f.request('GET','/'+id,null,'outsider@example.com')).status,403);
+ assert.deepEqual(d.attempts[0].execution_record,{executionSlice:0,state:'running',updatedAt:90});
+ assert.deepEqual(d.attempts[0].checkpoint,{executionSlice:0,status:'started',startedAtMs:101000,endedAtMs:null});
  f.sql.prepare("UPDATE standalone_tasks SET state='blocked' WHERE id=?").run(attempt);d=await f.get(id);assert.equal(d.attempts[0].observed_progress.running,false);assert.equal(d.attempts[0].state,'blocked');
  f.sql.prepare('UPDATE repository_records SET value=? WHERE key=?').run('invalid','progress:'+attempt);assert.equal((await f.get(id)).attempts[0].observed_progress,null);
 });

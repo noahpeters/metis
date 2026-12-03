@@ -21,10 +21,10 @@ export class FileRepositoryStore {
 // durable content service. Request/response bodies never enter model context.
 export class HttpRepositoryStore {
   constructor({origin,token,fetchImpl=fetch}){const u=new URL(origin);check(u.protocol==='https:'&&!u.username&&!u.password&&!u.search&&!u.hash,'invalid_store_origin');this.origin=origin.replace(/\/$/,'');this.token=token;this.fetchImpl=fetchImpl;}
-  async call(action,body){let r;try{r=await this.fetchImpl(this.origin,{method:'POST',redirect:'error',headers:{authorization:'Bearer '+this.token,'content-type':'application/json'},body:JSON.stringify({action,...body,...(this.lease??{})}),signal:AbortSignal.timeout(60000)});}catch{throw new AdapterError('repository_store_unavailable');}check(r.ok,'repository_store_rejected');return r.json();}
+  async call(action,body,timeoutMs=60000){let r;try{r=await this.fetchImpl(this.origin,{method:'POST',redirect:'error',headers:{authorization:'Bearer '+this.token,'content-type':'application/json'},body:JSON.stringify({action,...body,...(this.lease??{})}),signal:AbortSignal.timeout(timeoutMs)});}catch{throw new AdapterError('repository_store_unavailable');}check(r.ok,'repository_store_rejected');return r.json();}
   async put(bytes){bytes=Buffer.from(bytes);check(bytes.length<=5*1024*1024,'content_too_large');const content=await this.call('put',{bytes:bytes.toString('base64')});check(content.sha256===sha256(bytes),'content_integrity_failed');return content;}
   async get(content){const {bytes}=await this.call('get',{content}),data=Buffer.from(bytes,'base64');check(sha256(data)===content.sha256,'content_integrity_failed');return data;}
   read(key){return this.call('read',{key});}
-  save(key,value){return this.call('save',{key,value});}
+  save(key,value,timeoutMs){return this.call('save',{key,value},timeoutMs);}
   async lock(changeId,fn){const owner=randomUUID();await this.call('lock',{changeId,owner});this.lease={changeId,owner};try{return await fn();}finally{try{await this.call('unlock',{changeId,owner});}finally{this.lease=null;}}}
 }
