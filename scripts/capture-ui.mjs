@@ -32,7 +32,7 @@ const env = {
       {id:attemptId,number:124,title:'Verify the runner receipt',lane:'in_progress',state:'running',waiting_reason:'receipt_retry',repositoryBinding:'metis-sandbox'},
       {id:'attention-fixture',number:125,title:'Resolve branch feedback',lane:'attention',repositoryBinding:'cabinitron'},
       {id:'completed-fixture',number:126,title:'Review the submitted update',lane:'completed',repositoryBinding:'metis'},
-    ]}:path==='/api/tasks'?{tasks:[taskFixture().task],bindings:[]}:taskFixture())};},
+    ]}:path==='/api/tasks'?{tasks:[taskFixture().task],bindings:[],total:1,order_version:0}:taskFixture())};},
   },
 };
 
