@@ -1,23 +1,15 @@
+import {TaskPriorityQueue} from './task-priority.jsx';
 import { useEffect, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { Badge, Button, MenuButton, Panel, Section, Select, SidePanel, Status, TextInput, WorkspaceHeader, gap, layout } from '@from-trees/ui';
+import { Badge, Button, MenuButton, Panel, Section, Select, SidePanel, Status, WorkspaceHeader, gap, layout } from '@from-trees/ui';
 import { dateTime, InventoryTable, styles, Workspace } from './workspace.jsx';
 import { TaskDialog, ReworkDialog, ForceRunDialog, ArchivalDialog, UnblockWithInstructionsDialog } from './task-dialogs.jsx';
 import { AttemptPanel } from './task-attempt.jsx';
 import { TaskBoard } from './task-board.jsx';
 import { waitingReasonLabel } from './waiting-label.mjs';
 
-const states = ['draft', 'ready', 'queued', 'running', 'retry_wait', 'completed', 'blocked', 'failed', 'cancelled'];
 const stateTone = state => ({ completed: 'success', blocked: 'warning', failed: 'danger' })[state] ?? 'neutral';
-const stateFilter = [{ id: 'state', label: 'Status', options: states.map(value => ({ value, label: value })) }];
-const stateColumn = { id: 'state', label: 'Status', kind: 'status', sortable: true, filterValue: row => row.state, value: row => ({ label: row.state + (row.archived_at ? ' · Archived' : ''), tone: stateTone(row.state) }) };
-const taskColumns = [
-  { id: 'title', label: 'Task', kind: 'text', sortable: true, fillWidth: true, value: row => `#${row.number} ${row.title}` },
-  stateColumn,
-  { id: 'waiting', label: 'Waiting for', kind: 'text', value: row => waitingReasonLabel(row.waiting_reason) },
-  { id: 'repository', label: 'Repository binding', kind: 'text', sortable: true, value: row => row.data.repositoryBinding ?? 'Standalone' },
-  { id: 'created', label: 'Created', kind: 'date', sortable: true, value: row => row.created_at ? row.created_at * 1000 : null },
-];
+const stateColumn = { id: 'state', label: 'Status', kind: 'status', sortable: true, value: row => ({ label: row.state, tone: stateTone(row.state) }) };
 const attemptColumns = [
   { id: 'attempt', label: 'Attempt', kind: 'text', fillWidth: true, value: row => row.id },
   stateColumn,
@@ -38,10 +30,6 @@ export function Tasks({ page = 'tasks' }) {
   const [path, setPath] = useState(location.pathname);
   const [, , taskId, , attemptId] = path.split('/');
   const [snapshot, setSnapshot] = useState(null);
-  const [queueSnapshot, setQueueSnapshot] = useState(null);
-  const [search, setSearch] = useState('');
-  const [repositoryFilter, setRepositoryFilter] = useState('');
-  const [archivalFilter, setArchivalFilter] = useState('unarchived');
   const [refreshKey, setRefreshKey] = useState(0);
   const [loadError, setLoadError] = useState('');
   const [actionError, setActionError] = useState('');
@@ -57,7 +45,7 @@ export function Tasks({ page = 'tasks' }) {
   }, []);
 
   useEffect(() => {
-    if (isBoard && !taskId) return;
+    if (!taskId) return;
     const controller = new AbortController();
     let loading = false;
     const run = async () => {
@@ -65,15 +53,9 @@ export function Tasks({ page = 'tasks' }) {
       loading = true;
       try {
         const options = { signal: controller.signal };
-        const binding = taskId ? '' : repositoryFilter;
-        const params=new URLSearchParams({archival:archivalFilter});
-        if(binding)params.set('repositoryBinding',binding);
-        if(!taskId&&search.trim())params.set('q',search.trim());
-        const query=params.size?'?'+params.toString():'';
-        const [{ tasks, limit, bindings }, detail] = await Promise.all([request(query, options), taskId ? request('/' + taskId, options) : null]);
+        const [{ tasks }, detail] = await Promise.all([request('', options), request('/' + taskId, options)]);
         if (!controller.signal.aborted) {
           setSnapshot({ tasks, detail });
-          if (!isBoard && (!taskId || (!repositoryFilter && !search))) setQueueSnapshot({ tasks, limit, bindings, binding, search, archival:archivalFilter });
           setLoadError('');
         }
       } catch (error) {
@@ -83,7 +65,7 @@ export function Tasks({ page = 'tasks' }) {
     void run();
     const timer = setInterval(() => { if (!document.hidden) void run(); }, 5000);
     return () => { clearInterval(timer); controller.abort(); };
-  }, [taskId, repositoryFilter, search, archivalFilter, refreshKey, isBoard]);
+  }, [taskId, refreshKey, isBoard]);
 
   const detail = (snapshot?.detail?.task.id === taskId || String(snapshot?.detail?.task.number) === taskId) ? snapshot?.detail : null;
   const selectedAttempt = detail?.attempts.find(attempt => attempt.id === attemptId) ?? (!attemptId ? detail?.attempts[0] : null);
@@ -122,21 +104,8 @@ export function Tasks({ page = 'tasks' }) {
     {isBoard && <TaskBoard refreshKey={refreshKey} onOpenTask={id => navigate('/tasks/' + id)} />}
     {!isBoard && <Panel title="Task queue">
       <div {...stylex.props(layout.stack, gap.md)}>
-        <TextInput label="Find task by number or title" value={search} onChange={event => setSearch(event.target.value)} />
-        <Select label="Archive filter" value={archivalFilter} onChange={event=>setArchivalFilter(event.target.value)}>
-          <option value="unarchived">Active</option><option value="archived">Archived</option><option value="all">All</option>
-        </Select>
-        <p>Active includes all unarchived tasks, regardless of status.</p>
         {actionError && <Status tone="danger">{actionError}</Status>}
-        <Select label="Filter by repository binding" value={repositoryFilter} onChange={event => setRepositoryFilter(event.target.value)}>
-          <option value="">All repository bindings</option>
-          <option value="-">Standalone tasks</option>
-          {(queueSnapshot?.bindings ?? []).map(binding => <option key={binding} value={binding}>{binding}</option>)}
-        </Select>
-        <InventoryTable label="Tasks" columns={taskColumns} rows={queueSnapshot?.binding === repositoryFilter && queueSnapshot.search === search && queueSnapshot.archival === archivalFilter ? queueSnapshot.tasks : null} filters={stateFilter}
-          error={!taskId ? loadError || undefined : undefined} onRetry={refresh} getRowId={row => row.id}
-          rowActions={row => [archiveAction(row)]} getRowLabel={row => `#${row.number} ${row.title}`} onOpenRow={row => navigate('/tasks/' + row.id)} />
-        {queueSnapshot?.binding === repositoryFilter && queueSnapshot.search === search && queueSnapshot.archival === archivalFilter && queueSnapshot.tasks.length >= queueSnapshot.limit && <p>Showing the latest {queueSnapshot.limit} matching tasks.</p>}
+        <TaskPriorityQueue refreshKey={refreshKey} archiveAction={archiveAction} onOpenRow={row=>navigate('/tasks/'+row.id)} />
       </div>
     </Panel>}
     {taskId && <SidePanel title={task ? `#${task.number} ${task.title}` : 'Task'} size="workflow" open

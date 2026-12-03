@@ -243,14 +243,49 @@ they ran. Audit history records that the brief changed.
 
 The response says Ready, and no additional start confirmation is needed.
 
+## Task queue priority
+
+Task queue priority is a single durable order shared by the Tasks list, native
+API, MCP, and automatic Ready dispatch. Migration 0035 preserves the previous
+newest-first display order (including ties); subsequent captures append to the
+bottom. UUIDs, task versions, and task numbers are independent of priority.
+
+`GET /api/tasks` accepts `repositoryBinding` (`-` means standalone), `search`
+(case-insensitive title, repository, or status substring), `q` (task number or
+title), `archival`, `status`, `limit`
+(1–200), and `offset`. Filtering runs before pagination. The response includes
+`total`, `offset`, `limit`, `order_version`, and each task’s `priority_rank`,
+`previous_id`, and `next_id`. Neighbors refer to the complete matching queue,
+including tasks on adjacent pages. The Tasks list always uses priority sort.
+
+`POST /api/tasks/:id/move` takes `direction` (`up` or `down`), `neighbor_id`,
+`order_version`, and `filters` with the same list filters. In a move, use `query`
+for the list URL’s `q` parameter. Use the returned preceding/following matching ID. The
+server validates this neighbor and the queue version inside the write
+transaction. Moves insert immediately before/after that matching neighbor and
+shift all intervening ranks, preserving every other task’s relative position.
+Hidden leading/trailing rows remain in place. Invalid/stale neighbors or queue
+versions return 409; refresh the list before trying again. Creation, deletion,
+and archival changes also invalidate ordering snapshots. Rank changes leave execution state and task
+versions intact. The UI optimistically moves the row and recovers on errors.
+
+Authorized MCP clients use `list_tasks` with `repository_binding`, `query`, `search`,
+`status`, `archival`, `offset`, and `limit`, then `move_task` with `task_id`, `direction`,
+`neighbor_id`, `order_version`, and API-shaped `filters`. Both interfaces use the
+existing organization identity authorization. Ready reconciliation considers
+eligible tasks by rank, skips unmet dependencies and other ineligible states,
+and retains transactional capacity/admission checks. A changed ordering snapshot
+cannot admit a task using the scheduler’s old rank snapshot; it is reconsidered
+on reconciliation. Moving queued/running tasks never interrupts an attempt.
+
 ## Reversible archival
 
 Use **Archive** in a task row's action menu or the open task's **Task actions**
 menu. Archive hides the task from every Operations lane. The Tasks archive filter
 has **Active** (the default: unarchived, regardless of lifecycle status),
 **Archived**, and **All** options. Archival and repository filters apply before
-row limits, pagination and counts. The existing latest-200 search window still
-applies to each filtered Tasks view; the API returns its full matching `total`.
+row limits, pagination and counts. The API returns the full matching `total`
+and up to 200 rows per page.
 
 An archived task shows **Archived** alongside its original status. Direct task
 and attempt links, instructions, data, dependencies, attempts, artifacts and
@@ -266,6 +301,8 @@ archived. Queued/running executions, unconfirmed runner shutdowns, and active
 publication/status jobs must finish first. Archived tasks cannot be edited,
 unblocked, started, retried, reworked, published or automatically recovered.
 Passive review observations, history access and append-only task notes remain available.
+Archived tasks retain their priority and can be reordered in **Archived** or **All**.
+They become eligible for execution only after restoration and normal admission checks.
 
 Migration `0034_task_archival.sql` adds nullable `archived_at` and `archived_by`
 fields; all existing rows default to unarchived. No records are deleted.
@@ -284,7 +321,7 @@ Native endpoints use the existing authenticated task API:
   return HTTP 409. Refresh before issuing a new request.
 - `GET /api/tasks?archival=unarchived|archived|all`: defaults to `unarchived`,
   composes with `repositoryBinding` and number/title search (`q`), and returns
-  filtered `total` and `limit` before the inventory limit is applied.
+  filtered `total` and `limit` before pagination.
 - `GET /api/tasks/:id` always returns archival metadata, dependencies with
   archival metadata and a `satisfied` flag, retained attempts and audit history.
 - `GET /api/tasks/board` excludes archived tasks before lane ranking/counting.

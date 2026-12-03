@@ -11,7 +11,7 @@ import {scheduleBoardObservations} from '../src/native-task-board.mjs';
 import {planNativeRpcRecovery} from '../src/native-recovery.mjs';
 function fixture(t,{beforeSchedulingMigration,databasePath}={}){
   const sql=new DatabaseSync(databasePath??':memory:');t.after(()=>{if(sql.isOpen)sql.close();});
-  for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_notes.sql','0034_task_archival.sql']) {
+  for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_notes.sql','0034_task_archival.sql','0035_task_priority.sql']) {
     if(file==='0031_native_scheduling.sql')beforeSchedulingMigration?.(sql);
     sql.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
   }
@@ -319,7 +319,7 @@ test('native Artifacts assignments pin the trusted source rather than accepting 
 });
 
 
-test('binding filter is applied before the latest-task limit and includes standalone tasks',async t=>{
+test('binding filter is applied before the priority page limit and includes standalone tasks',async t=>{
   const f=fixture(t);
   const old=crypto.randomUUID();
   f.sql.prepare("INSERT INTO native_tasks(id,title,instructions,data_json,created_by,created_at) VALUES (?,'Older binding','Run',?,'tester@from-trees.com',1)")
@@ -327,7 +327,7 @@ test('binding filter is applied before the latest-task limit and includes standa
   for(let i=0;i<201;i++)await f.create('Standalone '+i);
   const list=async filter=>(await (await nativeTasksForIdentity('tester@from-trees.com','GET','/api/tasks',null,f.env,filter)).json());
   assert.deepEqual((await list(null)).bindings,['retired-alias']);
-  assert.equal((await list(null)).tasks.some(task=>task.id===old),false);
+  assert.equal((await list(null)).tasks.some(task=>task.id===old),true);
   assert.deepEqual((await list('retired-alias')).tasks.map(task=>task.id),[old]);
   assert.equal((await list('-')).tasks.length,200);
   assert.equal((await nativeTasksForIdentity('tester@from-trees.com','GET','/api/tasks',null,f.env,'bad/binding')).status,400);
@@ -409,7 +409,7 @@ test('ChatGPT MCP exposes the operator workflows and keeps Ready separate from e
   assert.equal((await (await rpc('initialize',{protocolVersion:'2025-06-18'})).json()).result.protocolVersion,'2025-06-18');
   assert.equal((await (await rpc('server/discover')).json()).result.supportedVersions[0],'2026-07-28');
   const {result:{tools}}=await (await rpc('tools/list')).json();
-  for(const name of ['unblock_task','recover_review_evidence','retry_review_publication','reconcile_review_publication','archive_task','restore_task'])
+  for(const name of ['unblock_task','recover_review_evidence','retry_review_publication','reconcile_review_publication','archive_task','restore_task','move_task'])
     assert.ok(tools.some(tool=>tool.name===name));
   assert.equal(tools.find(tool=>tool.name==='get_execution_attempt').annotations.readOnlyHint,true);
   assert.equal(tools.find(tool=>tool.name==='start_task_execution').annotations.destructiveHint,true);
@@ -881,6 +881,162 @@ test('publication receipt outages recover running jobs after restart with durabl
   assert.equal(f.sql.prepare('SELECT count(*) AS n FROM repository_publication_jobs WHERE attempt_id=?').get(run).n,2);
   assert.equal((await (await f.request('GET','/board')).json()).cards.find(card=>card.id===id).lane,'attention');
   assert.equal((await f.action(id,'observe',{attempt_id:run,publication_id:crypto.randomUUID()})).status,202);
+});
+
+test('priority migration preserves former newest-first order and capture appends distinctly',t=>{
+  const sql=new DatabaseSync(':memory:');t.after(()=>sql.close());
+  sql.exec(readFileSync(new URL('../migrations/0023_native_tasks.sql',import.meta.url),'utf8'));
+  const insert=sql.prepare("INSERT INTO native_tasks(id,title,instructions,created_by,created_at) VALUES (?,'task','work','tester',?)");
+  insert.run('old',10);insert.run('tie-first',20);insert.run('tie-last',20);
+  sql.exec(readFileSync(new URL('../migrations/0034_task_archival.sql',import.meta.url),'utf8'));
+  sql.exec(readFileSync(new URL('../migrations/0035_task_priority.sql',import.meta.url),'utf8'));
+  insert.run('new',0);
+  assert.deepEqual(sql.prepare('SELECT id FROM native_tasks ORDER BY priority_rank').all().map(row=>row.id),['tie-last','tie-first','old','new']);
+  assert.equal(sql.prepare('SELECT count(DISTINCT priority_rank) AS n FROM native_tasks').get().n,4);
+});
+
+test('filtered priority uses insertion in both directions, preserves hidden rows and validates snapshots',async t=>{
+  const f=fixture(t),ids={};
+  for(const title of ['leading','A','X','XX','B','Y','C','trailing'])ids[title]=await f.create(title);
+  for(const title of ['A','B','C'])await f.action(ids[title],'edit',{title,instructions:'Write and execute code',data:{repositoryBinding:'match'}});
+  const filters={repositoryBinding:'match',search:'',status:'draft'};
+  const list=async options=>(await (await nativeTasksForIdentity('tester@from-trees.com','GET','/api/tasks',null,f.env,options?.repositoryBinding??null,options??{})).json());
+  const order=async()=>(await list()).tasks.map(row=>row.title);
+  const move=async(id,direction,neighbor_id,page,extra={})=>f.request('POST',`/${id}/move`,{direction,neighbor_id,order_version:page.order_version,filters,...extra});
+  const page=await list({...filters,offset:2,limit:1});
+  assert.equal(page.tasks[0].id,ids.C);assert.equal(page.tasks[0].previous_id,ids.B);assert.equal(page.tasks[0].next_id,null);
+  assert.equal((await move(ids.C,'up',ids.B,page)).status,200);
+  assert.deepEqual(await order(),['leading','A','X','XX','C','B','Y','trailing']);
+  assert.equal((await move(ids.A,'down',ids.C,page)).status,409);
+  let current=await list(filters);
+  assert.equal((await move(ids.A,'up',ids.leading,current)).status,409);
+  assert.equal((await move(ids.A,'down',ids.B,current)).status,409);
+  assert.equal((await move(ids.A,'down',ids.C,current)).status,200);
+  assert.deepEqual(await order(),['leading','X','XX','C','A','B','Y','trailing']);
+  current=await list(filters);
+  assert.equal((await move(ids.B,'down',ids.trailing,current)).status,409);
+  assert.equal((await move(ids.B,'up',ids.A,current)).status,200);
+  assert.deepEqual(await order(),['leading','X','XX','C','B','A','Y','trailing']);
+  // A fresh identity/API snapshot reads the same durable order; UUIDs and task versions survive moves.
+  assert.deepEqual((await list()).tasks.map(row=>row.title),await order());
+  assert.equal((await f.get(ids.A)).task.version,2);
+  const unauthorized=await f.request('POST',`/${ids.A}/move`,{direction:'up',neighbor_id:ids.B,order_version:current.order_version,filters},'outsider@example.com');
+  assert.equal(unauthorized.status,403);
+});
+
+test('search neighbors span pages and changed filters, creates, and simultaneous client snapshots conflict',async t=>{
+  const f=fixture(t),a=await f.create('match A');await f.create('hidden');const b=await f.create('match B');await f.create('hidden again');const c=await f.create('match C');
+  const list=async options=>(await (await nativeTasksForIdentity('tester@from-trees.com','GET','/api/tasks',null,f.env,null,options)).json());
+  const filters={search:'match',status:'draft'};
+  const snapshot=await list({...filters,offset:1,limit:1});
+  assert.equal(snapshot.tasks[0].previous_id,a);assert.equal(snapshot.tasks[0].next_id,c);
+  const body={direction:'down',neighbor_id:c,order_version:snapshot.order_version,filters};
+  assert.equal((await f.request('POST',`/${b}/move`,body)).status,200);
+  assert.equal((await f.request('POST',`/${a}/move`,{...body,neighbor_id:b})).status,409);
+  let next=await list(filters);
+  await f.action(c,'ready');
+  assert.equal((await f.request('POST',`/${a}/move`,{...body,order_version:next.order_version})).status,409);
+  next=await list(filters);await f.create('new bottom');
+  assert.equal((await f.request('POST',`/${a}/move`,{...body,neighbor_id:b,order_version:next.order_version})).status,409);
+  assert.equal((await list({})).tasks.at(-1).title,'new bottom');
+});
+
+test('insertion preserves every other task across repeated moves and gaps left by deletion',async t=>{
+  const f=fixture(t),ids=[];
+  for(const title of ['hidden leading','match A','deleted','hidden X','hidden XX','match B','hidden Y','match C','hidden trailing'])ids.push(await f.create(title));
+  const beforeDelete=await (await f.request('GET')).json();
+  f.sql.prepare('DELETE FROM native_tasks WHERE id=?').run(ids[2]);
+  const filters={search:'match',status:'draft'};
+  const list=async options=>(await (await nativeTasksForIdentity('tester@from-trees.com','GET','/api/tasks',null,f.env,options?.repositoryBinding??null,options??{})).json());
+  assert.equal((await f.request('POST',`/${ids[7]}/move`,{direction:'up',neighbor_id:ids[5],order_version:beforeDelete.order_version,filters})).status,409);
+  // Each move uses a one-row page, so both neighbor directions are resolved
+  // beyond the page rather than inferred from its rows.
+  for(const [offset,direction] of [[2,'up'],[0,'down'],[1,'down'],[1,'up'],[0,'down'],[2,'up']]) {
+    const before=(await list()).tasks.map(row=>row.id);
+    const page=await list({...filters,offset,limit:1}),row=page.tasks[0];
+    const target=direction==='up'?row.previous_id:row.next_id;
+    assert.ok(target);
+    assert.equal((await f.request('POST',`/${row.id}/move`,{direction,neighbor_id:target,order_version:page.order_version,filters})).status,200);
+    const after=(await list()).tasks.map(row=>row.id);
+    assert.deepEqual(after.filter(id=>id!==row.id),before.filter(id=>id!==row.id));
+    assert.equal(after.indexOf(row.id),after.indexOf(target)+(direction==='up'?-1:1));
+    assert.equal(after[0],ids[0]);assert.equal(after.at(-1),ids[8]);
+    const ranks=f.sql.prepare('SELECT priority_rank FROM native_tasks').all().map(row=>row.priority_rank);
+    assert.equal(new Set(ranks).size,ranks.length);
+  }
+});
+
+test('Ready dispatch follows persistent priority, skips ineligible ranks, and leaves running attempts intact',async t=>{
+  const f=fixture(t),dependency=await f.create('draft dependency'),blocked=await f.create('waiting dependency'),first=await f.create('first eligible'),second=await f.create('second eligible');
+  await f.action(blocked,'dependencies',{dependencies:[dependency]});
+  for(const id of [blocked,first,second])await f.action(id,'ready');
+  const page=await (await f.request('GET')).json();
+  assert.equal((await f.request('POST',`/${second}/move`,{direction:'up',neighbor_id:first,order_version:page.order_version,filters:{status:'ready'}})).status,200);
+  await reconcileNativeTasks(f.env);
+  assert.equal((await f.get(second)).task.state,'queued');
+  assert.equal((await f.get(first)).attempts.length,0);assert.equal((await f.get(blocked)).attempts.length,0);
+  const attempt=(await f.get(second)).attempts[0].id;
+  const next=await (await f.request('GET')).json();
+  assert.equal((await f.request('POST',`/${second}/move`,{direction:'down',neighbor_id:first,order_version:next.order_version})).status,200);
+  assert.equal((await f.get(second)).attempts[0].id,attempt);
+  assert.equal((await f.get(second)).task.state,'queued');
+});
+
+test('priority range and version roll back together on a persistence failure; MCP exposes paged moves',async t=>{
+  const f=fixture(t),a=await f.create('A'),b=await f.create('B');
+  const call=async(name,args)=>(await (await chatgptMcp('tester@from-trees.com',{jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}},f.env)).json()).result;
+  let page=(await call('list_tasks',{limit:1,offset:1,search:'',status:''})).structuredContent;
+  assert.equal(page.tasks[0].id,b);assert.equal(page.tasks[0].previous_id,a);assert.equal(page.total,2);
+  const args={task_id:b,direction:'up',neighbor_id:a,order_version:page.order_version,filters:{repositoryBinding:null,search:'',status:''}};
+  f.sql.exec("CREATE TRIGGER priority_fault BEFORE UPDATE OF priority_rank ON native_tasks BEGIN SELECT RAISE(ABORT,'write outage'); END");
+  assert.equal((await call('move_task',args)).isError,true);
+  assert.equal(f.sql.prepare('SELECT version FROM native_task_order').get().version,page.order_version);
+  assert.deepEqual(f.sql.prepare('SELECT id FROM native_tasks ORDER BY priority_rank').all().map(row=>row.id),[a,b]);
+  f.sql.exec('DROP TRIGGER priority_fault');
+  assert.equal((await call('move_task',args)).isError,undefined);
+  page=(await call('list_tasks',{limit:1})).structuredContent;
+  assert.equal(page.tasks[0].id,b);assert.equal(page.tasks[0].priority_rank,1);assert.equal(page.tasks[0].previous_id,null);
+  assert.equal((await call('move_task',args)).isError,true);
+});
+
+test('scheduler rejects an ordering snapshot changed during a capability probe and skips persistent blockers',async t=>{
+  const f=fixture(t),blocked=await f.create('blocked'),a=await f.create('A'),b=await f.create('B');
+  await f.action(a,'edit',{title:'A',instructions:'Write and execute code',data:{repositoryBinding:'probe'}});
+  for(const id of [blocked,a,b])await f.action(id,'ready');
+  f.sql.prepare("UPDATE native_tasks SET scheduling_blocker_json=? WHERE id=?").run(JSON.stringify({reason:'manual intervention required'}),blocked);
+  let moved=false;
+  f.env.CODEX_RUNTIME.repositoryCapabilities=async()=>{
+    if(!moved){
+      moved=true;const page=await (await f.request('GET')).json();
+      assert.equal((await f.request('POST',`/${b}/move`,{direction:'up',neighbor_id:a,order_version:page.order_version})).status,200);
+    }
+    return {configured:true};
+  };
+  await reconcileNativeTasks(f.env);
+  for(const id of [blocked,a,b])assert.equal((await f.get(id)).attempts.length,0);
+  await reconcileNativeTasks(f.env);
+  assert.equal((await f.get(b)).task.state,'queued');
+  assert.equal((await f.get(a)).attempts.length,0);assert.equal((await f.get(blocked)).attempts.length,0);
+});
+
+test('restoring a higher-priority Ready task invalidates an in-flight admission snapshot',async t=>{
+  const f=fixture(t),first=await f.create('First priority'),second=await f.create('Second priority');
+  await f.action(second,'edit',{title:'Second priority',instructions:'Write and execute code',data:{repositoryBinding:'probe'}});
+  await f.action(first,'ready');await f.action(second,'ready');
+  assert.equal((await f.action(first,'archive',{request_id:crypto.randomUUID()})).status,200);
+
+  const archived=await (await nativeTasksForIdentity('tester@from-trees.com','GET','/api/tasks',null,f.env,null,{archival:'archived'})).json();
+  assert.deepEqual(archived.tasks.map(row=>[row.id,row.priority_rank]),[[first,1]]);
+
+  f.env.CODEX_RUNTIME.repositoryCapabilities=async()=>{
+    assert.equal((await f.action(first,'restore',{request_id:crypto.randomUUID()})).status,200);
+    return {configured:true};
+  };
+  await reconcileNativeTasks(f.env);
+  assert.equal((await f.get(second)).attempts.length,0);
+  await reconcileNativeTasks(f.env);
+  assert.equal((await f.get(first)).task.state,'queued');
+  assert.equal((await f.get(second)).attempts.length,0);
 });
 
 test('task numbers appear in creation, list, detail, dependency and board responses and support API/MCP search',async t=>{

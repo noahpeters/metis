@@ -28,7 +28,7 @@ async function modulesFor(entrypoint) {
   return [entry, ...paths.filter((path) => path !== entry)].map((path) => ({ type: "ESModule", path }));
 }
 
-test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI", { timeout: 120_000 }, async (t) => {
+test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI", { timeout: 180_000 }, async (t) => {
   await mkdir(artifacts, { recursive: true });
   // Miniflare 5's constructor uses its new configuration model. Keep the
   // concise programmatic v4 options for this isolated test and convert them
@@ -141,6 +141,44 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   await page.getByRole("link",{name:"Tasks",exact:true}).click();
   assert.equal(await page.getByRole("link",{name:"Tasks",exact:true}).getAttribute("aria-current"),"page");
   assert.equal(await page.locator("#workspace [data-theme]").getAttribute("data-theme"),"dark");
+  // Real D1 ordering, pagination and keyboard controls, with no runner admission.
+  const priorityIds=[];
+  for(let i=0;i<12;i++) {
+    const id=crypto.randomUUID();priorityIds.push(id);
+    assert.equal((await binding.nativeTasks('tester@from-trees.com','POST','/api/tasks',
+      {id,title:'Priority fixture '+i,instructions:'Fixture only',data:{}})).status,201);
+  }
+  await page.reload();
+  await page.getByRole('button',{name:'Move down: Priority fixture 9',exact:true}).waitFor();
+  assert.equal(await page.getByRole('button',{name:'Move up: Priority fixture 0',exact:true}).isDisabled(),true);
+  const keyboardMove=page.getByRole('button',{name:'Move down: Priority fixture 9',exact:true});
+  await keyboardMove.focus();await keyboardMove.press('Enter');
+  await page.getByRole('button',{name:'Move up: Priority fixture 10',exact:true}).waitFor();
+  await page.getByRole('button',{name:'Next page',exact:true}).click();
+  await page.getByRole('button',{name:'Move down: Priority fixture 11',exact:true}).waitFor();
+  assert.equal(await page.getByRole('button',{name:'Move down: Priority fixture 11',exact:true}).isDisabled(),true);
+  let queue=JSON.parse((await binding.nativeTasks('tester@from-trees.com','GET','/api/tasks',null)).body);
+  assert.equal(queue.tasks[9].id,priorityIds[10]);assert.equal(queue.tasks[10].id,priorityIds[9]);
+  const concurrent=await Promise.all([
+    binding.nativeTasks('tester@from-trees.com','POST',`/api/tasks/${priorityIds[1]}/move`,{direction:'up',neighbor_id:priorityIds[0],order_version:queue.order_version}),
+    binding.nativeTasks('tester@from-trees.com','POST',`/api/tasks/${priorityIds[2]}/move`,{direction:'up',neighbor_id:priorityIds[1],order_version:queue.order_version})
+  ]);
+  assert.deepEqual(concurrent.map(response=>response.status).sort(),[200,409]);
+  // Force a stale browser snapshot; the failed optimistic move must recover.
+  await page.route('https://localhost/api/tasks/*/move',async route=>{
+    await db.prepare('UPDATE native_task_order SET version=version+1 WHERE id=1').run();
+    await route.fallback();
+  });
+  await page.getByRole('button',{name:'Move up: Priority fixture 9',exact:true}).click();
+  await page.getByText('Queue changed or matching neighbor changed; refresh before moving',{exact:false}).waitFor();
+  await page.getByRole('button',{name:'Move up: Priority fixture 9',exact:true}).waitFor();
+  await page.unroute('https://localhost/api/tasks/*/move');
+  await page.reload();
+  queue=JSON.parse((await binding.nativeTasks('tester@from-trees.com','GET','/api/tasks',null)).body);
+  assert.equal(queue.tasks[9].id,priorityIds[10]);assert.equal(queue.tasks[10].id,priorityIds[9]);
+  assert.equal((await db.prepare('SELECT count(DISTINCT priority_rank) AS n FROM native_tasks').first()).n,12);
+  await db.batch(priorityIds.map(id=>db.prepare('DELETE FROM native_tasks WHERE id=?').bind(id)));
+  await page.reload();
   await page.getByRole("button",{name:"New task",exact:true}).click();
   await page.getByLabel("Title",{exact:true}).fill("Prepare task context");
   await page.getByRole("textbox",{name:"Instructions",exact:true}).fill("Create a context manifest and verify it.");
@@ -189,17 +227,15 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   assert.equal(await page.getByRole('row',{name:/Execute dependent task/}).count(),0);
   await page.getByLabel('Find task by number or title').fill('');
   await page.getByRole('row',{name:/Execute dependent task/}).waitFor();
-  await page.getByRole("button",{name:"Status filter",exact:true}).click();
-  await page.getByRole("dialog",{name:"Status filter"}).getByRole("combobox",{name:"Value",exact:true}).selectOption("ready");
-  await page.getByRole("button",{name:"Apply filter",exact:true}).click();
+  await page.getByLabel('Filter by status').selectOption('ready');
   await page.getByRole("row",{name:/Execute dependent task/}).waitFor();
   assert.equal(await page.getByRole("row",{name:/Prepare task context/}).count(),0);
-  await page.getByRole("button",{name:"Clear filters",exact:true}).click();
-  await page.getByRole("searchbox",{name:"Search Tasks"}).fill("Prepare task context");
-  await page.getByRole("searchbox",{name:"Search Tasks"}).press("Enter");
+  await page.getByLabel('Filter by status').selectOption('');
+  await page.getByRole("searchbox",{name:"Find task by number or title"}).fill("Prepare task context");
+  await page.getByRole("searchbox",{name:"Find task by number or title"}).press("Enter");
   await page.getByRole("row",{name:/Prepare task context/}).waitFor();
   assert.equal(await page.getByRole("row",{name:/Execute dependent task/}).count(),0);
-  await page.getByRole("row",{name:/Prepare task context/}).getByText(/^#[0-9]+ Prepare task context$/).click();
+  await page.getByRole("row",{name:/Prepare task context/}).getByRole('button',{name:/^#[0-9]+ Prepare task context$/}).click();
   await page.getByRole("heading",{name:/^#[0-9]+ Prepare task context$/}).waitFor();
   assert.equal(new URL(page.url()).pathname,'/tasks/'+parentId);
   await page.getByRole("dialog",{name:/^#[0-9]+ Prepare task context$/}).waitFor();
@@ -220,11 +256,9 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   await archivedRow.waitFor();
   await archivedRow.getByText('draft · Archived',{exact:true}).waitFor();
   // The archival indicator must not change lifecycle status filtering.
-  await page.getByRole('button',{name:'Status filter',exact:true}).click();
-  await page.getByRole('dialog',{name:'Status filter'}).getByRole('combobox',{name:'Value',exact:true}).selectOption('draft');
-  await page.getByRole('button',{name:'Apply filter',exact:true}).click();
+  await page.getByLabel('Filter by status').selectOption('draft');
   await archivedRow.waitFor();
-  await page.getByRole('button',{name:'Clear filters',exact:true}).click();
+  await page.getByLabel('Filter by status').selectOption('');
   await archivedRow.getByRole('button',{name:/^#[0-9]+ Prepare task context actions$/}).click();
   await page.getByRole('menuitem',{name:'Restore',exact:true}).click();
   await page.getByRole('dialog',{name:'Restore task',exact:true}).getByText(/Restoring Ready tasks can make them eligible for automatic dispatch/).waitFor();
@@ -240,7 +274,7 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   await page.getByRole('dialog',{name:'Archive task',exact:true}).getByRole('button',{name:'Archive',exact:true}).click();
   await page.getByRole('row',{name:/Prepare task context/}).waitFor({state:'hidden'});
   await page.getByRole('combobox',{name:'Archive filter',exact:true}).selectOption('all');
-  await page.getByRole('row',{name:/Prepare task context/}).getByText(/^#[0-9]+ Prepare task context$/).click();
+  await page.getByRole('row',{name:/Prepare task context/}).getByRole('button',{name:/^#[0-9]+ Prepare task context$/}).click();
   await page.getByRole('button',{name:'Task actions',exact:true}).click();
   await page.getByRole('menuitem',{name:'Restore',exact:true}).click();
   await page.getByRole('dialog',{name:'Restore task',exact:true}).getByRole('button',{name:'Restore',exact:true}).click();
