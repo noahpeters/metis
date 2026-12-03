@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { Button, Panel, Status, gap, layout } from '@from-trees/ui';
 import { color, metrics, space } from '@from-trees/ui/tokens.stylex';
+import { waitingReasonLabel } from './waiting-label.mjs';
 
 const lanes = [
   ['ready', 'Ready'],
@@ -76,7 +77,7 @@ export function TaskBoard({ onOpenTask, refreshKey }) {
               }}>
                 <strong>#{card.number} {card.title}</strong>
                 <span {...stylex.props(styles.binding)}>{card.repositoryBinding || 'Standalone'}</span>
-                <span>{card.state}{card.waiting_reason ? ' · Waiting: '+card.waiting_reason.replaceAll('_',' ') : ''}</span>
+                <span>{card.state}{card.waiting_reason ? ' · '+waitingReasonLabel(card.waiting_reason, 'Waiting: ') : ''}</span>
                 {card.publication?.state === 'recovering' && <span>Automatic review publication recovery</span>}
                 {card.publication?.detail?.requiredAction &&
                   <span>{card.publication.detail.message} {card.publication.detail.requiredAction}</span>}

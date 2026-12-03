@@ -5,6 +5,7 @@ import { dateTime, InventoryTable, styles, Workspace } from './workspace.jsx';
 import { TaskDialog, ReworkDialog, ForceRunDialog, ArchivalDialog, UnblockWithInstructionsDialog } from './task-dialogs.jsx';
 import { AttemptPanel } from './task-attempt.jsx';
 import { TaskBoard } from './task-board.jsx';
+import { waitingReasonLabel } from './waiting-label.mjs';
 
 const states = ['draft', 'ready', 'queued', 'running', 'retry_wait', 'completed', 'blocked', 'failed', 'cancelled'];
 const stateTone = state => ({ completed: 'success', blocked: 'warning', failed: 'danger' })[state] ?? 'neutral';
@@ -13,7 +14,7 @@ const stateColumn = { id: 'state', label: 'Status', kind: 'status', sortable: tr
 const taskColumns = [
   { id: 'title', label: 'Task', kind: 'text', sortable: true, fillWidth: true, value: row => `#${row.number} ${row.title}` },
   stateColumn,
-  { id: 'waiting', label: 'Waiting for', kind: 'text', value: row => row.waiting_reason?.replaceAll('_', ' ') ?? '—' },
+  { id: 'waiting', label: 'Waiting for', kind: 'text', value: row => waitingReasonLabel(row.waiting_reason) },
   { id: 'repository', label: 'Repository binding', kind: 'text', sortable: true, value: row => row.data.repositoryBinding ?? 'Standalone' },
   { id: 'created', label: 'Created', kind: 'date', sortable: true, value: row => row.created_at ? row.created_at * 1000 : null },
 ];
@@ -233,7 +234,7 @@ function TaskOverview({ detail, busy, archiveAction, onEdit, onRevise, onForceRu
         The runner stopped and its execution slot is free. The attempt outcome is still unknown. Review the attempt before running this work again.
       </p>}
       {task.manual_unblocked_at && <p>Unblocked by {task.manual_unblocked_by} · {dateTime(task.manual_unblocked_at)}</p>}
-      {task.waiting_reason && <p>Waiting: {task.waiting_reason.replaceAll('_', ' ')}</p>}
+      {task.waiting_reason && <p>{waitingReasonLabel(task.waiting_reason, 'Waiting: ')}</p>}
       {task.blocker && <p role="status">{task.blocker.reason}. {task.blocker.required_intervention}</p>}
       {latest?.retry_at && task.state === 'retry_wait' && <p>Automatic retry after {dateTime(latest.retry_at)}</p>}
       <Section title="Instructions"><pre {...stylex.props(styles.code)}>{task.instructions}</pre></Section>
