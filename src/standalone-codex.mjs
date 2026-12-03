@@ -1,4 +1,28 @@
-import {persistNativeReceipt,planNativeRpcRecovery} from './native-recovery.mjs';
+import {provisionTaskNotes,recordRuntimeNote} from './task-notes.mjs';
+import {persistNativeReceipt,planNativeRpcRecovery,transientReceipt} from './native-recovery.mjs';
+import {publicRepositoryResult} from './repository-adapters/progress.mjs';
+import {requiresUiEvidence,uiEvidenceRequired} from './repository-adapters/ui-evidence.mjs';
+
+async function recoverCompletedPackage(db,id,task,receipt){
+  if(!transientReceipt(receipt)||receipt.result.credentialCheckin!=='confirmed')return receipt;
+  const row=await db.prepare(`SELECT value FROM repository_records WHERE key=? AND json_extract(value,'$.state')='completed'
+    AND json_extract(value,'$.intent.attemptId')=? AND json_extract(value,'$.intent.taskId')=?`)
+    .bind('execution:'+id,id,task.logicalTaskId).first();
+  if(!row)return receipt;
+  const {intent,result}=JSON.parse(row.value);
+  if(intent.snapshot.source.adapter==='artifacts'&&receipt.result.artifactsCredentialRevocation!=='confirmed')return receipt;
+  const needsEvidence=requiresUiEvidence(intent.snapshot.source,intent.changeSet)&&!intent.review.comparisons.length;
+  const publication={
+    state:'recovering',reason:needsEvidence?uiEvidenceRequired:'publication_receipt_interrupted',
+    detail:{message:'The completed change package survived an interrupted runner response.',
+      evidence:{attemptId:id,baseRevision:intent.snapshot.revision,changeSetDigest:intent.changeSetDigest,code:receipt.reason}},
+  };
+  return {state:'completed',result:{...publicRepositoryResult(result),containerStopped:true,
+    containerStopForced:receipt.result.containerStopForced,credentialCheckin:receipt.result.credentialCheckin,
+    artifactsCredentialRevocation:receipt.result.artifactsCredentialRevocation,containerPoll:receipt.result.containerPoll,
+    repository:{binding:task.repositoryBinding,executionId:id,publication},
+  }};
+}
 // Real execution occurs in the private cloud runtime Worker, never in this
 // control-plane isolate. The runtime durably deduplicates execution by task ID.
 export async function executeStandaloneCodex(env,id,attempts=1,repositoryTask=null) {
@@ -11,14 +35,15 @@ export async function executeStandaloneCodex(env,id,attempts=1,repositoryTask=nu
     await env.DB.prepare("UPDATE standalone_tasks SET state='blocked',error='Cloud Codex runtime is disabled or unavailable',updated_at=unixepoch() WHERE id=? AND state IN ('queued','running')").bind(id).run();
     return;
   }
-  const claim=await env.DB.prepare("UPDATE standalone_tasks SET state='running',execution_started_at=COALESCE(execution_started_at,unixepoch()),updated_at=unixepoch() WHERE id=? AND state IN ('queued','running')").bind(id).run();
+  const claim=await env.DB.prepare("UPDATE standalone_tasks SET state='running',execution_started_at=COALESCE(execution_started_at,unixepoch()),updated_at=unixepoch() WHERE id=? AND state IN ('queued','running') AND NOT EXISTS (SELECT 1 FROM native_task_attempts a JOIN native_tasks t ON t.id=a.task_id WHERE a.id=standalone_tasks.id AND t.archived_at IS NOT NULL)").bind(id).run();
   if(!claim.meta.changes)return;
   try {
     if(native&&repositoryTask?.executionSlice!=null) {
       const slice=await env.DB.prepare('UPDATE native_task_attempts SET rpc_execution_slice=? WHERE id=? AND (rpc_execution_slice IS NULL OR rpc_execution_slice<=?)').bind(repositoryTask.executionSlice,id,repositoryTask.executionSlice).run();
       if(!slice.meta.changes)return true;
     }
-    const receipt=await env.CODEX_RUNTIME.execute({taskId:id,instructions:row.instructions,verification:row.verification,...(repositoryTask??{})});
+    const notes=native?await provisionTaskNotes(env,id):undefined;
+    let receipt=await env.CODEX_RUNTIME.execute({taskId:id,instructions:row.instructions,verification:row.verification,...(repositoryTask??{}),...(notes?{notes}:{})});
     if(native&&repositoryTask?.executionSlice!=null) {
       const current=await env.DB.prepare('SELECT rpc_execution_slice FROM native_task_attempts WHERE id=?').bind(id).first();
       if(current?.rpc_execution_slice>repositoryTask.executionSlice)return true;
@@ -28,12 +53,14 @@ export async function executeStandaloneCodex(env,id,attempts=1,repositoryTask=nu
       return true;
     }
     if (!receipt || !['completed','blocked','failed'].includes(receipt.state)) throw new Error('Invalid cloud runtime receipt');
+    if(native&&repositoryTask&&['blocked','failed'].includes(receipt.state))receipt=await recoverCompletedPackage(env.DB,id,repositoryTask,receipt);
     // Includes a cached legacy receipt if a delivery straddled deployment.
     const state=repositoryTask&&receipt.reason==='execution_timeout'&&receipt.result?.containerStopped===true?'failed':receipt.state;
     const result=receipt.result;
     if (receipt.state==='completed' && (result?.operation!=='codex_exec' || result.taskId!==id || result.billingMode!=='included_subscription' || result.exitCode!==0 || result.turnCompleted!==true || typeof result.threadId!=='string' || !result.threadId || !Number.isInteger(result.commandCount) || result.commandCount<1)) throw new Error('Cloud runtime did not supply command execution evidence');
     if (receipt.state==='completed' && row.verification && (result.verification?.kind!==row.verification || result.verification.passed!==true)) throw new Error('Cloud runtime independent verification missing');
     if (receipt.state==='completed' && result.containerStopped!==true) throw new Error('Cloud runtime shutdown was not confirmed');
+    if(native&&receipt.state!=='completed')await recordRuntimeNote(env,native,receipt,repositoryTask?.executionSlice??null,transientReceipt(receipt));
     const encoded=JSON.stringify(result??null);
     if (new TextEncoder().encode(encoded).length>48000) throw new Error('Cloud runtime result exceeded limit');
     const error=state==='completed'?null:('Cloud runtime: '+String(receipt.reason??'execution_incomplete').replace(/[^a-z0-9_]/gi,'').slice(0,100));

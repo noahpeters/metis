@@ -23,8 +23,8 @@ export default class MetisControlPlane extends WorkerEntrypoint {
     return rpcResult(await repositoryAdministration(email, method, body, this.env, taskChoices, discovery));
   }
 
-  async nativeTasks(email, method, path, body, repositoryBinding) {
-    return rpcResult(await nativeTasksForIdentity(email, method, path, body, this.env, repositoryBinding));
+  async nativeTasks(email, method, path, body, repositoryBinding, query = null, archival = 'unarchived', queue = {}) {
+    return rpcResult(await nativeTasksForIdentity(email, method, path, body, this.env, repositoryBinding, {...queue,query,archival}));
   }
 
   async chatgptMcp(email, message) {

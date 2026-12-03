@@ -5,10 +5,10 @@ import {repositoryAdministration} from '../src/repository-admin.mjs';
 import {repositoryCatalog,validateRepositoryRegistration,discoverRepositoryTrackingOptions,repositoryRegistrationEnv,repositoryServiceFetch,issueRepositoryCapability,verifyRepositoryCapability,prepareRepositoryExecution,providerAuthorization,providerObservationAuthorization,repositoryCapabilities} from '../src/repository-service.mjs';
 import {repositoryStore} from '../src/repository-store.mjs';import {HttpRepositoryStore} from '../runtime/repositories/store.mjs';
 const claims={source:{adapter:'github',repository:'example/project',ref:'main'},binding:'example',taskId:'1'.repeat(36),logicalTaskId:'2'.repeat(36),executionId:'1'.repeat(36)};
-function fixture(t){const sql=new DatabaseSync(':memory:');t.after(()=>sql.close());for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0025_repository_object_grants.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_task_priority.sql'])sql.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
+function fixture(t){const sql=new DatabaseSync(':memory:');t.after(()=>sql.close());for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0025_repository_object_grants.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_notes.sql','0034_task_archival.sql','0035_task_priority.sql'])sql.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
  const DB={prepare(query){let values=[];return {bind(...args){values=args;return this;},async first(){return sql.prepare(query).get(...values)??null;},async run(){return {meta:{changes:Number(sql.prepare(query).run(...values).changes)}};},async all(){return {results:sql.prepare(query).all(...values)};}};},async batch(items){return Promise.all(items.map(s=>s.run()));}};
  const config={source:{adapter:'github',repository:'example/project',ref:'main'},remote:'https://github.com/example/project.git',token:'publisher-secret',readToken:'reader-secret',session:'operator-cookie',authorization:'provider-write-auth',store:{origin:'https://control.example/store',token:'private-store-secret'},capture:{output:'capture.png'},artifactsMedia:{apiToken:'media-secret'}};
- const env={DB,REPOSITORY_CAPABILITY_KEY:'x'.repeat(32),REPOSITORY_PUBLIC_ORIGIN:'https://broker.example',REPOSITORY_PROVIDERS_JSON:JSON.stringify({example:config})};
+ const env={DB,PUBLIC_BASE_URL:'http://localhost',REPOSITORY_CAPABILITY_KEY:'x'.repeat(32),REPOSITORY_PUBLIC_ORIGIN:'https://broker.example',REPOSITORY_PROVIDERS_JSON:JSON.stringify({example:config})};
  return {env,config,sql,async request(path,options={},override={}){const token=await issueRepositoryCapability(env,claims);return repositoryServiceFetch(new Request('https://broker.example/v1/repositories/example/'+path,{...options,headers:{authorization:'Bearer '+token,...options.headers}}),env,override);}};
 }
 test('capabilities are signed, expire, and bind the task and repository; execution config excludes provider credentials',async t=>{
@@ -36,6 +36,21 @@ test('broker store fences execution writes and scopes durable blob reads to an e
  await assert.rejects(store.lock(claims.logicalTaskId,()=>{}));await assert.rejects(store.save('change:'+claims.logicalTaskId,{bad:true}));await assert.rejects(store.read('execution:'+'9'.repeat(36)));
  f.sql.prepare('DELETE FROM repository_object_grants').run();await assert.rejects(store.get(content));
 });
+test('checkpoint evidence is scoped to the capability slice and projected before storage',async t=>{
+ const f=fixture(t),config=await prepareRepositoryExecution(f.env,'example',{
+   taskId:claims.taskId,logicalTaskId:claims.logicalTaskId,executionSlice:0,
+ });
+ f.env.REPOSITORY_STORE={fetch:(url,options)=>repositoryStore(new Request(url,options),{DB:f.env.DB,REPOSITORY_STORE_TOKEN:f.config.store.token})};
+ const store=new HttpRepositoryStore({...config.store,fetchImpl:(url,options)=>repositoryServiceFetch(new Request(url,options),f.env)});
+ const marker={executionSlice:0,status:'started',startedAtMs:100};
+ const key='checkpoint:'+claims.taskId+':0';
+ await store.lock('execution:'+claims.taskId,async()=>{
+   await store.save(key,{...marker,private:'secret'});
+   await assert.rejects(store.save('checkpoint:'+claims.taskId+':1',{...marker,executionSlice:1}));
+   await assert.rejects(store.save(key,{...marker,status:'saved'}));
+ });
+ assert.deepEqual(JSON.parse(f.sql.prepare('SELECT value FROM repository_records WHERE key=?').get(key).value),marker);
+});
 test('only change package operations reach the publisher and source credentials stay outside request payloads',async t=>{
  const f=fixture(t);let count=0;
  const publish=async command=>{count++;assert.equal(command.claims.logicalTaskId,claims.logicalTaskId);assert.equal(command.operation,'publish');assert.equal(command.token,undefined);return {ok:true,value:{review:{id:'1'}}};};
@@ -44,6 +59,19 @@ test('only change package operations reach the publisher and source credentials 
  for(const operation of ['merge','approve','deploy','push'])assert.equal((await f.request('commands',{method:'POST',body:JSON.stringify({operation})},{publish})).status,403);assert.equal(count,1);
 });
 test('provider read authentication never falls back to an enrolled write credential',async t=>{const f=fixture(t);await assert.rejects(providerAuthorization(f.env,{...f.config,readToken:undefined},false));const artifacts={source:{adapter:'artifacts'},authorization:'write-only'};await assert.rejects(providerAuthorization(f.env,artifacts,false));await assert.rejects(providerAuthorization(f.env,{...artifacts,readAuthorization:'read-only'},false));await assert.rejects(providerAuthorization(f.env,artifacts,true));});
+test('review reconciliation requires an operator-issued capability scoped to one GitHub review',async t=>{
+ const f=fixture(t),body=JSON.stringify({operation:'reconcile',reviewNumber:999,intent:{}});
+ let forwarded;
+ const publish=async command=>{forwarded=command;return {ok:true,value:{review:{id:'148'}}};};
+ assert.equal((await f.request('commands',{method:'POST',body},{publish})).status,403);
+ assert.equal(forwarded,undefined);
+ const config=await prepareRepositoryExecution(f.env,'example',{...claims,repositoryOperation:'reconcile',reviewNumber:148});
+ const request=new Request(config.broker.origin,{method:'POST',headers:{authorization:'Bearer '+config.broker.token},body});
+ assert.equal((await repositoryServiceFetch(request,f.env,{publish})).status,200);
+ assert.equal(forwarded.claims.reviewNumber,148);
+ assert.equal(forwarded.claims.executionId,claims.executionId);
+});
+
 test('GitHub App tokens are minted for one repository with separate read and publishing permissions',async t=>{
  const {generateKeyPairSync}=await import('node:crypto'),f=fixture(t),{privateKey}=generateKeyPairSync('rsa',{modulusLength:2048,privateKeyEncoding:{format:'pem',type:'pkcs8'},publicKeyEncoding:{format:'pem',type:'spki'}});Object.assign(f.env,{GITHUB_APP_ID:'123',GITHUB_APP_INSTALLATION_ID:'456',GITHUB_APP_PRIVATE_KEY:privateKey});const seen=[];
  const fetchImpl=async(url,options)=>{assert.equal(url,'https://api.github.com/app/installations/456/access_tokens');assert.match(options.headers.authorization,/^Bearer ey/);assert.equal(options.redirect,'manual');seen.push(JSON.parse(options.body));return Response.json({token:'fresh-scoped-installation-token'});};
@@ -152,6 +180,13 @@ test('Cabinitron enrollment admits machine publication and only the isolated pub
   return Response.json({revision:url.pathname.endsWith(reviewId)?revision:{...revision,branch:'codex/another-task'}});
  }};
  assert.equal(repositoryCapabilities(f.env,'cabinitron').configured,true);
+ const cabinitronAuthority=repositoryCapabilities(f.env,'cabinitron').repositoryAuthority;
+ const admitted={...claims,repositoryAuthority:cabinitronAuthority};
+ assert.equal((await prepareRepositoryExecution(f.env,'cabinitron',admitted)).packageRegistry,'npm');
+ f.env.REPOSITORY_PROVIDERS_JSON=JSON.stringify({...JSON.parse(f.env.REPOSITORY_PROVIDERS_JSON),cabinitron_alias:{
+   source,remote,origin:'https://reviews.example',store:f.config.store,session:'fixture',
+ }});
+ assert.equal((await prepareRepositoryExecution(f.env,'cabinitron_alias',admitted)).packageRegistry,undefined);
  const authority={source,remote},assignment={...claims,binding:'cabinitron',source,repositoryAuthority:authority};
  const execution=await prepareRepositoryExecution(f.env,'cabinitron',assignment);
  assert.equal(execution.reviewOrigin,'https://cabinitron.com');

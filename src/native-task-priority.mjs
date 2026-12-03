@@ -2,10 +2,19 @@ import {latestAttemptSQL,repositoryBindingSQL,taskStateSQL} from './native-task-
 const states=['draft','ready','queued','running','retry_wait','completed','blocked','failed','cancelled'];
 export function priorityFilter(input={}) {
   if(!input||typeof input!=='object'||Array.isArray(input))throw Error('Invalid queue filters');
-  const {repositoryBinding=null,search='',status=''}=input;
+  const {repositoryBinding=null,query=null,archival='unarchived',search='',status=''}=input;
   if(repositoryBinding!==null&&repositoryBinding!=='-'&&(typeof repositoryBinding!=='string'||!/^[a-z][a-z0-9_-]{0,63}$/.test(repositoryBinding)))throw Error('Invalid repository binding filter');
   if(typeof search!=='string'||search.length>200||typeof status!=='string'||(status&&!states.includes(status)))throw Error('Invalid queue filters');
+  if(query!==null&&(typeof query!=='string'||query.length>200))throw Error('Invalid task search');
+  if(!['unarchived','archived','all'].includes(archival))throw Error('Invalid archival filter');
   const clauses=['1=1'],args=[];
+  if(archival!=='all')clauses.push(`t.archived_at IS ${archival==='archived'?'NOT ':''}NULL`);
+  const needle=query?.trim()??'';
+  if(needle){
+    const number=/^#?[1-9][0-9]*$/.test(needle)?Number(needle.replace('#','')):null;
+    clauses.push(Number.isSafeInteger(number)?'t.number=?':"instr(lower(t.title),lower(?))>0");
+    args.push(Number.isSafeInteger(number)?number:needle);
+  }
   if(repositoryBinding==='-')clauses.push(`${repositoryBindingSQL} IS NULL`);
   else if(repositoryBinding!==null){clauses.push(`${repositoryBindingSQL}=?`);args.push(repositoryBinding);}
   if(status){clauses.push(`(${taskStateSQL})=?`);args.push(status);}

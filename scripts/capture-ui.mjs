@@ -10,7 +10,7 @@ const screenshot = join(root, "output/playwright/metis-operations.png");
 const mobileScreenshot = join(root, "output/playwright/metis-operations-mobile.png");
 const taskId='11111111-1111-4111-8111-111111111111',attemptId='22222222-2222-4222-8222-222222222222';
 let progressRevision=1;
-const taskFixture=()=>({task:{id:taskId,title:'Sequential verification smoke test',state:'running',phase:'ready',created_by:'fixture@from-trees.com',created_at:1,instructions:'README-only fixture',data:{}},dependencies:[],events:[],attempts:[{id:attemptId,state:'running',url:`/tasks/${taskId}/attempts/${attemptId}`,queued_at:1,execution_started_at:1,result:null,thread_id:'33333333-3333-4333-8333-333333333333',observed_progress:{running:true,updated_at:Math.floor(Date.now()/1000)-30,executionProgress:{elapsedMs:progressRevision*10000,idleMs:1000,lastEvent:'item.completed:command_execution',commandsTruncated:0,commands:[{hint:'pnpm_test',status:'running',startedMs:1000,elapsedMs:progressRevision*9000,outputTail:'Test suite progress '+progressRevision+' <script>window.injected=true</script>'}]}}}]});
+const taskFixture=()=>({task:{id:taskId,number:123,title:'Sequential verification smoke test',state:'running',waiting_reason:'receipt_retry',phase:'ready',created_by:'fixture@from-trees.com',created_at:1,instructions:'README-only fixture',data:{}},dependencies:[],events:[],attempts:[{id:attemptId,state:'running',url:`/tasks/${taskId}/attempts/${attemptId}`,queued_at:1,execution_started_at:1,result:null,thread_id:'33333333-3333-4333-8333-333333333333',observed_progress:{running:true,updated_at:Math.floor(Date.now()/1000)-30,executionProgress:{elapsedMs:progressRevision*10000,idleMs:1000,lastEvent:'item.completed:command_execution',commandsTruncated:0,commands:[{hint:'pnpm_test',status:'running',startedMs:1000,elapsedMs:progressRevision*9000,outputTail:'Test suite progress '+progressRevision+' <script>window.injected=true</script>'}]}}}]});
 
 const contentTypes = { ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8" };
 const env = {
@@ -28,10 +28,10 @@ const env = {
   },
   CONTROL_PLANE: {
     async nativeTasks(email,method,path){return {status:200,body:JSON.stringify(path==='/api/tasks/board'?{cards:[
-      {id:taskId,title:'Review board layout',lane:'ready',repositoryBinding:'metis'},
-      {id:attemptId,title:'Verify the runner receipt',lane:'in_progress',repositoryBinding:'metis-sandbox'},
-      {id:'attention-fixture',title:'Resolve branch feedback',lane:'attention',repositoryBinding:'cabinitron'},
-      {id:'completed-fixture',title:'Review the submitted update',lane:'completed',repositoryBinding:'metis'},
+      {id:taskId,number:123,title:'Review board layout',lane:'ready',repositoryBinding:'metis'},
+      {id:attemptId,number:124,title:'Verify the runner receipt',lane:'in_progress',state:'running',waiting_reason:'receipt_retry',repositoryBinding:'metis-sandbox'},
+      {id:'attention-fixture',number:125,title:'Resolve branch feedback',lane:'attention',repositoryBinding:'cabinitron'},
+      {id:'completed-fixture',number:126,title:'Review the submitted update',lane:'completed',repositoryBinding:'metis'},
     ]}:path==='/api/tasks'?{tasks:[taskFixture().task],bindings:[]}:taskFixture())};},
   },
 };
@@ -60,6 +60,8 @@ try {
   await page.getByRole("heading", { name: "Operations", exact: true }).waitFor();
   const board = page.getByRole("region",{name:"Task board"});
   await board.getByRole("link",{name:"Review the submitted update metis"}).waitFor();
+  await board.getByText('running · Waiting for Receipt', {exact:true}).waitFor();
+  assert.equal(await board.getByText(/receipt retry/i).count(),0);
   assert.equal(await board.evaluate(node=>getComputedStyle(node).gridTemplateColumns.split(" ").length),4);
   assert.equal(failures.length, 0, failures.join("\n"));
   await mkdir(join(root, "output/playwright"), { recursive: true });
@@ -69,7 +71,10 @@ try {
   assert.equal(await board.evaluate(node=>getComputedStyle(node).gridTemplateColumns.split(" ").length),1);
   assert.equal(await page.getByRole("button",{name:"Open workspace navigation"}).isVisible(),true);
   await page.setViewportSize({width:1440,height:1000});
+  await page.goto(`http://127.0.0.1:${address.port}/tasks`,{waitUntil:'domcontentloaded'});
+  await assertReceiptWaiting(page);
   await page.goto(`http://127.0.0.1:${address.port}/tasks/${taskId}`,{waitUntil:'domcontentloaded'});
+  await assertReceiptWaiting(page);
   await page.getByRole('heading',{name:'Execution progress',exact:true}).waitFor();
   assert.ok((await page.getByText(/updates may be stale/).count())>0);
   await page.getByText('Command timeline and diagnostic output', {exact:true}).click();
@@ -79,6 +84,9 @@ try {
   await page.getByText('Test suite progress 2 <script>window.injected=true</script>',{exact:true}).waitFor({timeout:10000});
   assert.equal(await page.locator('details').filter({hasText:'Command timeline and diagnostic output'}).getAttribute('open'),'');
   await page.screenshot({path:join(root,'output/playwright/metis-live-task.png'),fullPage:true});
+  await page.goto(`http://127.0.0.1:${address.port}/tasks/${taskId}/attempts/${attemptId}`,{waitUntil:'domcontentloaded'});
+  await page.getByRole('heading',{name:'Attempt details',exact:true}).waitFor();
+  await assertReceiptWaiting(page);
   await page.setViewportSize({width:390,height:844});
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
   await page.screenshot({path:join(root,'output/playwright/metis-live-task-mobile.png'),fullPage:true});
@@ -87,4 +95,12 @@ try {
 } finally {
   await browser.close();
   await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+}
+
+// A receipt wait must never be presented as another execution attempt.
+async function assertReceiptWaiting(page) {
+  await page.getByText('Waiting for Receipt',{exact:true}).first().waitFor();
+  assert.equal(await page.getByText(/^(Waiting: )?receipt retry$/i).count(),0);
+  assert.equal(await page.getByRole('button',{name:'Retry cloud execution',exact:true}).count(),0);
+  assert.equal(await page.getByText(/Automatic retry after/).count(),0);
 }

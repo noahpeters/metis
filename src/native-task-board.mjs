@@ -1,3 +1,4 @@
+import {uiEvidenceRequired} from './repository-adapters/ui-evidence.mjs';
 export const latestAttemptSQL = `(SELECT a.id FROM native_task_attempts a WHERE a.task_id=t.id ORDER BY a.created_at DESC,a.rowid DESC LIMIT 1)`;
 export const repositoryBindingSQL = "NULLIF(CASE WHEN json_type(t.data_json,'$.repositoryBinding')='text' THEN json_extract(t.data_json,'$.repositoryBinding') END,'')";
 
@@ -31,6 +32,48 @@ export const eligibilitySQL = `CASE
   WHEN s.state IN ('queued','running') AND EXISTS (SELECT 1 FROM native_task_attempts a WHERE a.id=s.id AND a.rpc_retry_at IS NOT NULL) THEN 'receipt_retry'
 END`;
 
+export const legacyUiEvidenceSQL = `(SELECT json_object(
+  'adapter',json_extract(r.value,'$.intent.snapshot.source.adapter'),
+  'baseRevision',json_extract(r.value,'$.intent.snapshot.revision'),
+  'changeSetDigest',json_extract(r.value,'$.intent.changeSetDigest'),
+  'comparisonCount',json_array_length(r.value,'$.intent.review.comparisons'))
+  FROM repository_records r WHERE r.key='execution:'||s.id AND json_type(r.value,'$.intent')='object')`;
+
+export function legacyUiEvidenceDetail(attemptId, saved) {
+  const {adapter,...manifest}=saved??{};
+  return {
+    message:'The publisher reported a missing UI comparison.',
+    evidence:{attemptId,...manifest,changePackageSaved:!!saved},
+    ...(adapter==='artifacts'?{}:{
+      whyAutomationStopped:saved?'The previous publisher applied a UI gate that no longer applies to this binding. A review may already exist outside Métis.':'No complete change package is available to the recovery runner.',
+      requiredAction:saved?'If an exact matching GitHub pull request already merged, reconcile publication using its number. Otherwise retry publication from the saved change.':'Restore the original completed change package from repository storage before retrying.',
+    }),
+  };
+}
+
+export function reviewAttentionDetail(observation,attemptId) {
+  if(!observation)return null;
+  const {review,checks,integration,deployment}=observation;
+  const reason=review?.state==='closed'?'closed'
+    :review?.approval==='changes_requested'?'changes'
+    :checks?.state==='failed'?'checks'
+    :deployment?.state==='failed'?'deployment':null;
+  if(!reason)return null;
+  const [message,whyAutomationStopped,requiredAction]={
+    closed:['The provider closed the review without merging it.','Métis cannot reopen a closed review.','Ask the repository owner to reopen the review or approve a replacement change.'],
+    changes:['The reviewer requested changes.','The reported decision belongs to the reviewer.','Review the feedback and request rework on the submitted change.'],
+    checks:['A provider check failed on the submitted head.','Métis cannot attest that a failing provider check passed.','Inspect the provider check on the recorded head and request rework or rerun the failed check there.'],
+    deployment:['The required deployment failed for the exact integration revision.','A different deployment revision cannot satisfy this task.','Have the release owner resolve the deployment evidence for the recorded integration revision through the approved release process.'],
+  }[reason];
+  return {message,whyAutomationStopped,requiredAction,evidence:{attemptId,review,checks,integration,deployment}};
+}
+
+const publication = field => `json_extract(s.result_json,'$.repository.publication.${field}')`;
+const activePublicationSQL = `EXISTS (SELECT 1 FROM repository_publication_jobs j WHERE j.attempt_id=s.id AND j.state IN ('queued','running'))`;
+const publicationRecoverySQL = `(${publication('state')}='recovering' OR
+  (${publication('state')}='blocked' AND ${activePublicationSQL})
+  OR (${publication('reason')}='${uiEvidenceRequired}' AND ${publication('detail')} IS NULL AND EXISTS
+    (SELECT 1 FROM repository_records r WHERE r.key='execution:'||s.id AND json_extract(r.value,'$.intent.snapshot.source.adapter')='artifacts')))`;
 const laneSQL = `CASE
   WHEN (${taskStateSQL}) IN ('ready','retry_wait') THEN 'ready'
   WHEN t.scheduling_blocker_json IS NOT NULL THEN 'attention'
@@ -38,7 +81,8 @@ const laneSQL = `CASE
   WHEN s.state IN ('blocked','failed') THEN 'attention'
   WHEN EXISTS (SELECT 1 FROM repository_publication_jobs j WHERE j.attempt_id=s.id AND j.state='blocked'
     AND j.id=(SELECT latest.id FROM repository_publication_jobs latest WHERE latest.attempt_id=s.id ORDER BY latest.created_at DESC,latest.rowid DESC LIMIT 1)) THEN 'attention'
-  WHEN s.state='completed' AND json_extract(s.result_json,'$.repository.publication.state')='blocked' THEN 'attention'
+  WHEN s.state='completed' AND ${publicationRecoverySQL} THEN 'in_progress'
+  WHEN s.state='completed' AND ${publication('state')}='blocked' THEN 'attention'
   WHEN s.state='completed' AND ${hasReviewSQL} THEN
     CASE WHEN ${deployedSQL} THEN NULL
       WHEN ${observation('review.state')}='closed' OR ${observation('review.approval')}='changes_requested'
@@ -49,17 +93,33 @@ END`;
 
 export async function taskBoard(db, limit) {
   const { results } = await db.prepare(`WITH cards AS (
-    SELECT t.id,t.title,t.version,${taskStateSQL} AS state,${eligibilitySQL} AS waiting_reason,
+    SELECT t.id,t.number,t.title,t.version,${taskStateSQL} AS state,${eligibilitySQL} AS waiting_reason,
       COALESCE(t.scheduling_blocker_json,CASE WHEN (${taskStateSQL}) IN ('blocked','failed') THEN json_object('reason',s.error,'attempt_id',s.id,'required_intervention','Resolve the condition, then Unblock; runner retirement is required before dispatch.') END) AS blocker_json,${repositoryBindingSQL} AS repositoryBinding,${laneSQL} AS lane,
+      CASE WHEN ${publication('state')} IS NOT NULL THEN
+        json_object('state',${publication('state')},'reason',${publication('reason')},
+          'attemptId',s.id,'detail',${publication('detail')},'observation',json(${publication('observation')}),'legacyEvidence',CASE WHEN ${publication('reason')}='${uiEvidenceRequired}' AND ${publication('detail')} IS NULL THEN json(${legacyUiEvidenceSQL}) END) END AS publication_json,
       COALESCE(s.execution_started_at,s.created_at,t.updated_at) AS updated_at,t.rowid AS ordinal
     FROM native_tasks t LEFT JOIN standalone_tasks s ON s.id=${latestAttemptSQL}
+    WHERE t.archived_at IS NULL
   ), ranked AS (
-    SELECT id,title,version,state,waiting_reason,blocker_json,repositoryBinding,lane,
+    SELECT id,number,title,version,state,waiting_reason,blocker_json,repositoryBinding,publication_json,lane,
+      COUNT(*) OVER (PARTITION BY lane) AS lane_total,
       ROW_NUMBER() OVER (PARTITION BY lane ORDER BY updated_at DESC,ordinal DESC) AS position
     FROM cards WHERE lane IS NOT NULL
   )
-  SELECT id,title,version,state,waiting_reason,blocker_json,repositoryBinding,lane FROM ranked WHERE position<=? ORDER BY lane,position`).bind(limit).all();
-  return { cards: results.map(({blocker_json,...card})=>({...card,blocker:blocker_json?JSON.parse(blocker_json):null})) };
+  SELECT id,number,title,version,state,waiting_reason,blocker_json,repositoryBinding,publication_json,lane,lane_total FROM ranked WHERE position<=? ORDER BY lane,position`).bind(limit).all();
+  return { counts:Object.fromEntries(['ready','in_progress','attention','completed'].map(lane=>[lane,results.find(row=>row.lane===lane)?.lane_total??0])), cards: results.map(({blocker_json,publication_json,lane_total,...card})=>{
+    const publication=publication_json?JSON.parse(publication_json):null;
+    if(publication){
+      const {legacyEvidence,observation}=publication;
+      delete publication.legacyEvidence;
+      delete publication.observation;
+      if(publication.reason===uiEvidenceRequired&&!publication.detail)
+        publication.detail=legacyUiEvidenceDetail(publication.attemptId,legacyEvidence);
+      if(!publication.detail)publication.detail=reviewAttentionDetail(observation,publication.attemptId);
+    }
+    return {...card,blocker:blocker_json?JSON.parse(blocker_json):null,publication};
+  }) };
 }
 
 export async function scheduleBoardObservations(env) {

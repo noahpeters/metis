@@ -1,11 +1,12 @@
 import {TaskPriorityQueue} from './task-priority.jsx';
 import { useEffect, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { Badge, Button, Panel, Section, Select, SidePanel, Status, WorkspaceHeader, gap, layout } from '@from-trees/ui';
+import { Badge, Button, MenuButton, Panel, Section, Select, SidePanel, Status, WorkspaceHeader, gap, layout } from '@from-trees/ui';
 import { dateTime, InventoryTable, styles, Workspace } from './workspace.jsx';
-import { TaskDialog, ReworkDialog, ForceRunDialog } from './task-dialogs.jsx';
+import { TaskDialog, ReworkDialog, ForceRunDialog, ArchivalDialog, UnblockWithInstructionsDialog } from './task-dialogs.jsx';
 import { AttemptPanel } from './task-attempt.jsx';
 import { TaskBoard } from './task-board.jsx';
+import { waitingReasonLabel } from './waiting-label.mjs';
 
 const stateTone = state => ({ completed: 'success', blocked: 'warning', failed: 'danger' })[state] ?? 'neutral';
 const stateColumn = { id: 'state', label: 'Status', kind: 'status', sortable: true, value: row => ({ label: row.state, tone: stateTone(row.state) }) };
@@ -66,7 +67,7 @@ export function Tasks({ page = 'tasks' }) {
     return () => { clearInterval(timer); controller.abort(); };
   }, [taskId, refreshKey, isBoard]);
 
-  const detail = snapshot?.detail?.task.id === taskId ? snapshot?.detail : null;
+  const detail = (snapshot?.detail?.task.id === taskId || String(snapshot?.detail?.task.number) === taskId) ? snapshot?.detail : null;
   const selectedAttempt = detail?.attempts.find(attempt => attempt.id === attemptId) ?? (!attemptId ? detail?.attempts[0] : null);
 
   useEffect(() => {
@@ -93,18 +94,21 @@ export function Tasks({ page = 'tasks' }) {
   const post = (action, extra = {}) => request(`/${task.id}/${action}`, { body: { version: task.version, ...extra } });
   const act = (action, extra) => mutate(() => post(action, extra)).catch(error => setActionError(error.message));
 
+  const archiveAction = row => ({id:row.archived_at?'restore':'archive',label:row.archived_at?'Restore':'Archive',disabled:busy,
+    onAction:()=>setDialog({kind:'archival',task:row,requestId:crypto.randomUUID()})});
   const createTask = () => setDialog({ kind: 'new' });
   const closeTask = () => navigate(isBoard ? '/' : '/tasks');
   return <Workspace page={page}>
     <WorkspaceHeader title={isBoard ? "Operations" : "Tasks"} label="Task actions" level={1}
       primary={!isBoard && !taskId ? { id: 'new', label: 'New task', onAction: createTask } : undefined} />
-    {isBoard && <TaskBoard onOpenTask={id => navigate('/tasks/' + id)} />}
+    {isBoard && <TaskBoard refreshKey={refreshKey} onOpenTask={id => navigate('/tasks/' + id)} />}
     {!isBoard && <Panel title="Task queue">
       <div {...stylex.props(layout.stack, gap.md)}>
-        <TaskPriorityQueue refreshKey={refreshKey} onOpenRow={row=>navigate('/tasks/'+row.id)} />
+        {actionError && <Status tone="danger">{actionError}</Status>}
+        <TaskPriorityQueue refreshKey={refreshKey} archiveAction={archiveAction} onOpenRow={row=>navigate('/tasks/'+row.id)} />
       </div>
     </Panel>}
-    {taskId && <SidePanel title={task?.title ?? 'Task'} size="workflow" open
+    {taskId && <SidePanel title={task ? `#${task.number} ${task.title}` : 'Task'} size="workflow" open
       onOpenChange={open => { if (!open) closeTask(); }}
       headerActions={!isBoard && <Button onPress={createTask}>New task</Button>}>
       <div {...stylex.props(layout.stack, gap.lg)}>
@@ -113,7 +117,9 @@ export function Tasks({ page = 'tasks' }) {
         {loadError && <Status tone="danger">{loadError} <Button onPress={refresh}>Retry</Button></Status>}
         {!detail && !loadError && <Status>Loading task…</Status>}
         {detail && <>
-        <TaskOverview detail={detail} busy={busy} onEdit={() => setDialog({ kind: 'edit', task })} onForceRun={() => setDialog({kind:'force-run',task,attemptId:crypto.randomUUID()})} act={act} />
+        <TaskOverview detail={detail} busy={busy} archiveAction={archiveAction(task)} onEdit={() => setDialog({ kind: 'edit', task })}
+          onRevise={() => setDialog({ kind: 'revise-blocked', task, requestId: crypto.randomUUID() })} onForceRun={() => setDialog({kind:'force-run',task,attemptId:crypto.randomUUID()})} act={act} />
+        <TaskNotes key={task.id} taskId={task.id} />
         <Dependencies key={task.id + ':' + task.version} detail={detail} tasks={snapshot.tasks} busy={busy} act={act} />
         <Panel title="Execution attempts">
           {detail.attempts.length ? <InventoryTable label="Execution attempts" columns={attemptColumns} rows={detail.attempts}
@@ -131,15 +137,26 @@ export function Tasks({ page = 'tasks' }) {
         {attemptId && !selectedAttempt && <Status tone="warning">This execution attempt is unavailable.</Status>}
         {selectedAttempt && <AttemptPanel key={selectedAttempt.id} attempt={selectedAttempt}
           events={detail.events.filter(event => event.task_id === selectedAttempt.id)} latest={selectedAttempt === detail.attempts[0]}
-          busy={busy} post={act} onRework={() => setDialog({ kind: 'rework', task })} />}
+          busy={busy} archived={!!task.archived_at} post={act} onRework={() => setDialog({ kind: 'rework', task })} />}
         </>}
       </div>
     </SidePanel>}
+    {dialog?.kind === 'archival' && <ArchivalDialog task={dialog.task} onClose={()=>setDialog(null)} onConfirm={()=>mutate(async()=>{
+      await request('/'+dialog.task.id+'/'+(dialog.task.archived_at?'restore':'archive'),{body:{version:dialog.task.version,request_id:dialog.requestId}});
+      setDialog(null);
+    })} />}
     {dialog?.kind === 'rework' && <ReworkDialog onClose={() => setDialog(null)} onSave={fields => mutate(async () => {
       await request('/' + dialog.task.id + '/rework', { body: { ...fields, attempt_id: crypto.randomUUID(), version: dialog.task.version } });
       setDialog(null);
       navigate('/tasks/' + dialog.task.id);
     })} />}
+    {dialog?.kind === 'revise-blocked' && <UnblockWithInstructionsDialog task={dialog.task}
+      onClose={() => setDialog(null)} onSave={instructions => mutate(async () => {
+        await request('/' + dialog.task.id + '/unblock', { body: {
+          version: dialog.task.version, request_id: dialog.requestId, instructions,
+        } });
+        setDialog(null);
+      })} />}
     {dialog?.kind === 'force-run' && <ForceRunDialog onClose={() => setDialog(null)} onConfirm={() => mutate(async () => {
       await request('/' + dialog.task.id + '/force-run', {body:{version:dialog.task.version, attempt_id:dialog.attemptId, confirmed:true}});
       setDialog(null);
@@ -153,7 +170,7 @@ export function Tasks({ page = 'tasks' }) {
   </Workspace>;
 }
 
-function TaskOverview({ detail, busy, onEdit, onForceRun, act }) {
+function TaskOverview({ detail, busy, archiveAction, onEdit, onRevise, onForceRun, act }) {
   const { task, attempts, dependencies } = detail;
   const latest = attempts[0];
   const canRetry = ['blocked', 'failed'].includes(latest?.state) && latest?.result?.containerStopped === true;
@@ -161,19 +178,24 @@ function TaskOverview({ detail, busy, onEdit, onForceRun, act }) {
     <div {...stylex.props(layout.stack, gap.md)}>
       <div {...stylex.props(layout.row, layout.wrap, layout.alignCenter, gap.md)}>
         <Badge tone={stateTone(task.state)}>{task.state}</Badge>
+        {!!task.archived_at && <Badge>Archived</Badge>}
+        <MenuButton label="Task actions" actions={[archiveAction]} />
         <span>Created by {task.created_by} · {dateTime(task.created_at)}</span>
       </div>
       <div {...stylex.props(layout.row, layout.wrap, gap.sm)}>
-        {task.phase === 'draft' && <>
+        {!task.archived_at && task.phase === 'draft' && <>
           <Button onPress={onEdit} isDisabled={busy}>Edit task</Button>
           <Button onPress={() => act('ready')} isDisabled={busy}>Mark ready</Button>
         </>}
-        {['blocked','failed'].includes(task.state) && <Button onPress={() => act('unblock', {request_id:crypto.randomUUID()})} isDisabled={busy}>Unblock</Button>}
-        {!latest && task.phase !== 'cancelled' && <Button onPress={() => act('cancel')} isDisabled={busy}>Cancel task</Button>}
-        {task.state === 'ready' && <Button onPress={onForceRun} isDisabled={busy}>Force Immediate Run</Button>}
-        {task.state === 'ready' && (!latest || canRetry) && <Button variant="primary"
+        {!task.archived_at && ['blocked','failed'].includes(task.state) && <>
+          <Button onPress={() => act('unblock', {request_id:crypto.randomUUID()})} isDisabled={busy}>Unblock</Button>
+          <Button onPress={onRevise} isDisabled={busy}>Unblock with revised instructions</Button>
+        </>}
+        {!task.archived_at && !latest && task.phase !== 'cancelled' && <Button onPress={() => act('cancel')} isDisabled={busy}>Cancel task</Button>}
+        {!task.archived_at && task.state === 'ready' && <Button onPress={onForceRun} isDisabled={busy}>Force Immediate Run</Button>}
+        {!task.archived_at && task.state === 'ready' && (!latest || canRetry) && <Button variant="primary"
           onPress={() => act('start', { attempt_id: crypto.randomUUID() })}
-          isDisabled={busy || dependencies.some(dep => dep.state !== 'completed')}>
+          isDisabled={busy || dependencies.some(dep => dep.satisfied === 0 || dep.state !== 'completed')}>
           {latest ? 'Retry cloud execution' : task.data.repositoryBinding ? 'Run and submit change' : 'Start cloud execution'}
         </Button>}
       </div>
@@ -181,7 +203,7 @@ function TaskOverview({ detail, busy, onEdit, onForceRun, act }) {
         The runner stopped and its execution slot is free. The attempt outcome is still unknown. Review the attempt before running this work again.
       </p>}
       {task.manual_unblocked_at && <p>Unblocked by {task.manual_unblocked_by} · {dateTime(task.manual_unblocked_at)}</p>}
-      {task.waiting_reason && <p>Waiting: {task.waiting_reason.replaceAll('_', ' ')}</p>}
+      {task.waiting_reason && <p>{waitingReasonLabel(task.waiting_reason, 'Waiting: ')}</p>}
       {task.blocker && <p role="status">{task.blocker.reason}. {task.blocker.required_intervention}</p>}
       {latest?.retry_at && task.state === 'retry_wait' && <p>Automatic retry after {dateTime(latest.retry_at)}</p>}
       <Section title="Instructions"><pre {...stylex.props(styles.code)}>{task.instructions}</pre></Section>
@@ -196,18 +218,66 @@ function Dependencies({ detail, tasks, busy, act }) {
   for (const dependency of dependencies) if (!candidates.has(dependency.id)) candidates.set(dependency.id, dependency);
   return <Panel title="Dependencies">
     {dependencies.length
-      ? <ul>{dependencies.map(dep => <li key={dep.id}><a href={'/tasks/' + dep.id} {...stylex.props(styles.link)}>{dep.title} · {dep.state}</a></li>)}</ul>
+      ? <ul>{dependencies.map(dep => <li key={dep.id}><a href={'/tasks/' + dep.id} {...stylex.props(styles.link)}>#{dep.number} {dep.title} · {dep.state}{dep.archived_at ? ' · Archived' + ((dep.satisfied === 0 || dep.state !== 'completed') ? ' (unsatisfied prerequisite; restore separately)' : '') : ''}</a></li>)}</ul>
       : <p {...stylex.props(styles.text)}>No dependencies.</p>}
-    {task.phase === 'draft' && <form {...stylex.props(layout.stack, gap.md)} onSubmit={event => {
+    {!task.archived_at && task.phase === 'draft' && <form {...stylex.props(layout.stack, gap.md)} onSubmit={event => {
       event.preventDefault();
       const selection = new FormData(event.currentTarget).getAll('dependencies');
       void act('dependencies', { dependencies: selection });
     }}>
       <Select label="Dependencies (select tasks that must complete first)" name="dependencies" multiple
         size={Math.min(6, Math.max(2, candidates.size))} defaultValue={dependencies.map(dep => dep.id)}>
-        {[...candidates.values()].map(candidate => <option key={candidate.id} value={candidate.id}>{candidate.title} · {candidate.state}</option>)}
+        {[...candidates.values()].map(candidate => <option key={candidate.id} value={candidate.id}>#{candidate.number} {candidate.title} · {candidate.state}</option>)}
       </Select>
       <div><Button type="submit" isDisabled={busy}>Save dependencies</Button></div>
     </form>}
+  </Panel>;
+}
+
+
+function TaskNotes({taskId}) {
+  const [notes,setNotes]=useState([]);
+  const [text,setText]=useState('');
+  const [error,setError]=useState('');
+  const [saving,setSaving]=useState(false);
+  const pending=useRef(null);
+  async function load(signal) {
+    const rows=[];let after=0;
+    do {
+      const page=await request(`/${taskId}/notes?after=${after}`,{signal});
+      rows.push(...page.notes);
+      if(page.next===null)break;
+      after=page.next;
+    }while(true);
+    if(!signal?.aborted)setNotes(rows);
+  }
+  useEffect(()=>{
+    const controller=new AbortController();
+    const refresh=()=>load(controller.signal).catch(e=>{if(!controller.signal.aborted)setError(e.message);});
+    void refresh();const timer=setInterval(()=>{if(!document.hidden)void refresh();},5000);
+    return ()=>{controller.abort();clearInterval(timer);};
+  },[taskId]);
+  return <Panel title="Task notes">
+    <div {...stylex.props(layout.stack,gap.md)}>
+      {error&&<Status tone="danger">{error}</Status>}
+      <ol aria-label="Task notes" {...stylex.props(layout.stack,gap.md)}>
+        {notes.map(note=><li key={note.sequence}>
+          <p>{note.author_id} · {note.author_type} · {dateTime(note.created_at)}{note.attempt_id&&` · Attempt ${note.attempt_id}`}</p>
+          <pre {...stylex.props(styles.code)}>{note.body}</pre>
+        </li>)}
+      </ol>
+      <p>Comments persist across attempts. Posting a resolution does not Unblock the task. Plain text and Markdown are displayed as text.</p>
+      <form {...stylex.props(layout.stack,gap.sm)} onSubmit={async event=>{
+        event.preventDefault();if(saving||!text.trim())return;
+        setSaving(true);setError('');
+        // Preserve the request identity on ambiguous delivery; edits start a new comment.
+        if(!pending.current||pending.current.body!==text)pending.current={body:text,request_id:crypto.randomUUID()};
+        try{await request(`/${taskId}/notes`,{body:pending.current});pending.current=null;setText('');await load();}
+        catch(e){setError(e.message);}finally{setSaving(false);}
+      }}>
+        <label>Comment<textarea aria-label="Comment" value={text} maxLength={10000} disabled={saving} onChange={event=>setText(event.target.value)} /></label>
+        <div><Button type="submit" isDisabled={saving||!text.trim()}>Post comment</Button></div>
+      </form>
+    </div>
   </Panel>;
 }

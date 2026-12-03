@@ -63,8 +63,27 @@ export class GitRepository {
   async files(snapshot){validateSnapshot(snapshot);const descriptor=JSON.parse((await this.store.get(snapshot.content)).toString());
     check(snapshot.adapterVersion==='git-reference-v1'&&descriptor.kind==='git-reference-v1'&&descriptor.revision===snapshot.revision&&descriptor.source.adapter===this.source.adapter&&descriptor.source.repository===this.source.repository&&descriptor.source.ref===this.source.ref,'invalid_git_reference');return this.repository(snapshot.revision,root=>this.tree(root,snapshot.revision));
   }
-  async prepare(snapshot,workspace){check((await readdir(workspace)).length===0,'workspace_must_be_empty');check((await lstat(workspace)).isDirectory()&&!(await lstat(workspace)).isSymbolicLink(),'invalid_workspace');await this.files(snapshot);
-    return this.repository(snapshot.revision,async root=>{for(const f of await this.tree(root,snapshot.revision)){const path=join(workspace,f.path);await mkdir(dirname(path),{recursive:true});await writeFile(path,await this.run(['-C',root,'cat-file','blob',f.blob]),{flag:'wx',mode:f.mode==='100755'?0o755:0o644});}return workspace;});
+  async prepare(snapshot,workspace,{localBaseline=false}={}){
+    check((await readdir(workspace)).length===0,'workspace_must_be_empty');
+    check((await lstat(workspace)).isDirectory()&&!(await lstat(workspace)).isSymbolicLink(),'invalid_workspace');
+    await this.files(snapshot);
+    return this.repository(snapshot.revision,async root=>{
+      for(const f of await this.tree(root,snapshot.revision)){
+        const path=join(workspace,f.path);
+        await mkdir(dirname(path),{recursive:true});
+        await writeFile(path,await this.run(['-C',root,'cat-file','blob',f.blob]),{flag:'wx',mode:f.mode==='100755'?0o755:0o644});
+      }
+      if(localBaseline){
+        // Preserve the exact base for affected-test selection. Fetch from the
+        // local object store without installing a remote or provider auth.
+        await this.run(['init','--template=',workspace]);
+        await this.run(['-C',workspace,'fetch','--depth=1','--no-tags','--no-recurse-submodules','--no-write-fetch-head',root,snapshot.revision],
+          {env:{GIT_ALLOW_PROTOCOL:'file'}});
+        await this.run(['-C',workspace,'update-ref','--no-deref','HEAD',snapshot.revision]);
+        await this.run(['-C',workspace,'read-tree',snapshot.revision]);
+      }
+      return workspace;
+    });
   }
   async fingerprint(workspace,path,algorithm='sha1'){
     validatePath(path);let current=resolve(workspace);for(const part of path.split('/').slice(0,-1)){current=join(current,part);try{const stat=await lstat(current);check(stat.isDirectory()&&!stat.isSymbolicLink(),'unsafe_workspace_entry');}catch(e){if(e.code==='ENOENT')return null;throw e;}}
@@ -105,17 +124,28 @@ export class GitRepository {
       return Array.from(images.values(),image=>({...image.content,url:'https://raw.githubusercontent.com/'+this.source.repository+'/'+head+'/'+image.content.sha256+'.png'}));
     });
   }
+  async changeTree(root,intent){
+    await this.run(['-C',root,'read-tree',intent.snapshot.revision]);
+    const baseline=new Map((await this.files(intent.snapshot)).map(f=>[f.path,f]));
+    let index='';for(const file of intent.changeSet.changes){const previous=baseline.get(file.path);if(previous?.blob)previous.sha256=sha256(await this.run(['-C',root,'cat-file','blob',previous.blob]));check(file.before?previous?.sha256===file.before.sha256&&previous.mode===file.before.mode:!previous,'source_content_changed');
+      if(!file.after){index+=`0 ${'0'.repeat(40)}\t${file.path}\0`;continue;}
+      const bytes=await this.store.get({ref:file.after.contentRef,sha256:file.after.sha256});
+      const blob=(await this.run(['-C',root,'hash-object','-w','--stdin'],{input:bytes})).toString().trim();check(oid.test(blob),'invalid_blob');index+=`${file.after.mode} ${blob}\t${file.path}\0`;
+    }
+    await this.run(['-C',root,'update-index','-z','--index-info'],{input:index});
+    return (await this.run(['-C',root,'write-tree'])).toString().trim();
+  }
+  async matchesReview(intent,revision,number){
+    return this.repository(intent.snapshot.revision,async root=>{
+      const tree=await this.changeTree(root,intent);
+      await this.run(['-C',root,'fetch','--depth=1','--no-tags','--no-recurse-submodules',this.remote,'refs/pull/'+number+'/head'],{auth:true});
+      const head=(await this.run(['-C',root,'rev-parse','FETCH_HEAD'])).toString().trim();
+      return head===revision&&(await this.run(['-C',root,'rev-parse',head+'^{tree}'])).toString().trim()===tree;
+    });
+  }
   async push(intent,branch,expected){
     return this.repository(intent.snapshot.revision,async root=>{
-      await this.run(['-C',root,'read-tree',intent.snapshot.revision]);
-      const baseline=new Map((await this.files(intent.snapshot)).map(f=>[f.path,f]));
-      let index='';for(const file of intent.changeSet.changes){const previous=baseline.get(file.path);if(previous?.blob)previous.sha256=sha256(await this.run(['-C',root,'cat-file','blob',previous.blob]));check(file.before?previous?.sha256===file.before.sha256&&previous.mode===file.before.mode:!previous,'source_content_changed');
-        if(!file.after){index+=`0 ${'0'.repeat(40)}\t${file.path}\0`;continue;}
-        const bytes=await this.store.get({ref:file.after.contentRef,sha256:file.after.sha256});
-        const blob=(await this.run(['-C',root,'hash-object','-w','--stdin'],{input:bytes})).toString().trim();check(oid.test(blob),'invalid_blob');index+=`${file.after.mode} ${blob}\t${file.path}\0`;
-      }
-      await this.run(['-C',root,'update-index','-z','--index-info'],{input:index});
-      const tree=(await this.run(['-C',root,'write-tree'])).toString().trim();
+      const tree=await this.changeTree(root,intent);
       const message=intent.review.title+'\n\nMetis-Operation: '+intent.idempotencyKey+'\n';
       const commit=(await this.run(['-C',root,'commit-tree',tree,'-p',intent.snapshot.revision],{input:message,env:{GIT_AUTHOR_NAME:'Metis',GIT_AUTHOR_EMAIL:'metis@example.invalid',GIT_COMMITTER_NAME:'Metis',GIT_COMMITTER_EMAIL:'metis@example.invalid',GIT_AUTHOR_DATE:'2000-01-01T00:00:00Z',GIT_COMMITTER_DATE:'2000-01-01T00:00:00Z'}})).toString().trim();
       const current=await this.branchHead(branch);if(current===commit)return commit;

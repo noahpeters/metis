@@ -71,6 +71,21 @@ for(const [provider,repository,path,requiresEvidence] of [
     assert.equal(f.createCalls,1);
   }
 });
+test('affected-test Git baseline has the pinned revision and no remote or captured metadata',async t=>{
+  const f=await fixture(t,'artifacts',cabinitronRepository);
+  const adapter=createArtifactsAdapter({...f.config,localBaseline:true});
+  const snapshot=await adapter.resolve({source:f.source});
+  await adapter.prepare({snapshot,workspaceHandle:f.workspace});
+  assert.equal(git(f.workspace,'rev-parse','HEAD'),snapshot.revision);
+  assert.equal(git(f.workspace,'remote'), '');
+  assert.equal(git(f.workspace,'status','--porcelain'), '');
+  await writeFile(join(f.workspace,'ui.css'),'body { color: green; }');
+  assert.equal(git(f.workspace,'ls-files','--others','--exclude-standard'),'ui.css');
+  await writeFile(join(f.workspace,'app.txt'),'changed');
+  assert.equal(git(f.workspace,'diff','--name-only','HEAD'),'app.txt');
+  const {changeSet}=await adapter.collect({snapshot,workspaceHandle:f.workspace});
+  assert.deepEqual(changeSet.changes.map(change=>change.path),['app.txt','ui.css']);
+});
 test('lost GitHub create response reconciles the existing PR without rerunning or duplicate creation',async t=>{
   const f=await fixture(t),snapshot=await f.adapter.resolve({source:f.source});await f.adapter.prepare({snapshot,workspaceHandle:f.workspace});await writeFile(join(f.workspace,'app.txt'),'new\n');const {changeSet}=await f.adapter.collect({snapshot,workspaceHandle:f.workspace});const intent=await publicationIntent({taskId:'t',attemptId:'a',changeId:'c',snapshot,changeSet,title:'Title',description:'Description'});f.loseNextCreate();await assert.rejects(f.adapter.publish({intent}));const receipt=await f.adapter.publish({intent});assert.equal(receipt.review.id,'1');assert.equal(f.createCalls,1);
 });
@@ -258,6 +273,10 @@ test('repository timeout checkpoints binary files, modes and deletions before co
   assert.equal(f.createCalls,0);
   const saved=await f.store.read('execution:'+task.taskId);
   assert.equal(saved.state,'checkpointed');
+  const checkpoint=await f.store.read('checkpoint:'+task.taskId+':0');
+  assert.equal(checkpoint.status,'saved');
+  assert.equal(checkpoint.executionSlice,0);
+  assert.ok(checkpoint.endedAtMs>=checkpoint.startedAtMs);
   const duplicate=await runRepositoryTask(task,'{}',f.config,{...options,execute:()=>assert.fail('duplicate slice')});
   assert.deepEqual(duplicate,initial);
   const result=await runRepositoryTask({...task,executionSlice:1},'{}',f.config,{...options,async execute(task,auth,{workspacePath}){
@@ -371,4 +390,104 @@ test('a blocked attempt restores its saved files on newer main and records recov
   assert.equal(conflict.state,'blocked');
   assert.equal(conflict.reason,'repository_checkpoint_conflict');
   assert.equal(f.createCalls,1);
+});
+
+test('required evidence is announced, and capture can recover after the implementation workspace and runner are gone',async t=>{
+  const f=await fixture(t,'artifacts',cabinitronRepository);
+  const before=png(),after=png([0,0,255,255,0,255,0,255]);
+  const mediaPublisher=async({intent,store})=>Promise.all(
+    ['before','after'].map(async side=>{
+      const image=intent.review.comparisons[0][side];
+      assert.deepEqual(await store.get(image.content),side==='before'?before:after);
+      return {...image.content,url:'https://reviews.example.test/api/operator/reviews/media/'+image.content.sha256+'.png'};
+    })
+  );
+  const adapter=createArtifactsAdapter({...f.config,mediaPublisher,mediaOrigins:['https://reviews.example.test']});
+  const capture={output:'capture.png',scenario:'fixture',route:'/tasks',viewport:{width:2,height:1,deviceScaleFactor:1}};
+  const task={taskId:'attempt',logicalTaskId:'task',repositoryBinding:'example',instructions:'Improve the UI',review:{title:'UI',description:'Explain the change and its validation. '.repeat(5)}};
+  let implementationWorkspace,calls=0;
+  const execute=async(input,auth,{workspacePath})=>{
+    calls++;
+    assert.match(input.instructions,/Review publication requires before\/after browser screenshots/);
+    implementationWorkspace=workspacePath;
+    await writeFile(join(workspacePath,'ui.css'),'body {color: green;}');
+    return {state:'completed',result:{taskId:input.taskId,finalMessage:'Verification passed.'}};
+  };
+  const first=await runRepositoryTask(task,'{}',{...f.config,capture:{...capture,command:[process.execPath,'-e','process.exit(1)']}},{store:f.store,adapter,execute});
+  assert.equal(first.state,'completed');
+  assert.equal(first.result.repository.publication.state,'recovering');
+  assert.equal(first.result.repository.publication.detail.evidence.stage,'before');
+  await assert.rejects(readFile(join(implementationWorkspace,'ui.css')),{code:'ENOENT'});
+  const execution=await f.store.read('execution:attempt');
+  assert.equal(execution.intent.review.comparisons.length,0);
+  assert.equal(execution.result.finalMessage,'Verification passed.');
+  assert.equal(f.createCalls,0);
+
+  const retry={...task,taskId:'recovery',executionId:'attempt',repositoryOperation:'publish'};
+  const unavailable=await runRepositoryTask(retry,'{}',f.config,{store:f.store,adapter,execute});
+  assert.equal(unavailable.result.repository.publication.state,'blocked');
+  assert.match(unavailable.result.repository.publication.detail.requiredAction,/Configure the trusted review capture command/);
+  assert.deepEqual(await f.store.read('execution:attempt'),execution);
+
+  const revised=await runRepositoryTask(retry,'{}',{...f.config,capture:{...capture,command:[
+    process.execPath,'-e',"const fs=require('node:fs');fs.writeFileSync('app.txt','wrong source');fs.writeFileSync('capture.png',Buffer.from(process.argv[1],'base64'))",before.toString('base64'),
+  ]}},{store:f.store,adapter,execute});
+  assert.equal(revised.result.repository.publication.detail.evidence.code,'review_capture_source_changed');
+  assert.equal(f.createCalls,0);
+
+  const readyFlag=join(f.root,'ready'),beforeCount=join(f.root,'before-count');
+  const config={...f.config,capture:{...capture,command:[
+    process.execPath,'-e',`const fs=require('node:fs'),changed=fs.existsSync('ui.css');
+      if(changed&&!fs.existsSync(process.argv[3]))process.exit(1);
+      if(!changed)fs.appendFileSync(process.argv[4],'once');
+      fs.writeFileSync('capture.png',Buffer.from(process.argv[changed?2:1],'base64'));`,
+    before.toString('base64'),after.toString('base64'),readyFlag,beforeCount,
+  ]}};
+  const partial=await runRepositoryTask(retry,'{}',config,{store:f.store,adapter,execute});
+  assert.equal(partial.result.repository.publication.detail.evidence.stage,'after');
+  const cached=(await f.store.read('execution:attempt')).evidenceCapture;
+  assert.deepEqual(await f.store.get(cached.before.content),before);
+  await writeFile(readyFlag,'ready');
+  const store=await new FileRepositoryStore(join(f.root,'durable')).init();
+  const restarted=createArtifactsAdapter({...config,store,mediaPublisher,mediaOrigins:['https://reviews.example.test']});
+  const options={store,adapter:restarted,execute};
+  const results=[await runRepositoryTask(retry,'{}',config,options),await runRepositoryTask(retry,'{}',config,options)];
+  assert.ok(results.every(result=>result.result.repository.publication.state==='published'));
+  assert.equal(calls,1);
+  assert.equal(f.createCalls,1);
+  const saved=await store.read('execution:attempt');
+  const {before:beforeImage,after:afterImage}=saved.intent.review.comparisons[0];
+  assert.equal(saved.intent.attemptId,'attempt');
+  assert.equal(beforeImage.subject.revision,execution.intent.snapshot.revision);
+  assert.equal(afterImage.subject.sha256,execution.intent.changeSetDigest);
+  assert.equal(await readFile(beforeCount,'utf8'),'once');
+  assert.deepEqual(saved.result,execution.result);
+  assert.deepEqual(saved.intent.changeSet,execution.intent.changeSet);
+});
+
+test('an already merged GitHub review must have the exact saved tree before it can be reconciled',async t=>{
+  const f=await fixture(t),snapshot=await f.adapter.resolve({source:f.source});
+  await f.adapter.prepare({snapshot,workspaceHandle:f.workspace});
+  await writeFile(join(f.workspace,'app.txt'),'implemented');
+  const {changeSet}=await f.adapter.collect({snapshot,workspaceHandle:f.workspace});
+  const intent=await publicationIntent({taskId:'task',attemptId:'attempt',changeId:'task',snapshot,changeSet,title:'Title',description:'Description'});
+  git(f.seed,'switch','-c','existing-review');
+  await writeFile(join(f.seed,'app.txt'),'incorrect');
+  git(f.seed,'commit','-am','Wrong tree');
+  git(f.seed,'push','origin','HEAD:refs/heads/existing-review','HEAD:refs/pull/1/head');
+  f.reviews.push({number:1,head:{ref:'existing-review',repo:{full_name:f.source.repository}},base:{ref:'main'},state:'closed',merged:true,
+    merge_commit_sha:git(f.seed,'rev-parse','HEAD'),html_url:'https://github.com/example/project/pull/1'});
+  await assert.rejects(f.adapter.reconcile({intent,reviewNumber:1}),/review_reconciliation_tree_mismatch/);
+  assert.equal(await f.store.read('change:task'),null);
+
+  await writeFile(join(f.seed,'app.txt'),'implemented');
+  git(f.seed,'commit','-am','Exact saved tree');
+  git(f.seed,'push','origin','HEAD:refs/heads/existing-review','HEAD:refs/pull/1/head');
+  const receipt=await f.adapter.reconcile({intent,reviewNumber:1});
+  assert.equal(receipt.review.revision,git(f.seed,'rev-parse','HEAD'));
+  assert.deepEqual(await f.adapter.reconcile({intent,reviewNumber:1}),receipt);
+  const observation=await f.adapter.observe({publication:receipt});
+  assert.equal(observation.review.state,'integrated');
+  assert.equal(observation.deployment.state,'unknown');
+  assert.equal(f.createCalls,0);
 });

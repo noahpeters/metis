@@ -53,10 +53,18 @@ export async function stopContainerAndConfirm(container,{delay=ms=>new Promise(r
 // The launch is sent exactly once. If its reply goes missing, only read
 // status. Never use the SDK's auto-starting fetch for status requests.
 export async function pollRepositoryExecution(fetch,task,headers,timeoutMs,{
-  wait=ms=>new Promise(resolve=>setTimeout(resolve,ms)),now=Date.now,
+  wait=ms=>new Promise(resolve=>setTimeout(resolve,ms)),now=Date.now,evidence={},
 }={}) {
-  const deadline=now()+timeoutMs;
-  const blocked=reason=>({receipt:{state:'blocked',reason}});
+  const startedAtMs=now(),deadline=startedAtMs+timeoutMs;
+  Object.assign(evidence,{
+    executionSlice:task.executionSlice??null,startedAtMs,deadlineAtMs:deadline,budgetMs:timeoutMs,
+    pollCount:0,consecutiveFailures:0,
+  });
+  const finish=(exit,value)=>{
+    Object.assign(evidence,{exit,endedAtMs:now()});
+    return value;
+  };
+  const blocked=(exit,reason)=>finish(exit,{receipt:{state:'blocked',reason}});
   const request=(path,init)=>fetch(new Request('http://container'+path,{
     ...init,signal:AbortSignal.timeout(8000),
   }));
@@ -65,19 +73,25 @@ export async function pollRepositoryExecution(fetch,task,headers,timeoutMs,{
     const reply=await request('/execute',{method:'POST',headers:{
       'content-type':'application/json','x-metis-execution-mode':'poll',...headers,
     },body:JSON.stringify(task)});
-    if(reply.status===200)return await reply.json();
+    evidence.launchStatus=reply.status;
+    if(reply.status===200)return finish('receipt',await reply.json());
     if(reply.status===202)await reply.body?.cancel().catch(()=>{});
-    else if(reply.status<500)return blocked(await containerHttpFailure(reply));
+    else if(reply.status<500)return blocked('launch_rejected',await containerHttpFailure(reply));
     else launchFailure=await containerHttpFailure(reply);
   }catch(error) {
-    if(error?.message==='container_process_exited')return blocked('container_process_exited');
+    if(error?.message==='container_process_exited')return blocked('process_exited','container_process_exited');
     launchFailure='container_launch_'+category(error);
   }
+  if(launchFailure)evidence.launchFailure=launchFailure;
   let failures=0,reason='container_result_transport';
   while(now()<deadline) {
+    evidence.pollCount++;
+    evidence.lastPollAtMs=now();
+    evidence.lastPollStatus=null;
     try {
       const reply=await request('/execution-result',{headers:{'x-metis-attempt':task.taskId}});
-      if(reply.status===200)return await reply.json();
+      evidence.lastPollStatus=reply.status;
+      if(reply.status===200)return finish('receipt',await reply.json());
       await reply.body?.cancel().catch(()=>{});
       if(reply.status===202)failures=0;
       else {
@@ -85,14 +99,19 @@ export async function pollRepositoryExecution(fetch,task,headers,timeoutMs,{
         failures++;
       }
     }catch(error) {
-      if(error?.message==='container_process_exited')return blocked('container_process_exited');
+      if(error?.message==='container_process_exited')return blocked('process_exited','container_process_exited');
       reason='container_result_'+category(error);
       failures++;
     }
-    if(failures>=4)return blocked(reason);
+    evidence.consecutiveFailures=failures;
+    if(failures)evidence.lastPollFailure=reason;
+    else delete evidence.lastPollFailure;
+    // A per-request timeout and the outer deadline share a public reason.
+    // Retain the actual exit without changing how older receipts are classified.
+    if(failures>=4)return blocked('consecutive_failures',reason);
     await wait(2000);
   }
-  return blocked('container_result_timeout');
+  return blocked('deadline', 'container_result_timeout');
 }
 
 const validCredential = value=>typeof value?.auth==='string'&&Number.isSafeInteger(value.sequence)&&value.sequence>=0;
@@ -115,7 +134,7 @@ export async function confirmCredentialReturn(broker,requestId,grant,credential)
 
 export async function executeContainerTask(container,task,auth,repositoryConfig,{broker,grant,artifacts}={}) {
   let phase='startup';let receipt;let finalCredential;let lastSequence=0;let credentialReturned=false;
-  let pollTimer,pendingUpdate,delivery,artifactsRevocation;
+  let pollTimer,pendingUpdate,delivery,artifactsRevocation,pollEvidence;
   const poll=repositoryConfig&&typeof container.fetchRunning==='function';
   const runnerKey=crypto.randomUUID();
   const authorized=request=>{
@@ -152,7 +171,8 @@ export async function executeContainerTask(container,task,auth,repositoryConfig,
     const timeoutMs=repositoryConfig?repositoryRequestTimeoutMs(repositoryConfig,task.executionSlice!=null):120000;
     let value;
     if(poll) {
-      value=await pollRepositoryExecution(fetch,task,delivery?.headers,timeoutMs);
+      pollEvidence={};
+      value=await pollRepositoryExecution(fetch,task,delivery?.headers,timeoutMs,{evidence:pollEvidence});
       phase='response';
     }else {
       const response=await fetch(new Request('http://container/execute',{method:'POST',headers:{'content-type':'application/json',...delivery?.headers},body:JSON.stringify(task),signal:AbortSignal.timeout(timeoutMs)}));
@@ -187,9 +207,10 @@ export async function executeContainerTask(container,task,auth,repositoryConfig,
     if(delivery)artifactsRevocation=(await delivery.finish()).kind==='closed'?'confirmed':'pending';
   }
   receipt??={state:'blocked',reason:'container_receipt_missing'};
+  if(pollEvidence?.exit)receipt.result={...receipt.result,containerPoll:pollEvidence};
   try {
     const cleanup=await stopContainerAndConfirm(container);
-    if(receipt.state==='completed'||repositoryConfig){receipt.result??={};receipt.result.containerStopped=true;receipt.result.containerStopForced=cleanup.forced;}
+    if(receipt.state==='completed'||repositoryConfig||task.notes){receipt.result??={};receipt.result.containerStopped=true;receipt.result.containerStopForced=cleanup.forced;}
   } catch(error) {
     if(receipt.state==='completed')receipt={...receipt,state:'blocked',reason:`container_shutdown_${category(error)}`};
   }

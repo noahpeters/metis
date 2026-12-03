@@ -19,3 +19,8 @@ END;
 CREATE TRIGGER native_task_priority_delete AFTER DELETE ON native_tasks BEGIN
   UPDATE native_task_order SET version=version+1 WHERE id=1;
 END;
+-- Archival membership changes both the active queue and Ready eligibility.
+CREATE TRIGGER native_task_priority_archive AFTER UPDATE OF archived_at ON native_tasks
+WHEN OLD.archived_at IS NOT NEW.archived_at BEGIN
+  UPDATE native_task_order SET version=version+1 WHERE id=1;
+END;

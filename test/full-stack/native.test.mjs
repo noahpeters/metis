@@ -41,7 +41,7 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   const mf = new Miniflare(convertV4MiniflareOptions({
     compatibilityDate: "2026-08-30", cf: false, log: new Log(LogLevel.WARN),
     workers: [
-      { name: "control-plane", compatibilityFlags: ["rpc"], modules: controlPlaneModules, modulesRoot: root, d1Databases: { DB: "round-trip" }, bindings: { STANDALONE_CODEX_ENABLED: "true", NATIVE_CODEX_CAPACITY: "1", REPOSITORY_ADMIN_EMAILS: "tester@from-trees.com" }, serviceBindings: { CODEX_RUNTIME: "repository-fixture" },
+      { name: "control-plane", compatibilityFlags: ["rpc"], modules: controlPlaneModules, modulesRoot: root, d1Databases: { DB: "round-trip" }, bindings: { PUBLIC_BASE_URL:"http://control-plane", STANDALONE_CODEX_ENABLED: "true", NATIVE_CODEX_CAPACITY: "1", REPOSITORY_ADMIN_EMAILS: "tester@from-trees.com" }, serviceBindings: { CODEX_RUNTIME: "repository-fixture" },
         queueProducers: { DISPATCH_QUEUE: "repository-dispatch" },
         queueConsumers: { "repository-dispatch": { maxBatchTimeout: 0, retryDelay: 0 } },
         workflows: { REPOSITORY_EXECUTION: { name: "test-repository-execution", className: "RepositoryExecution" } } },
@@ -184,15 +184,26 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   await page.getByRole("textbox",{name:"Instructions",exact:true}).fill("Create a context manifest and verify it.");
   await page.getByLabel("Task data (JSON object)").fill('{"project":"Metis"}');
   await page.getByRole("button",{name:"Save task",exact:true}).click();
-  await page.getByRole("heading",{name:"Prepare task context",exact:true}).waitFor();
+  await page.getByRole("heading",{name:/^#[0-9]+ Prepare task context$/}).waitFor();
   const parentId=new URL(page.url()).pathname.split('/')[2];
   assert.equal(JSON.parse((await db.prepare("SELECT data_json FROM native_tasks WHERE id=?").bind(parentId).first()).data_json).project,"Metis");
+  await page.getByRole('textbox',{name:'Comment',exact:true}).fill('Human resolution: use fixture v2. <script>window.notesInjected=true</script> **Markdown**');
+  await page.getByRole('button',{name:'Post comment',exact:true}).click();
+  await page.getByRole('list',{name:'Task notes',exact:true}).getByText(/Human resolution: use fixture v2/).waitFor();
+  assert.equal(await page.evaluate(()=>window.notesInjected),undefined);
+  await page.reload();
+  await page.getByRole('list',{name:'Task notes',exact:true}).getByText(/Human resolution: use fixture v2/).waitFor();
+  const noteRow=await db.prepare('SELECT author_id,author_type,body FROM native_task_notes WHERE task_id=?').bind(parentId).first();
+  assert.equal(noteRow.author_id,'tester@from-trees.com');assert.equal(noteRow.author_type,'human');
   await page.getByRole("button",{name:"New task",exact:true}).click();
   await page.getByLabel("Title",{exact:true}).fill("Execute dependent task");
   await page.getByRole("textbox",{name:"Instructions",exact:true}).fill("Use the prepared context to write and test code.");
   await page.getByRole("button",{name:"Save task",exact:true}).click();
-  await page.getByRole("heading",{name:"Execute dependent task",exact:true}).waitFor();
+  await page.getByRole("heading",{name:/^#[0-9]+ Execute dependent task$/}).waitFor();
   const childId=new URL(page.url()).pathname.split('/')[2];
+  const parentNumber=(await db.prepare('SELECT number FROM native_tasks WHERE id=?').bind(parentId).first()).number;
+  assert.ok(Number.isSafeInteger(parentNumber));
+  await page.getByLabel('Dependencies (select tasks that must complete first)').getByRole('option',{name:new RegExp('^#'+parentNumber+' Prepare task context')}).waitFor();
   await page.getByLabel("Dependencies (select tasks that must complete first)").selectOption(parentId);
   const depSaved=page.waitForResponse(r=>r.url().endsWith('/dependencies'));
   await page.getByRole("button",{name:"Save dependencies",exact:true}).click();
@@ -211,19 +222,63 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   await page.getByRole("button",{name:"All tasks",exact:true}).click();
   await page.getByRole("row",{name:/Execute dependent task/}).waitFor();
   await page.screenshot({path:join(artifacts,"task-queue-desktop.png"),fullPage:true});
+  await page.getByLabel('Find task by number or title').fill('#'+parentNumber);
+  await page.getByRole('row',{name:new RegExp('#'+parentNumber+' Prepare task context')}).waitFor();
+  assert.equal(await page.getByRole('row',{name:/Execute dependent task/}).count(),0);
+  await page.getByLabel('Find task by number or title').fill('');
+  await page.getByRole('row',{name:/Execute dependent task/}).waitFor();
   await page.getByLabel('Filter by status').selectOption('ready');
   await page.getByRole("row",{name:/Execute dependent task/}).waitFor();
   assert.equal(await page.getByRole("row",{name:/Prepare task context/}).count(),0);
   await page.getByLabel('Filter by status').selectOption('');
-  await page.getByRole("searchbox",{name:"Search Tasks"}).fill("Prepare task context");
-  await page.getByRole("searchbox",{name:"Search Tasks"}).press("Enter");
+  await page.getByRole("searchbox",{name:"Find task by number or title"}).fill("Prepare task context");
+  await page.getByRole("searchbox",{name:"Find task by number or title"}).press("Enter");
   await page.getByRole("row",{name:/Prepare task context/}).waitFor();
   assert.equal(await page.getByRole("row",{name:/Execute dependent task/}).count(),0);
-  await page.getByRole("row",{name:/Prepare task context/}).getByText("Prepare task context",{exact:true}).click();
-  await page.getByRole("heading",{name:"Prepare task context",exact:true}).waitFor();
+  await page.getByRole("row",{name:/Prepare task context/}).getByRole('button',{name:/^#[0-9]+ Prepare task context$/}).click();
+  await page.getByRole("heading",{name:/^#[0-9]+ Prepare task context$/}).waitFor();
   assert.equal(new URL(page.url()).pathname,'/tasks/'+parentId);
-  await page.getByRole("dialog",{name:"Prepare task context"}).waitFor();
+  await page.getByRole("dialog",{name:/^#[0-9]+ Prepare task context$/}).waitFor();
   assert.equal(await page.getByRole("heading",{name:"Task queue",includeHidden:true}).isVisible(),true);
+  // Archive from the open panel; refresh both the panel and list without reload.
+  await page.getByRole('button',{name:'Task actions',exact:true}).click();
+  await page.getByRole('menuitem',{name:'Archive',exact:true}).click();
+  await page.getByRole('dialog',{name:'Archive task',exact:true}).getByRole('button',{name:'Archive',exact:true}).click();
+  await page.getByRole('dialog',{name:/^#[0-9]+ Prepare task context$/}).getByText('Archived',{exact:true}).waitFor();
+  assert.equal((await db.prepare('SELECT phase FROM native_tasks WHERE id=?').bind(parentId).first()).phase,'draft');
+  // Archived tasks retain their direct links and dependency relationships.
+  await page.goto(`https://localhost/tasks/${parentId}`);
+  await page.getByRole('dialog',{name:/^#[0-9]+ Prepare task context$/}).getByText('Archived',{exact:true}).waitFor();
+  assert.equal(await page.getByRole('button',{name:'Mark ready',exact:true}).count(),0);
+  await page.getByRole('button',{name:'All tasks',exact:true}).click();
+  await page.getByRole('combobox',{name:'Archive filter',exact:true}).selectOption('archived');
+  const archivedRow=page.getByRole('row',{name:/Prepare task context/});
+  await archivedRow.waitFor();
+  await archivedRow.getByText('draft · Archived',{exact:true}).waitFor();
+  // The archival indicator must not change lifecycle status filtering.
+  await page.getByLabel('Filter by status').selectOption('draft');
+  await archivedRow.waitFor();
+  await page.getByLabel('Filter by status').selectOption('');
+  await archivedRow.getByRole('button',{name:/^#[0-9]+ Prepare task context actions$/}).click();
+  await page.getByRole('menuitem',{name:'Restore',exact:true}).click();
+  await page.getByRole('dialog',{name:'Restore task',exact:true}).getByText(/Restoring Ready tasks can make them eligible for automatic dispatch/).waitFor();
+  await page.getByRole('dialog',{name:'Restore task',exact:true}).getByRole('button',{name:'Restore',exact:true}).click();
+  await archivedRow.waitFor({state:'hidden'});
+  await page.getByRole('combobox',{name:'Archive filter',exact:true}).selectOption('unarchived');
+  await page.getByRole('row',{name:/Prepare task context/}).waitFor();
+  assert.equal((await db.prepare('SELECT archived_at FROM native_tasks WHERE id=?').bind(parentId).first()).archived_at,null);
+  assert.equal((await db.prepare('SELECT dependency_id FROM native_task_dependencies WHERE task_id=?').bind(childId).first()).dependency_id,parentId);
+  // Test list Archive, All filtering, then panel Restore as well.
+  await page.getByRole('row',{name:/Prepare task context/}).getByRole('button',{name:/^#[0-9]+ Prepare task context actions$/}).click();
+  await page.getByRole('menuitem',{name:'Archive',exact:true}).click();
+  await page.getByRole('dialog',{name:'Archive task',exact:true}).getByRole('button',{name:'Archive',exact:true}).click();
+  await page.getByRole('row',{name:/Prepare task context/}).waitFor({state:'hidden'});
+  await page.getByRole('combobox',{name:'Archive filter',exact:true}).selectOption('all');
+  await page.getByRole('row',{name:/Prepare task context/}).getByRole('button',{name:/^#[0-9]+ Prepare task context$/}).click();
+  await page.getByRole('button',{name:'Task actions',exact:true}).click();
+  await page.getByRole('menuitem',{name:'Restore',exact:true}).click();
+  await page.getByRole('dialog',{name:'Restore task',exact:true}).getByRole('button',{name:'Restore',exact:true}).click();
+  await page.getByRole('button',{name:'Mark ready',exact:true}).waitFor();
   // Seed a provider receipt to verify the actual retained attempt deep link.
   const attemptId=crypto.randomUUID();
   await db.prepare("UPDATE native_tasks SET phase='ready' WHERE id=?").bind(parentId).run();
@@ -294,7 +349,7 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   await page.getByRole("textbox",{name:"Title",exact:true}).fill("Registered repository task");
   await page.getByRole("textbox",{name:"Instructions",exact:true}).fill("Read the registered repository.");
   await page.getByRole("button",{name:"Save task",exact:true}).click();
-  await page.getByRole("heading",{name:"Registered repository task",exact:true}).waitFor();
+  await page.getByRole("heading",{name:/^#[0-9]+ Registered repository task$/}).waitFor();
   await page.getByRole("button",{name:"All tasks",exact:true}).click();
   await page.getByLabel("Filter by repository binding").selectOption("browser-test");
   await page.getByRole("row",{name:/Registered repository task/}).waitFor();
@@ -313,21 +368,42 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   assert.deepEqual(await page.getByRole("region",{name:"Task board"}).getByRole("heading").allTextContents(),
     ["Ready","In progress","Needs human attention","Completed"]);
   const completed = page.getByRole("region",{name:"Completed",exact:true});
-  const card = completed.getByRole("link",{name:"Prepare task context example"});
+  const card = completed.getByRole("link",{name:/^#[0-9]+ Prepare task context example/});
   await card.waitFor();
-  assert.equal(await card.innerText(),"Prepare task context\nexample\ncompleted");
+  assert.equal(await card.innerText(),`#${parentNumber} Prepare task context\nexample\ncompleted`);
   await card.click();
-  const drawer = page.getByRole("dialog",{name:"Prepare task context"});
+  const drawer = page.getByRole("dialog",{name:/^#[0-9]+ Prepare task context$/});
   assert.equal(await drawer.evaluate(node=>getComputedStyle(node).colorScheme),"dark");
   await drawer.getByRole("heading",{name:"Task details",exact:true}).waitFor();
   await drawer.getByRole("link",{name:"Open submitted change"}).waitFor();
   assert.equal(new URL(page.url()).pathname,"/");
-  await drawer.getByRole("button",{name:"Close Prepare task context"}).click();
+  await drawer.getByRole("button",{name:/Close #[0-9]+ Prepare task context/}).click();
   await page.getByRole("dialog").waitFor({state:"hidden"});
   await db.prepare(`UPDATE standalone_tasks SET result_json=json_set(result_json,'$.repository.publication.observation',json(?)) WHERE id=?`)
     .bind(JSON.stringify({review:{state:'integrated'},integration:{state:'integrated',revision:'landed'},deployment:{state:'succeeded',revision:'landed'}}),attemptId).run();
   await card.waitFor({state:"hidden",timeout:10000});
   assert.equal(diagnostics.filter((line) => line.startsWith("[pageerror]")).length, 0);
+
+  const missingEvidence = {state:'recovering',reason:'review_ui_evidence_required',detail:{
+    message:'The completed change needs a valid before/after UI comparison.',
+    evidence:{attemptId,stage:'after',code:'ui_capture_failed'},
+  }};
+  const setPublication = value => db.prepare(`UPDATE standalone_tasks
+    SET result_json=json_set(result_json,'$.repository.publication',json(?)) WHERE id=?`)
+    .bind(JSON.stringify(value),attemptId).run();
+  await setPublication(missingEvidence);
+  const recoveringCard = page.getByRole('region',{name:'In progress',exact:true}).getByRole('link',{name:/Prepare task context/});
+  await recoveringCard.getByText('Automatic review publication recovery',{exact:true}).waitFor();
+  await setPublication({...missingEvidence,state:'blocked',detail:{
+    ...missingEvidence.detail,
+    whyAutomationStopped:'The repository has no usable trusted capture command.',
+    requiredAction:'Configure the trusted review capture command, then request evidence recovery.',
+  }});
+  const attentionCard = page.getByRole('region',{name:'Needs human attention',exact:true}).getByRole('link',{name:/Prepare task context/});
+  await attentionCard.getByText(/Configure the trusted review capture command/).waitFor();
+  await page.goto(`https://localhost/tasks/${parentId}/attempts/${attemptId}`);
+  await page.getByText('The repository has no usable trusted capture command.',{exact:true}).waitFor();
+  await page.getByRole('button',{name:'Recover review evidence',exact:true}).waitFor();
 
   const continuationTask=crypto.randomUUID(),run=crypto.randomUUID(),email="tester@from-trees.com";
   const created=await mcp.nativeTasks(email,"POST","/api/tasks",{
@@ -354,11 +430,18 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   await page.goto(`https://localhost/tasks/${retiredTask}`);
   await page.getByText(/The runner stopped and its execution slot is free/).waitFor();
   assert.equal(await page.getByRole("button",{name:"Retry cloud execution"}).count(),0);
+  await page.getByRole("button",{name:"Unblock with revised instructions",exact:true}).click();
+  const revise=page.getByRole("dialog",{name:"Unblock with revised instructions",exact:true});
+  const revisedInstructions='Verify the repository changes and hand off client checks separately.';
+  await revise.getByRole("textbox",{name:"Retry instructions",exact:true}).fill(revisedInstructions);
   const unblock=page.waitForResponse(response=>response.url().endsWith('/unblock')&&response.request().method()==='POST');
-  await page.getByRole("button",{name:"Unblock",exact:true}).click();
+  await revise.getByRole("button",{name:"Save instructions and unblock",exact:true}).click();
   assert.equal((await unblock).status(),200);
   await page.getByRole("button",{name:"Unblock",exact:true}).waitFor({state:"hidden"});
-  assert.equal((await db.prepare("SELECT manual_unblocked_attempt_id FROM native_tasks WHERE id=?").bind(retiredTask).first()).manual_unblocked_attempt_id,retiredId);
+  const revised=await db.prepare("SELECT manual_unblocked_attempt_id,instructions FROM native_tasks WHERE id=?").bind(retiredTask).first();
+  assert.equal(revised.manual_unblocked_attempt_id,retiredId);
+  assert.equal(revised.instructions,revisedInstructions);
+  assert.equal((await db.prepare("SELECT instructions FROM standalone_tasks WHERE id=?").bind(retiredId).first()).instructions,'fixture execution');
 
 
   const occupied=crypto.randomUUID();
@@ -388,7 +471,7 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
     db.prepare("INSERT INTO native_task_attempts(id,task_id,requested_by) VALUES (?,?,'tester@from-trees.com')").bind(boardAttempt,boardTask),
   ]);
   await page.goto('https://localhost/');
-  const blockedCard=page.getByRole('listitem').filter({has:page.getByText('Board blocker',{exact:true})});
+  const blockedCard=page.getByRole('listitem').filter({has:page.getByText(/^#[0-9]+ Board blocker$/)});
   await blockedCard.getByRole('button',{name:'Unblock',exact:true}).click();
   await blockedCard.getByRole('button',{name:'Unblock',exact:true}).waitFor({state:'hidden'});
   assert.equal((await db.prepare("SELECT phase,manual_unblocked_attempt_id FROM native_tasks WHERE id=?").bind(boardTask).first()).manual_unblocked_attempt_id,boardAttempt);

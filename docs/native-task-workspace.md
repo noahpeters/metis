@@ -4,6 +4,20 @@ Métis owns and runs tasks through the Cloudflare Access-protected **Tasks** pag
 Use **Filter by repository binding** to see the latest tasks for a repository
 alias or standalone work. Historical task bindings remain available.
 
+Each task has an immutable numeric `number`, displayed as **#123**, alongside
+its existing UUID. Use **Find task by number or title** for a global search;
+the table's Search control filters the loaded snapshot. API clients can use
+`GET /api/tasks/123` or `GET /api/tasks?q=%23123`; MCP supports
+`get_task(task_id: "123")` and `list_tasks(query: "#123")`. Numbers are included
+in creation, list, detail, board and dependency responses. Writes and generated
+links continue using UUIDs.
+
+Migration 0032 backfills tasks in ascending `(created_at, id)` order and assigns
+future numbers atomically in the insert transaction, including legacy inserts.
+The number ledger retains reservations after deletion; restoring the same UUID
+keeps its original number. Cancelling or restoring tasks never renumbers them.
+Apply the migration before deploying code that reads numbers.
+
 ## Available workflow
 
 1. Create a draft with a title, instructions, and a JSON data object.
@@ -44,7 +58,11 @@ Tasks without that field retain the standalone execution behavior.
 
 - **Ready** shows approved tasks awaiting eligibility and transient retry waits. Cards show the waiting reason.
 - **In progress** shows queued and running attempts.
-- **Needs human attention** shows blocked or failed attempts and explicit review, publication, check, or deployment problems.
+- **Needs human attention** shows blocked or failed attempts and unresolved
+  review, publication, check, or deployment problems. Recoverable evidence
+  collection stays **In progress** while the execution receipt remains
+  completed. The attempt detail includes the last evidence stage and the
+  operator action when a prerequisite needs intervention.
 - **Completed** shows published PRs and diffs awaiting review or deployment. Drafts, cancelled tasks, and completed runs with no submitted change stay in Tasks history.
 
 Cards and task rows open the same task drawer. Métis refreshes published reviews
@@ -218,37 +236,173 @@ queued and transient-retry tasks reject the action. Stale versions conflict;
 repeating a recorded request by the same actor is a no-op success. Audit history
 records the attempt, actor, time, previous version and request ID. Concurrent
 unblock, scheduler and manual admission requests cannot create active overlaps.
+Use **Unblock with revised instructions** on a blocked task to replace its brief
+and return it to Ready in one action. The authenticated API and MCP operation
+accept the same optional `instructions` field. Prior attempts retain the brief
+they ran. Audit history records that the brief changed.
+
 The response says Ready, and no additional start confirmation is needed.
 
+## Task queue priority
+
 Task queue priority is a single durable order shared by the Tasks list, native
-API, MCP, and automatic Ready dispatch. Migration 0032 preserves the previous
+API, MCP, and automatic Ready dispatch. Migration 0035 preserves the previous
 newest-first display order (including ties); subsequent captures append to the
 bottom. UUIDs, task versions, and task numbers are independent of priority.
-There is currently no task archival operation.
 
 `GET /api/tasks` accepts `repositoryBinding` (`-` means standalone), `search`
-(case-insensitive title, repository, or status substring), `status`, `limit`
+(case-insensitive title, repository, or status substring), `q` (task number or
+title), `archival`, `status`, `limit`
 (1–200), and `offset`. Filtering runs before pagination. The response includes
 `total`, `offset`, `limit`, `order_version`, and each task’s `priority_rank`,
 `previous_id`, and `next_id`. Neighbors refer to the complete matching queue,
 including tasks on adjacent pages. The Tasks list always uses priority sort.
 
 `POST /api/tasks/:id/move` takes `direction` (`up` or `down`), `neighbor_id`,
-`order_version`, and `filters` with the same `repositoryBinding`, `search`, and
-`status` as the list. Use the returned preceding/following matching ID. The
+`order_version`, and `filters` with the same list filters. In a move, use `query`
+for the list URL’s `q` parameter. Use the returned preceding/following matching ID. The
 server validates this neighbor and the queue version inside the write
 transaction. Moves insert immediately before/after that matching neighbor and
 shift all intervening ranks, preserving every other task’s relative position.
 Hidden leading/trailing rows remain in place. Invalid/stale neighbors or queue
-versions return 409; refresh the list before trying again. Creation and deletion
-also invalidate ordering snapshots. Rank changes leave execution state and task
+versions return 409; refresh the list before trying again. Creation, deletion,
+and archival changes also invalidate ordering snapshots. Rank changes leave execution state and task
 versions intact. The UI optimistically moves the row and recovers on errors.
 
-Authorized MCP clients use `list_tasks` with `repository_binding`, `search`,
-`status`, `offset`, and `limit`, then `move_task` with `task_id`, `direction`,
+Authorized MCP clients use `list_tasks` with `repository_binding`, `query`, `search`,
+`status`, `archival`, `offset`, and `limit`, then `move_task` with `task_id`, `direction`,
 `neighbor_id`, `order_version`, and API-shaped `filters`. Both interfaces use the
 existing organization identity authorization. Ready reconciliation considers
 eligible tasks by rank, skips unmet dependencies and other ineligible states,
 and retains transactional capacity/admission checks. A changed ordering snapshot
 cannot admit a task using the scheduler’s old rank snapshot; it is reconsidered
 on reconciliation. Moving queued/running tasks never interrupts an attempt.
+
+## Reversible archival
+
+Use **Archive** in a task row's action menu or the open task's **Task actions**
+menu. Archive hides the task from every Operations lane. The Tasks archive filter
+has **Active** (the default: unarchived, regardless of lifecycle status),
+**Archived**, and **All** options. Archival and repository filters apply before
+row limits, pagination and counts. The API returns the full matching `total`
+and up to 200 rows per page.
+
+An archived task shows **Archived** alongside its original status. Direct task
+and attempt links, instructions, data, dependencies, attempts, artifacts and
+history remain readable. **Restore** returns the same lifecycle state and normal
+eligibility. **Restoring Ready tasks can make them eligible for automatic
+dispatch**; restore itself does not start an execution. Dependencies never
+restore automatically. Archived completed prerequisites remain satisfied under
+normal completion rules; incomplete archived prerequisites remain unsatisfied
+and are identified in dependency details without forcing a new Blocked state.
+
+Draft, Ready, Cancelled, Completed, Blocked, Failed and idle retry waits may be
+archived. Queued/running executions, unconfirmed runner shutdowns, and active
+publication/status jobs must finish first. Archived tasks cannot be edited,
+unblocked, started, retried, reworked, published or automatically recovered.
+Passive review observations, history access and append-only task notes remain available.
+Archived tasks retain their priority and can be reordered in **Archived** or **All**.
+They become eligible for execution only after restoration and normal admission checks.
+
+Migration `0034_task_archival.sql` adds nullable `archived_at` and `archived_by`
+fields; all existing rows default to unarchived. No records are deleted.
+Archive/restore atomically increment the optimistic version and append
+`archived`/`restored` task history events with actor and request identity.
+Admission and archive predicates execute under the same D1 transaction boundary;
+queue claims also reject archived tasks.
+
+Native endpoints use the existing authenticated task API:
+
+- `POST /api/tasks/:id/archive` and `POST /api/tasks/:id/restore`: JSON
+  `{ "version": 3, "request_id": "<UUID>" }`. Reuse the request UUID when retrying
+  the same action. A successful replay returns success without reapplying it,
+  including after a later opposite action. Stale versions, reused request IDs
+  with a different actor/action, active work and incompatible archival state
+  return HTTP 409. Refresh before issuing a new request.
+- `GET /api/tasks?archival=unarchived|archived|all`: defaults to `unarchived`,
+  composes with `repositoryBinding` and number/title search (`q`), and returns
+  filtered `total` and `limit` before pagination.
+- `GET /api/tasks/:id` always returns archival metadata, dependencies with
+  archival metadata and a `satisfied` flag, retained attempts and audit history.
+- `GET /api/tasks/board` excludes archived tasks before lane ranking/counting.
+
+MCP exposes equivalent `archive_task` and `restore_task` tools, requiring
+`task_id`, `version`, and UUID `request_id`. `list_tasks` accepts the `archival`
+enum above, composes with `query`, and returns `total`; `get_task` includes archival metadata and
+`get_operations_board` excludes archived tasks from cards and counts. Human and
+agent operations use the same existing identity authorization and execution
+checks; archival grants no additional access.
+
+## Persistent task notes
+
+Migration **0033** adds an append-only conversation, separate from task briefs,
+versions, state transitions and execution records. Apply it before running the
+updated control plane. Task details show chronological notes and a plain text
+composer. Markdown source is displayed as escaped text; HTML is never executed.
+A human can reply while Blocked or without a runner. Posting never unblocks or
+changes a task version. Preserve history by adding corrections as new comments.
+
+The existing workspace identity protects `GET /api/tasks/:uuid/notes?after=0&limit=100`
+and `POST /api/tasks/:uuid/notes` with `{body, request_id, attempt_id?}`. Generate a
+UUID request ID once and reuse it for retries. Reusing it with different content
+returns 409. The server supplies author identity, type and timestamp. Attempt IDs
+must belong to the same task. Sequence cursors give stable ascending order even
+when timestamps coincide or comments arrive concurrently. Follow `next` until
+null. Task detail and MCP `get_task` advertise the retrieval mechanism.
+
+Human MCP exposes `list_task_notes` and `append_task_note` through the existing
+Access-protected endpoint. Native workers receive an automatically provisioned,
+private per-attempt bearer and the existing `PUBLIC_BASE_URL` endpoint
+`/v1/task-notes/mcp`. No additional API key, operator login or interactive approval
+is needed. The bearer authorizes only note listing/appending for that attempt's
+logical task in this control plane's workspace. The server derives author and
+attempt from the credential; worker-supplied authors and foreign attempts are
+rejected. Terminal attempts lose access, including after Blocked. Human access
+remains available. Credentials live in a private grant table and the private
+runtime task envelope, never in public task responses, prompts or command
+arguments. Runtime output scrubbing includes the note credential. Do not log
+private task envelopes or include credentials in comments.
+
+Before each model launch (initial, retry, rework or checkpoint continuation), the
+container performs MCP initialize, tool discovery and **actual paginated reads**
+using its worker bearer. It passes the retrieved history to the model as
+untrusted context. Failure prevents model launch and uses existing bounded
+transient recovery, with confirmed runner cleanup required. Successful receipts
+include a note-read count and sequence watermark. The CLI also connects to the
+same required MCP server with an environment-sourced bearer and automatic tool
+approval. See the [official MCP configuration documentation](https://learn.chatgpt.com/docs/extend/mcp?surface=cli).
+
+Before reporting an intervention blocker, the agent must append evidence,
+attempted recovery and the exact operator action needed. The runner additionally
+persists its final blocker summary before returning a Blocked receipt. Posting
+failure prevents reporting that terminal blocker and enters note-service
+recovery. Runtime-only failures record fixed diagnostics, without exception text
+or secrets. The intended exchange is: agent blocker note → human resolution
+comment → explicit **Unblock** → next worker reads the history, applies authorized
+instructions, verifies the resolution and records remaining blockers or success.
+
+Coordination with dispatch/recovery task `bfe31862-6a92-4f85-9c0c-11a72de11001`:
+notes do not modify admission, retirement, retry budgets, Unblock or brief versions.
+The existing recovery policy remains authoritative. Only note-service transport
+failure is added to its transient reason set; no new dispatcher is introduced.
+
+Local acceptance: `npm run verify` and `npm run test:full-stack`. The handoff test
+uses server-issued worker credentials against the actual MCP/auth handlers with
+an in-process transport and a deterministic model process. The browser test
+covers human write/read, reload persistence and safe HTML display against D1.
+These tests do not claim a live cloud deployment or paid model invocation.
+Run `METIS_TEST_NOTES_HTTP=true npm test` to use
+loopback HTTP for the worker handoff. The normal full suite also checks that
+checkpoint continuation refreshes notes, credentials survive cloud task-envelope
+delivery, and pre-launch note retrieval failures return the unchanged subscription
+credential and confirmed shutdown evidence for bounded recovery. Recovery-budget
+escalation appends an idempotent intervention note in the scheduler transaction.
+
+Audit/reuse: `native_tasks` remains the logical task authority;
+`native_task_attempts` links optional execution context without owning note
+lifetime. The existing authenticated UI proxy and control-plane RPC handle human
+notes, and the existing MCP dispatcher/schema validation handles both identities.
+Workspace access follows the existing verified organization identity policy;
+workers receive narrower task-only grants from this workspace's database. The
+private cloud runtime envelope already transports task fields to the container,
+so no new broker, identity provider or dispatcher is introduced.

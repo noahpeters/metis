@@ -62,7 +62,10 @@ export function InventoryTable({ rows, columns, filters, ...props }) {
   const needle = query.search.trim().toLowerCase();
   const visible = rows?.filter(row =>
     (!needle || columns.some(column => [valueFor(column, row), column.metadata?.(row)].some(value => String(value ?? '').toLowerCase().includes(needle)))) &&
-    Object.entries(query.filters).every(([key, filter]) => matchesFilter(valueFor(byId.get(key), row), filter))
+    Object.entries(query.filters).every(([key, filter]) => {
+      const column = byId.get(key);
+      return matchesFilter(column?.filterValue ? column.filterValue(row) : valueFor(column, row), filter);
+    })
   );
   const sortedBy = byId.get(query.sort?.key);
   if (sortedBy && visible) {

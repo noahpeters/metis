@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { Button, Panel, Status, gap, layout } from '@from-trees/ui';
 import { color, metrics, space } from '@from-trees/ui/tokens.stylex';
+import { waitingReasonLabel } from './waiting-label.mjs';
 
 const lanes = [
   ['ready', 'Ready'],
@@ -29,7 +30,7 @@ const styles = stylex.create({
   binding: { color: color.muted, fontSize: metrics.small },
 });
 
-export function TaskBoard({ onOpenTask }) {
+export function TaskBoard({ onOpenTask, refreshKey }) {
   const [cards, setCards] = useState(null);
   const [error, setError] = useState('');
   const [refresh, setRefresh] = useState(0);
@@ -51,7 +52,7 @@ export function TaskBoard({ onOpenTask }) {
     void load();
     const timer = setInterval(() => { if (!document.hidden) void load(); }, 5000);
     return () => { clearInterval(timer); controller.abort(); };
-  }, [refresh]);
+  }, [refresh, refreshKey]);
 
   async function unblock(card) {
     try {
@@ -74,9 +75,12 @@ export function TaskBoard({ onOpenTask }) {
                 event.preventDefault();
                 onOpenTask(card.id);
               }}>
-                <strong>{card.title}</strong>
+                <strong>#{card.number} {card.title}</strong>
                 <span {...stylex.props(styles.binding)}>{card.repositoryBinding || 'Standalone'}</span>
-                <span>{card.state}{card.waiting_reason ? ' · Waiting: '+card.waiting_reason.replaceAll('_',' ') : ''}</span>
+                <span>{card.state}{card.waiting_reason ? ' · '+waitingReasonLabel(card.waiting_reason, 'Waiting: ') : ''}</span>
+                {card.publication?.state === 'recovering' && <span>Automatic review publication recovery</span>}
+                {card.publication?.detail?.requiredAction &&
+                  <span>{card.publication.detail.message} {card.publication.detail.requiredAction}</span>}
                 {card.blocker && <span>{card.blocker.reason}. {card.blocker.required_intervention}</span>}
               </a>
               {['blocked','failed'].includes(card.state) && <Button onPress={()=>unblock(card)}>Unblock</Button>}
