@@ -100,13 +100,15 @@ export async function taskBoard(db, limit) {
           'attemptId',s.id,'detail',${publication('detail')},'observation',json(${publication('observation')}),'legacyEvidence',CASE WHEN ${publication('reason')}='${uiEvidenceRequired}' AND ${publication('detail')} IS NULL THEN json(${legacyUiEvidenceSQL}) END) END AS publication_json,
       COALESCE(s.execution_started_at,s.created_at,t.updated_at) AS updated_at,t.rowid AS ordinal
     FROM native_tasks t LEFT JOIN standalone_tasks s ON s.id=${latestAttemptSQL}
+    WHERE t.archived_at IS NULL
   ), ranked AS (
     SELECT id,number,title,version,state,waiting_reason,blocker_json,repositoryBinding,publication_json,lane,
+      COUNT(*) OVER (PARTITION BY lane) AS lane_total,
       ROW_NUMBER() OVER (PARTITION BY lane ORDER BY updated_at DESC,ordinal DESC) AS position
     FROM cards WHERE lane IS NOT NULL
   )
-  SELECT id,number,title,version,state,waiting_reason,blocker_json,repositoryBinding,publication_json,lane FROM ranked WHERE position<=? ORDER BY lane,position`).bind(limit).all();
-  return { cards: results.map(({blocker_json,publication_json,...card})=>{
+  SELECT id,number,title,version,state,waiting_reason,blocker_json,repositoryBinding,publication_json,lane,lane_total FROM ranked WHERE position<=? ORDER BY lane,position`).bind(limit).all();
+  return { counts:Object.fromEntries(['ready','in_progress','attention','completed'].map(lane=>[lane,results.find(row=>row.lane===lane)?.lane_total??0])), cards: results.map(({blocker_json,publication_json,lane_total,...card})=>{
     const publication=publication_json?JSON.parse(publication_json):null;
     if(publication){
       const {legacyEvidence,observation}=publication;

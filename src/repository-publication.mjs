@@ -15,9 +15,16 @@ export async function executeRepositoryPublication(env,id){
     (SELECT json_extract(h.evidence_json,'$.review_number') FROM native_task_history h
       WHERE h.attempt_id=a.id AND h.kind='review_reconciliation_requested' AND json_extract(h.evidence_json,'$.publication_id')=j.id) AS review_number
     FROM repository_publication_jobs j JOIN native_task_attempts a ON a.id=j.attempt_id JOIN native_tasks t ON t.id=a.task_id
-    JOIN standalone_tasks s ON s.id=a.id WHERE j.id=? AND a.id=${latestAttemptSQL}`).bind(id).first();
+    JOIN standalone_tasks s ON s.id=a.id WHERE j.id=? AND a.id=${latestAttemptSQL} AND (t.archived_at IS NULL OR j.mode='observe')`).bind(id).first();
   if(!job||['completed','blocked'].includes(job.state)||job.retry_at>Math.floor(Date.now()/1000))return;
-  await env.DB.prepare("UPDATE repository_publication_jobs SET state='running' WHERE id=? AND state='queued' AND failures=?").bind(id,job.failures).run();
+  if(job.state==='queued'){
+    const claimed=await env.DB.prepare(`UPDATE repository_publication_jobs SET state='running'
+      WHERE id=? AND state='queued' AND failures=? AND EXISTS (
+        SELECT 1 FROM native_task_attempts a JOIN native_tasks t ON t.id=a.task_id
+        WHERE a.id=repository_publication_jobs.attempt_id AND a.id=${latestAttemptSQL}
+          AND (t.archived_at IS NULL OR repository_publication_jobs.mode='observe'))`).bind(id,job.failures).run();
+    if(!claimed.meta.changes)return;
+  }
   const result=JSON.parse(job.result_json),data=JSON.parse(job.data_json);
   const prior=result.repository.publication;
   const recovering=prior.state==='recovering'||job.mode==='publish'&&prior.reason===uiEvidenceRequired;
@@ -98,7 +105,7 @@ export async function scheduleEvidenceRecovery(env){
     SELECT lower(hex(randomblob(4))||'-'||hex(randomblob(2))||'-4'||substr(hex(randomblob(2)),2)||'-8'||substr(hex(randomblob(2)),2)||'-'||hex(randomblob(6))),s.id,'publish'
     FROM native_tasks t JOIN standalone_tasks s ON s.id=${latestAttemptSQL}
     LEFT JOIN repository_records r ON r.key='execution:'||s.id
-    WHERE s.state='completed' AND json_extract(s.result_json,'$.containerStopped')=1
+    WHERE t.archived_at IS NULL AND s.state='completed' AND json_extract(s.result_json,'$.containerStopped')=1
       AND (json_extract(s.result_json,'$.repository.publication.state')='recovering'
         OR (json_extract(s.result_json,'$.repository.publication.state')='blocked'
           AND json_extract(s.result_json,'$.repository.publication.reason')=?
@@ -112,7 +119,7 @@ export async function flushRepositoryPublications(env){
   await scheduleEvidenceRecovery(env);
   const rows=await env.DB.prepare(`SELECT j.*,a.task_id, s.result_json FROM repository_publication_jobs j
     JOIN native_task_attempts a ON a.id=j.attempt_id JOIN native_tasks t ON t.id=a.task_id JOIN standalone_tasks s ON s.id=a.id
-    WHERE j.attempt_id=${latestAttemptSQL} AND j.state IN ('queued','running')
+    WHERE j.attempt_id=${latestAttemptSQL} AND (t.archived_at IS NULL OR j.mode='observe') AND j.state IN ('queued','running')
     AND (j.retry_at IS NULL OR j.retry_at<=unixepoch()) AND (j.sent_at IS NULL OR j.sent_at<unixepoch()-60) ORDER BY COALESCE(j.sent_at,0),j.created_at,j.rowid LIMIT 10`).all();
   for(const row of rows.results){
     try{

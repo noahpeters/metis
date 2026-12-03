@@ -243,6 +243,59 @@ they ran. Audit history records that the brief changed.
 
 The response says Ready, and no additional start confirmation is needed.
 
+## Reversible archival
+
+Use **Archive** in a task row's action menu or the open task's **Task actions**
+menu. Archive hides the task from every Operations lane. The Tasks archive filter
+has **Active** (the default: unarchived, regardless of lifecycle status),
+**Archived**, and **All** options. Archival and repository filters apply before
+row limits, pagination and counts. The existing latest-200 search window still
+applies to each filtered Tasks view; the API returns its full matching `total`.
+
+An archived task shows **Archived** alongside its original status. Direct task
+and attempt links, instructions, data, dependencies, attempts, artifacts and
+history remain readable. **Restore** returns the same lifecycle state and normal
+eligibility. **Restoring Ready tasks can make them eligible for automatic
+dispatch**; restore itself does not start an execution. Dependencies never
+restore automatically. Archived completed prerequisites remain satisfied under
+normal completion rules; incomplete archived prerequisites remain unsatisfied
+and are identified in dependency details without forcing a new Blocked state.
+
+Draft, Ready, Cancelled, Completed, Blocked, Failed and idle retry waits may be
+archived. Queued/running executions, unconfirmed runner shutdowns, and active
+publication/status jobs must finish first. Archived tasks cannot be edited,
+unblocked, started, retried, reworked, published or automatically recovered.
+Passive review observations, history access and append-only task notes remain available.
+
+Migration `0034_task_archival.sql` adds nullable `archived_at` and `archived_by`
+fields; all existing rows default to unarchived. No records are deleted.
+Archive/restore atomically increment the optimistic version and append
+`archived`/`restored` task history events with actor and request identity.
+Admission and archive predicates execute under the same D1 transaction boundary;
+queue claims also reject archived tasks.
+
+Native endpoints use the existing authenticated task API:
+
+- `POST /api/tasks/:id/archive` and `POST /api/tasks/:id/restore`: JSON
+  `{ "version": 3, "request_id": "<UUID>" }`. Reuse the request UUID when retrying
+  the same action. A successful replay returns success without reapplying it,
+  including after a later opposite action. Stale versions, reused request IDs
+  with a different actor/action, active work and incompatible archival state
+  return HTTP 409. Refresh before issuing a new request.
+- `GET /api/tasks?archival=unarchived|archived|all`: defaults to `unarchived`,
+  composes with `repositoryBinding` and number/title search (`q`), and returns
+  filtered `total` and `limit` before the inventory limit is applied.
+- `GET /api/tasks/:id` always returns archival metadata, dependencies with
+  archival metadata and a `satisfied` flag, retained attempts and audit history.
+- `GET /api/tasks/board` excludes archived tasks before lane ranking/counting.
+
+MCP exposes equivalent `archive_task` and `restore_task` tools, requiring
+`task_id`, `version`, and UUID `request_id`. `list_tasks` accepts the `archival`
+enum above, composes with `query`, and returns `total`; `get_task` includes archival metadata and
+`get_operations_board` excludes archived tasks from cards and counts. Human and
+agent operations use the same existing identity authorization and execution
+checks; archival grants no additional access.
+
 ## Persistent task notes
 
 Migration **0033** adds an append-only conversation, separate from task briefs,

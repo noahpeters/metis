@@ -61,6 +61,6 @@ export function recoveryBudgetNote(db,taskId=null) {
       'Recovery: bounded automatic recovery was attempted; inspect attempt and retry history for individual delivery results.'||char(10)||
       'Intervention needed: inspect the repeated failure, restore service, confirm runner retirement, then explicitly Unblock. Comments alone do not unblock.'
     FROM native_tasks t JOIN native_task_attempts a ON a.id=json_extract(t.scheduling_blocker_json,'$.attempt_id')
-    WHERE json_extract(t.scheduling_blocker_json,'$.reason')='Automatic execution recovery budget exhausted'
+    WHERE t.archived_at IS NULL AND json_extract(t.scheduling_blocker_json,'$.reason')='Automatic execution recovery budget exhausted'
       AND (? IS NULL OR t.id=?)`).bind(taskId,taskId);
 }

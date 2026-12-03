@@ -30,7 +30,7 @@ const styles = stylex.create({
   binding: { color: color.muted, fontSize: metrics.small },
 });
 
-export function TaskBoard({ onOpenTask }) {
+export function TaskBoard({ onOpenTask, refreshKey }) {
   const [cards, setCards] = useState(null);
   const [error, setError] = useState('');
   const [refresh, setRefresh] = useState(0);
@@ -52,7 +52,7 @@ export function TaskBoard({ onOpenTask }) {
     void load();
     const timer = setInterval(() => { if (!document.hidden) void load(); }, 5000);
     return () => { clearInterval(timer); controller.abort(); };
-  }, [refresh]);
+  }, [refresh, refreshKey]);
 
   async function unblock(card) {
     try {
