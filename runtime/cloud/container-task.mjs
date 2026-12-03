@@ -189,7 +189,7 @@ export async function executeContainerTask(container,task,auth,repositoryConfig,
   receipt??={state:'blocked',reason:'container_receipt_missing'};
   try {
     const cleanup=await stopContainerAndConfirm(container);
-    if(receipt.state==='completed'||repositoryConfig){receipt.result??={};receipt.result.containerStopped=true;receipt.result.containerStopForced=cleanup.forced;}
+    if(receipt.state==='completed'||repositoryConfig||task.notes){receipt.result??={};receipt.result.containerStopped=true;receipt.result.containerStopForced=cleanup.forced;}
   } catch(error) {
     if(receipt.state==='completed')receipt={...receipt,state:'blocked',reason:`container_shutdown_${category(error)}`};
   }

@@ -8,12 +8,12 @@ import worker from '../src/index.mjs';
 
 function fixture(t) {
   const sqlite=new DatabaseSync(':memory:');t.after(()=>sqlite.close());
-  for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql'])sqlite.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
+  for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_notes.sql'])sqlite.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
   let failCompletion=false;
   const DB={prepare(sql){let args=[];return {bind(...values){args=values;return this;},async first(){return sqlite.prepare(sql).get(...args)??null;},async run(){if(failCompletion&&sql.includes('result_json=?'))throw new Error('D1 unavailable');return {meta:{changes:Number(sqlite.prepare(sql).run(...args).changes)}};}};}};
   const result={operation:'codex_exec',taskId:'123',exitCode:0,turnCompleted:true,threadId:'actual-thread',commandCount:2,finalMessage:'Verified',billingMode:'included_subscription',artifacts:[],containerStopped:true};
   const receipts=[];
-  const env={DB,STANDALONE_DISPATCH_TOKEN:'submit-token',STANDALONE_CODEX_ENABLED:'true',CODEX_RUNTIME:{async execute(task){receipts.push(task);return {state:'completed',result};}},DISPATCH_QUEUE:{sent:[],async send(body){this.sent.push(body);}}};
+  const env={DB,PUBLIC_BASE_URL:'http://localhost',STANDALONE_DISPATCH_TOKEN:'submit-token',STANDALONE_CODEX_ENABLED:'true',CODEX_RUNTIME:{async execute(task){receipts.push(task);return {state:'completed',result};}},DISPATCH_QUEUE:{sent:[],async send(body){this.sent.push(body);}}};
   const insert=(id='123')=>sqlite.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor) VALUES (?,'Implement and verify a function','queued','codex')").run(id);
   const post=body=>worker.fetch(new Request('https://example.com/v1/standalone/tasks',{method:'POST',headers:{authorization:'Bearer submit-token'},body:JSON.stringify(body)}),env);
   return {sqlite,env,insert,result,receipts,post,setFailure(value){failCompletion=value;}};
