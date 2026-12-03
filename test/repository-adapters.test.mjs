@@ -273,6 +273,10 @@ test('repository timeout checkpoints binary files, modes and deletions before co
   assert.equal(f.createCalls,0);
   const saved=await f.store.read('execution:'+task.taskId);
   assert.equal(saved.state,'checkpointed');
+  const checkpoint=await f.store.read('checkpoint:'+task.taskId+':0');
+  assert.equal(checkpoint.status,'saved');
+  assert.equal(checkpoint.executionSlice,0);
+  assert.ok(checkpoint.endedAtMs>=checkpoint.startedAtMs);
   const duplicate=await runRepositoryTask(task,'{}',f.config,{...options,execute:()=>assert.fail('duplicate slice')});
   assert.deepEqual(duplicate,initial);
   const result=await runRepositoryTask({...task,executionSlice:1},'{}',f.config,{...options,async execute(task,auth,{workspacePath}){

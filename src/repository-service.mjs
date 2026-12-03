@@ -111,7 +111,8 @@ export async function prepareRepositoryExecution(env,binding,task){
   const origin=new URL(env.REPOSITORY_PUBLIC_ORIGIN);requireValue(origin.protocol==='https:'&&origin.origin===env.REPOSITORY_PUBLIC_ORIGIN);
   const checkpointAttemptId=task.executionSlice===0&&!task.executionId&&!task.reworkReason&&!config.readOnlyDiagnostic
     ?await priorCheckpointAttempt(env.DB,task):null;
-  const token=await issueRepositoryCapability(env,{binding,taskId:task.taskId,logicalTaskId:task.logicalTaskId,executionId:task.executionId??task.taskId,source:config.source,repositoryAuthority:task.repositoryAuthority,...(task.repositoryOperation==='reconcile'?{reviewNumber:task.reviewNumber}:{}),...(checkpointAttemptId?{checkpointAttemptId}:{})});const prefix=origin.origin+'/v1/repositories/'+binding;
+  const executionSlice=!task.executionId&&!config.readOnlyDiagnostic&&Number.isSafeInteger(task.executionSlice)&&task.executionSlice>=0?task.executionSlice:null;
+  const token=await issueRepositoryCapability(env,{binding,taskId:task.taskId,logicalTaskId:task.logicalTaskId,executionId:task.executionId??task.taskId,source:config.source,repositoryAuthority:task.repositoryAuthority,...(executionSlice!==null&&{executionSlice}),...(task.repositoryOperation==='reconcile'?{reviewNumber:task.reviewNumber}:{}),...(checkpointAttemptId?{checkpointAttemptId}:{})});const prefix=origin.origin+'/v1/repositories/'+binding;
   const artifacts=config.source.adapter==='artifacts';
   const npmRegistry=config.readOnlyDiagnostic!==true&&(
     (binding==='metis'&&!artifacts&&config.source.repository==='noahpeters/metis')||
@@ -301,7 +302,18 @@ export async function repositoryServiceFetch(request,env,{fetchImpl=fetch,publis
         return json({snapshot:record.snapshot,changeSet:record.changeSet});
       }
       if(body.action==='read')requireValue(body.key===execution||body.key==='change:'+claims.logicalTaskId||/^publication:metis-review-[a-f0-9]{64}$/.test(body.key));
-      else if(body.action==='save')requireValue((body.key===execution||body.key==='progress:'+claims.executionId)&&body.changeId===execution);
+      else if(body.action==='save'){
+        const slice=claims.executionSlice;
+        const checkpoint=Number.isSafeInteger(slice)&&slice>=0&&body.key==='checkpoint:'+claims.executionId+':'+slice;
+        requireValue((body.key===execution||body.key==='progress:'+claims.executionId||checkpoint)&&body.changeId===execution);
+        if(checkpoint){
+          const {executionSlice,status,startedAtMs,endedAtMs}=body.value??{};
+          requireValue(executionSlice===slice&&Number.isSafeInteger(startedAtMs)&&startedAtMs>0&&
+            (status==='started'?endedAtMs===undefined:
+              ['saved','no_progress','collection_failed'].includes(status)&&Number.isSafeInteger(endedAtMs)&&endedAtMs>=startedAtMs));
+          body.value={executionSlice,status,startedAtMs,endedAtMs};
+        }
+      }
       else if(['lock','unlock'].includes(body.action))requireValue(body.changeId===execution);
       else throw Error('store_action_rejected');
       if(body.action==='lock')body.leaseSeconds=repositoryLeaseSeconds(config);

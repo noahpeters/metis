@@ -134,7 +134,7 @@ export async function runRepositoryTask(task,auth,config,{store:providedStore,ex
     const backend=providedStore??new HttpRepositoryStore(config.store);
     store={get:c=>backend.get(c),read:k=>backend.read(k),lock:(k,fn)=>backend.lock(k,fn),
       async put(bytes){check(!containsSecret(bytes),'credential_output_rejected');return backend.put(bytes);},
-      async save(k,v){check(!containsSecret(JSON.stringify(v)),'credential_output_rejected');return backend.save(k,v);}};
+      async save(k,v,timeoutMs){check(!containsSecret(JSON.stringify(v)),'credential_output_rejected');return backend.save(k,v,timeoutMs);}};
     check(providedAdapter||config.broker,'repository_broker_not_configured');
     if(config.artifactsCredential&&task.repositoryOperation!=='observe'&&!providedAdapter){
       check(artifactsInbox,'artifacts_credential_delivery_missing');
@@ -206,6 +206,14 @@ export async function runRepositoryTask(task,auth,config,{store:providedStore,ex
           interruptedExecution=receipt;
           if(resumable&&receipt.reason==='execution_timeout'){
             // Persist source only, with no provider writes or verification claims.
+            const checkpointKey='checkpoint:'+executionId+':'+slice;
+            const startedAtMs=Date.now();
+            // Keep evidence outside the runner response so a forced stop can
+            // leave a marker even if collection never returns a receipt.
+            const recordCheckpoint=(status)=>store.save(checkpointKey,{
+              executionSlice:slice,status,startedAtMs,...(status!=='started'&&{endedAtMs:Date.now()}),
+            },2000).catch(()=>{});
+            const started=recordCheckpoint('started');
             interruptedExecution={...receipt,state:'failed'};
             let changeSet;
             try {({changeSet}=await adapter.collect({snapshot,workspaceHandle:workspace,excludePaths,checkpoint:true}));}
@@ -213,6 +221,8 @@ export async function runRepositoryTask(task,auth,config,{store:providedStore,ex
               interruptedExecution={...interruptedExecution,reason:'execution_timeout_checkpoint_failed'};
               const failed={identity,state:'failed',slice,snapshot,changeSet:restoredChangeSet,receipt:interruptedExecution};
               await store.save(key,failed);
+              await started;
+              await recordCheckpoint('collection_failed');
               return failed;
             }
             const digest=changeSet?await changeSetDigest(changeSet,snapshot):null;
@@ -223,6 +233,8 @@ export async function runRepositoryTask(task,auth,config,{store:providedStore,ex
             interruptedExecution={...receipt,state:state==='checkpointed'?'continuing':'failed'};
             const checkpoint={identity,state,slice,snapshot,changeSet,digest,unchanged,rework,conflictPaths,checkpointRecovery,receipt:interruptedExecution};
             await store.save(key,checkpoint);
+            await started;
+            await recordCheckpoint(state==='checkpointed'?'saved':'no_progress');
             return checkpoint;
           }
           const state=receipt.state==='failed'?'failed':'blocked';

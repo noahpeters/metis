@@ -19,7 +19,7 @@ async function recoverCompletedPackage(db,id,task,receipt){
   };
   return {state:'completed',result:{...publicRepositoryResult(result),containerStopped:true,
     containerStopForced:receipt.result.containerStopForced,credentialCheckin:receipt.result.credentialCheckin,
-    artifactsCredentialRevocation:receipt.result.artifactsCredentialRevocation,
+    artifactsCredentialRevocation:receipt.result.artifactsCredentialRevocation,containerPoll:receipt.result.containerPoll,
     repository:{binding:task.repositoryBinding,executionId:id,publication},
   }};
 }

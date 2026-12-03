@@ -214,6 +214,15 @@ and new base revision. A first attempt, a retry without a saved checkpoint,
 or a review rework uses its normal preparation path. Ambiguous cleanup keeps
 the attempt Blocked for inspection.
 
+For a result timeout, inspect `get_execution_attempt`. The `containerPoll`
+receipt records the slice, absolute start and deadline, and exit. An exit of
+`consecutive_failures` means the status poll exhausted its consecutive failure
+limit. An exit of `deadline` means the outer budget elapsed. Both can report
+`container_result_timeout`. The independent `checkpoint` marker records when
+the runner entered checkpoint collection and its outcome if recorded. The
+`executionRecord` is the latest durable repository state, including for older
+attempts. Older receipts may have no poll or checkpoint marker.
+
 For a controlled verification after deployment, start a test repository task
 that stays active beyond its inactivity setting and another that crosses a
 slice boundary. Confirm that the second resumes with the same attempt and base,

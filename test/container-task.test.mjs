@@ -66,6 +66,26 @@ test('a missing launch cannot be replayed and an exited process is distinguished
   },task,{},12000,{wait:async()=>{}});
   assert.equal(exited.receipt.reason,'container_process_exited');
 });
+test('poll evidence distinguishes four failed reads from the outer deadline under the same reason',async()=>{
+  for(const timedOutReads of [true,false]){
+    let now=0;
+    const evidence={};
+    const result=await pollRepositoryExecution(async request=>{
+      if(request.method==='POST')return new Response(null,{status:202});
+      if(now===0){now=timedOutReads?600000:780000;return new Response(null,{status:202});}
+      now+=8000;
+      throw new DOMException('Request timed out with secret-token','TimeoutError');
+    },{...task,executionSlice:0},{},780000,{now:()=>now,wait:async ms=>{now+=ms;},evidence});
+    assert.equal(result.receipt.reason,'container_result_timeout');
+    assert.equal(evidence.executionSlice,0);
+    assert.equal(evidence.deadlineAtMs,780000);
+    assert.equal(evidence.budgetMs,780000);
+    assert.equal(evidence.exit,timedOutReads?'consecutive_failures':'deadline');
+    assert.equal(evidence.consecutiveFailures,timedOutReads?4:0);
+    assert.equal(evidence.endedAtMs,timedOutReads?640000:782000);
+    assert.doesNotMatch(JSON.stringify(evidence),/secret-token/);
+  }
+});
 test('a polled run uses the final credential receipt and confirms shutdown',async()=>{
   const calls=[];
   const runner=controller({
@@ -84,6 +104,8 @@ test('a polled run uses the final credential receipt and confirms shutdown',asyn
   assert.deepEqual(calls,['POST','GET','stop',['t',1,'synthetic-lease','synthetic-checkin',2]]);
   assert.equal(receipt.result.credentialCheckin,'confirmed');
   assert.equal(receipt.result.containerStopped,true);
+  assert.equal(receipt.result.containerPoll.exit,'receipt');
+  assert.equal(receipt.result.containerPoll.lastPollStatus,200);
 });
 test('cloud delivery preserves note grants and safely retries pre-launch note-service failures',async()=>{
   const {transientReceipt}=await import('../src/native-recovery.mjs');

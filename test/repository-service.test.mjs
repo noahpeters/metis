@@ -36,6 +36,21 @@ test('broker store fences execution writes and scopes durable blob reads to an e
  await assert.rejects(store.lock(claims.logicalTaskId,()=>{}));await assert.rejects(store.save('change:'+claims.logicalTaskId,{bad:true}));await assert.rejects(store.read('execution:'+'9'.repeat(36)));
  f.sql.prepare('DELETE FROM repository_object_grants').run();await assert.rejects(store.get(content));
 });
+test('checkpoint evidence is scoped to the capability slice and projected before storage',async t=>{
+ const f=fixture(t),config=await prepareRepositoryExecution(f.env,'example',{
+   taskId:claims.taskId,logicalTaskId:claims.logicalTaskId,executionSlice:0,
+ });
+ f.env.REPOSITORY_STORE={fetch:(url,options)=>repositoryStore(new Request(url,options),{DB:f.env.DB,REPOSITORY_STORE_TOKEN:f.config.store.token})};
+ const store=new HttpRepositoryStore({...config.store,fetchImpl:(url,options)=>repositoryServiceFetch(new Request(url,options),f.env)});
+ const marker={executionSlice:0,status:'started',startedAtMs:100};
+ const key='checkpoint:'+claims.taskId+':0';
+ await store.lock('execution:'+claims.taskId,async()=>{
+   await store.save(key,{...marker,private:'secret'});
+   await assert.rejects(store.save('checkpoint:'+claims.taskId+':1',{...marker,executionSlice:1}));
+   await assert.rejects(store.save(key,{...marker,status:'saved'}));
+ });
+ assert.deepEqual(JSON.parse(f.sql.prepare('SELECT value FROM repository_records WHERE key=?').get(key).value),marker);
+});
 test('only change package operations reach the publisher and source credentials stay outside request payloads',async t=>{
  const f=fixture(t);let count=0;
  const publish=async command=>{count++;assert.equal(command.claims.logicalTaskId,claims.logicalTaskId);assert.equal(command.operation,'publish');assert.equal(command.token,undefined);return {ok:true,value:{review:{id:'1'}}};};
