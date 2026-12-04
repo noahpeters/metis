@@ -170,6 +170,35 @@ test('a blocked repository agent cannot publish partial edits and retains the Co
   const execute=async(task,auth,{workspacePath})=>{await writeFile(join(workspacePath,'app.txt'),'unfinished changes');return {state:'blocked',reason:'repository_agent_blocked',result:{threadId:'blocked-thread',blockers:['Human input required']}};};
   const receipt=await runRepositoryTask(task,'{}',f.config,{store:f.store,adapter:f.adapter,execute});assert.equal(receipt.state,'blocked');assert.equal(receipt.result.threadId,'blocked-thread');assert.equal(f.createCalls,0);assert.equal((await f.store.read('execution:blocked-attempt')).state,'blocked');
 });
+test('a first-slice agent blocker preserves local edits for a later retry without publishing them',async t=>{
+  const f=await fixture(t),task={taskId:'blocked-work',logicalTaskId:'task',repositoryBinding:'example',
+    executionSlice:0,instructions:'Implement',review:{title:'Title',description:'Description'}};
+  const options={store:f.store,adapter:f.adapter};
+  const receipt=await runRepositoryTask(task,'{}',f.config,{...options,async execute(task,auth,{workspacePath}){
+    await writeFile(join(workspacePath,'app.txt'),'awaiting decision');
+    return {state:'blocked',reason:'repository_agent_blocked',result:{blockers:['Clarify the requested behavior']}};
+  }});
+  assert.equal(receipt.state,'blocked');
+  assert.equal(f.createCalls,0);
+  const prior=await f.store.read('execution:'+task.taskId);
+  assert.equal(prior.intent,undefined);
+  assert.equal((await f.store.read('checkpoint:'+task.taskId+':0')).status,'saved');
+  await f.store.save('retry-checkpoint',{snapshot:prior.snapshot,changeSet:prior.changeSet});
+  let restored;
+  await runRepositoryTask({...task,taskId:'retry-blocked-work'},'{}',{...f.config,checkpointAttemptId:task.taskId},
+    {...options,async execute(task,auth,{workspacePath}){
+      restored=await readFile(join(workspacePath,'app.txt'),'utf8');
+      return {state:'blocked',reason:'repository_agent_blocked',result:{blockers:['Still waiting']}};
+    }});
+  assert.equal(restored,'awaiting decision');assert.equal(f.createCalls,0);
+  const broken=await runRepositoryTask({...task,taskId:'blocked-capture-failure'},'{}',f.config,{
+    ...options,adapter:{...f.adapter,collect:async()=>{throw Error('synthetic capture failure');}},
+    execute:async()=>({state:'blocked',reason:'repository_agent_blocked',result:{blockers:['Clarify scope']}})
+  });
+  assert.equal(broken.reason,'repository_agent_blocked');assert.deepEqual(broken.result.blockers,['Clarify scope']);
+  assert.equal((await f.store.read('checkpoint:blocked-capture-failure:0')).status,'collection_failed');
+  assert.equal(f.createCalls,0);
+});
 test('repository execution receives the binding deadline without the former five-minute clamp',async t=>{
   const f=await fixture(t),task={taskId:'deadline-attempt',logicalTaskId:'task',repositoryBinding:'example',instructions:'Inspect',review:{title:'Title',description:'Description'}};
   let received;
