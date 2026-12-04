@@ -770,6 +770,28 @@ test('credential wait receipt telemetry is retained once without credential cont
   assert.equal(rows.length,1);assert.deepEqual(JSON.parse(rows[0].evidence_json),{slice:0,startedAtMs:1000,endedAtMs:9000});
 });
 
+test('a newly available broker session wakes an existing sign-in retry before its deadline',async t=>{
+  const f=fixture(t),id=await f.create();await f.action(id,'ready');await reconcileNativeTasks(f.env);
+  const first=(await f.get(id)).attempts[0].id, endedAtMs=Date.now()-2000;
+  const reason='credential_reauthorization_required';
+  f.env.CODEX_RUNTIME.execute=async()=>({state:'blocked',reason,credentialWait:{startedAtMs:endedAtMs-10,endedAtMs},
+    result:{containerStopped:true,credentialWait:{outcome:reason,waitMs:10}}});
+  await deliver(f,first);
+  const deadline=(await f.get(id)).attempts[0].retry_at;
+  for(const hint of [null,endedAtMs,Date.now()+60000]){
+    f.env.CODEX_RUNTIME.latestAvailableCredentialAt=async()=>hint;
+    await reconcileNativeTasks(f.env);
+    assert.equal((await f.get(id)).attempts[0].retry_at,deadline);
+  }
+  f.env.CODEX_RUNTIME.latestAvailableCredentialAt=async()=>{throw Error('older broker');};
+  await reconcileNativeTasks(f.env);assert.equal((await f.get(id)).attempts.length,1);
+  f.env.CODEX_RUNTIME.latestAvailableCredentialAt=async()=>endedAtMs+1;
+  await Promise.all([reconcileNativeTasks(f.env),reconcileNativeTasks(f.env)]);
+  const detail=await f.get(id);
+  assert.equal(detail.attempts.length,2);assert.equal(detail.attempts[0].retry_count,1);
+  assert.equal(detail.attempts[1].error,'Cloud runtime: '+reason);
+});
+
 test('pre-grant credential waits retry after backoff and keep uncertainty blocked', async t=>{
   const {transientReceipt}=await import('../src/native-recovery.mjs');
   const f=fixture(t),id=await f.create();await f.action(id,'ready');await reconcileNativeTasks(f.env);
