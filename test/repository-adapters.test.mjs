@@ -361,6 +361,7 @@ test('a blocked attempt restores its saved files on newer main and records recov
   const recoveryConfig={...f.config,checkpointAttemptId:task.taskId};
   const expected={attemptId:task.taskId,files:3,baseRevision};
   const interrupted=await runRepositoryTask(retry,'{}',recoveryConfig,{...options,async execute(task,auth,{workspacePath}){
+    assert.match(task.instructions,/publisher opens or updates the review/);
     assert.match(task.instructions,/full repository verification suite/);
     assert.equal(await readFile(join(workspacePath,'test-config'),'utf8'),'enable localhost');
     assert.equal(await readFile(join(workspacePath,'app.txt'),'utf8'),'saved edit');

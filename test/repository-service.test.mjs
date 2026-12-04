@@ -81,7 +81,7 @@ test('GitHub App tokens are minted for one repository with separate read and pub
  await assert.rejects(providerAuthorization(f.env,f.config,false,async(url,options)=>{assert.equal(options.redirect,'manual');return new Response(null,{status:307,headers:{location:'https://evil.example'}});}));
  assert.deepEqual(seen,[{repositories:['project'],permissions:{contents:'read'}},
    {repositories:['project'],permissions:{contents:'write',pull_requests:'write',issues:'write'}},
-   {repositories:['project'],permissions:{pull_requests:'read',actions:'read',checks:'read',statuses:'read'}}]);
+   {repositories:['project'],permissions:{pull_requests:'read',contents:'read',actions:'read',checks:'read',statuses:'read'}}]);
 });
 
 test('broker store rejects redirect responses without forwarding its bridge secret',async t=>{
