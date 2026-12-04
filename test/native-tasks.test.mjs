@@ -593,6 +593,28 @@ test('safe transient receipt backs off durably and recovers with a new attempt; 
   await worker.scheduled(null,{...f.env});
   assert.equal((await f.get(id)).history.filter(event=>event.kind==='retry_budget_exhausted').length,0);
 });
+test('pre-grant credential waits retry after backoff and keep uncertainty blocked', async t=>{
+  const {transientReceipt}=await import('../src/native-recovery.mjs');
+  const f=fixture(t),id=await f.create();await f.action(id,'ready');await reconcileNativeTasks(f.env);
+  const attempt=(await f.get(id)).attempts[0].id;
+  const run=f.env.CODEX_RUNTIME.execute;
+  for(const reason of ['credential_pool_busy','credential_validation_failed','credential_reauthorization_required']){
+    const result={containerStopped:true,credentialWait:{outcome:reason,waitMs:1234}};
+    assert.equal(transientReceipt({reason,result}),true);
+    assert.equal(transientReceipt({reason,result:{...result,credentialCheckin:'unconfirmed'}}),false);
+    assert.equal(transientReceipt({reason,result:{containerStopped:true}}),false);
+  }
+  const reason='credential_pool_busy';
+  f.env.CODEX_RUNTIME.execute=async()=>({state:'blocked',reason,result:{containerStopped:true,credentialWait:{outcome:reason,waitMs:30000}}});
+  await deliver(f,attempt);
+  assert.equal((await f.get(id)).task.state,'retry_wait');
+  f.sql.prepare('UPDATE native_task_attempts SET retry_at=unixepoch()-1 WHERE id=?').run(attempt);
+  await reconcileNativeTasks(f.env);
+  f.env.CODEX_RUNTIME.execute=run;
+  await deliver(f,(await f.get(id)).attempts[0].id);
+  assert.equal((await f.get(id)).task.state,'completed');
+});
+
 test('persistent blocker survives restart and manual start; authorized idempotent unblock returns to queue and audits actor',async t=>{
   const f=fixture(t),id=await f.create();await f.action(id,'ready');await reconcileNativeTasks(f.env);
   const run=(await f.get(id)).attempts[0].id;

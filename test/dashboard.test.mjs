@@ -39,16 +39,25 @@ test('resolved recovery denominator, unresolved exclusion, repository filter and
   assert.equal(b.completed,1);assert.deepEqual(b.firstAttempt,{value:0,success:0,n:1});assert.deepEqual(b.recovery,{value:1,success:1,n:1});assert.deepEqual(b.credential,{median:20,p95:20,n:1});
   assert.deepEqual(dashboardSeries({attempts,events,history,now}).buckets.at(-1).recovery,{value:.5,success:1,n:2});
 });
+test('historical measured waits are counted once only on an unambiguous Pacific day',()=>{
+  const attempts=['one','two','three'].map(id=>({...attempt(id,id,now-100),wait_ms:7500}));
+  attempts[2].started_at=now-86400;
+  const events=attempts.map(a=>event(a.id,'completed',now-1));
+  const history=[{kind:'credential_wait',attempt_id:'one',created_at:now-1,sequence:1,
+    evidence_json:JSON.stringify({slice:0,startedAtMs:(now-12)*1000,endedAtMs:(now-2)*1000})}];
+  assert.deepEqual(dashboardSeries({attempts,events,history,now}).buckets.at(-1).credential,{median:8.75,p95:10,n:2});
+});
+
 test('credential timing includes transport retries and carries no secrets',async()=>{
   let calls=0,ticks=[1000,9000];
-  const {grant,timing}=await timedCredentialWait({async waitForCredential(){if(++calls<3)throw Error('secret');return {kind:'granted',auth:'secret'};}},'id',()=>ticks.shift());
+  const {grant,timing}=await timedCredentialWait({async waitForCredential(id,budget){assert.equal(id,"id");assert.equal(budget,30000);if(++calls<3)throw Error('secret');return {kind:'granted',auth:'secret'};}},'id',()=>ticks.shift());
   assert.equal(grant.kind,'granted');assert.deepEqual(timing,{startedAtMs:1000,endedAtMs:9000});
   assert.equal(JSON.stringify(timing).includes('secret'),false);
 });
 test('dashboard SQL backfill, prospective recovery trigger, auth and API filters',async()=>{
   const db=new DatabaseSync(':memory:');
   try{
-    for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_notes.sql','0034_task_archival.sql','0035_task_priority.sql','0036_dashboard_recovery.sql'])db.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
+    for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_notes.sql','0034_task_archival.sql','0035_task_priority.sql','0037_dashboard_recovery.sql'])db.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
     db.exec(`INSERT INTO native_tasks(id,title,instructions,created_by,data_json) VALUES ('t','Task','Do it','test','{"repositoryBinding":"one"}');
       INSERT INTO standalone_tasks(id,instructions) VALUES ('a','Do it');
       INSERT INTO native_task_attempts(id,task_id,requested_by) VALUES ('a','t','test');

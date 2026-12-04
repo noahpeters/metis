@@ -43,14 +43,24 @@ export function dashboardSeries({attempts,events,history=[],backlog=0,days=30,re
     }
   }
   // Each receipt contains only safe timing fields. Deduplicate by attempt/slice.
-  const waits=new Set();
+  const waits=new Set(),timedAttempts=new Set();
   for(const h of [...history].sort((a,b)=>a.sequence-b.sequence)){
     if(h.kind!=='credential_wait'||h.created_at>now)continue;
     const a=all.get(h.attempt_id);if(!a||(repository!==null&&a.repository!==repository))continue;
     let e;try{e=JSON.parse(h.evidence_json);}catch{continue;}
     const key=h.attempt_id+':'+e.slice;
     if(waits.has(key)||!Number.isFinite(e.startedAtMs)||!Number.isFinite(e.endedAtMs)||e.endedAtMs<e.startedAtMs||e.endedAtMs>now*1000)continue;
-    waits.add(key);const b=buckets.get(dayFor(e.endedAtMs/1000));if(b)b.waits.push((e.endedAtMs-e.startedAtMs)/1000);
+    waits.add(key);timedAttempts.add(a.id);
+    const b=buckets.get(dayFor(e.endedAtMs/1000));if(b)b.waits.push((e.endedAtMs-e.startedAtMs)/1000);
+  }
+  // Earlier releases measured duration without recording the exact checkout time.
+  // Assign that sample only when the whole execution lies within one Pacific day.
+  for(const a of selected){
+    const end=outcomes.get(a.id)?.created_at, start=a.started_at??a.created_at;
+    if(!Number.isFinite(a.wait_ms)||a.wait_ms<0||!Number.isFinite(end)||start>end||dayFor(start)!==dayFor(end))continue;
+    if(a.wait_slice==null?timedAttempts.has(a.id):waits.has(a.id+':'+a.wait_slice))continue;
+    const b=buckets.get(dayFor(end));
+    if(b)b.waits.push(a.wait_ms/1000);
   }
   return {timezone:dashboardZone,days,repository,generatedAt:now,target:20,backlog,repositories:[...new Set(attempts.map(a=>a.repository).filter(Boolean))].sort(),buckets:[...buckets.values()].map(b=>{
     b.waits.sort((a,b)=>a-b);b.credential={median:b.waits.length%2?percentile(b.waits,.5):b.waits.length?(b.waits[b.waits.length/2-1]+b.waits[b.waits.length/2])/2:null,p95:percentile(b.waits,.95),n:b.waits.length};delete b.waits;
@@ -63,7 +73,10 @@ export async function dashboardForIdentity(email,options,env){
   const days=Number(options.days??30),repository=options.repository??null;
   if(![7,30,90].includes(days)||(repository!==null&&!/^[a-z][a-z0-9_-]{0,63}$/.test(repository)))return respond({error:{message:'Invalid dashboard filters'}},400);
   const [attempts,events,history,backlog,lifecycle]=await env.DB.batch([
-    env.DB.prepare(`SELECT a.id,a.task_id,a.created_at,a.rowid AS ordinal,${repositoryBindingSQL} AS repository FROM native_task_attempts a JOIN native_tasks t ON t.id=a.task_id`),
+    env.DB.prepare(`SELECT a.id,a.task_id,a.created_at,a.rowid AS ordinal,${repositoryBindingSQL} AS repository,
+      s.execution_started_at AS started_at,json_extract(s.result_json,'$.credentialWait.waitMs') AS wait_ms,
+      json_extract(s.result_json,'$.containerPoll.executionSlice') AS wait_slice
+      FROM native_task_attempts a JOIN native_tasks t ON t.id=a.task_id JOIN standalone_tasks s ON s.id=a.id`),
     env.DB.prepare('SELECT e.* FROM standalone_task_events e JOIN native_task_attempts a ON a.id=e.task_id'),
     env.DB.prepare("SELECT * FROM native_task_history WHERE kind IN ('credential_wait','receipt_retry_scheduled','recovery_outcome')"),
     env.DB.prepare(`SELECT count(*) AS n FROM native_tasks t LEFT JOIN standalone_tasks s ON s.id=${latestAttemptSQL} WHERE t.archived_at IS NULL AND (${taskStateSQL})='blocked' AND (? IS NULL OR ${repositoryBindingSQL}=?)`).bind(repository,repository),

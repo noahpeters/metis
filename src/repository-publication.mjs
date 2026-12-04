@@ -31,7 +31,7 @@ export async function executeRepositoryPublication(env,id){
   let returned;
   try{
     const receipt=await env.CODEX_RUNTIME.execute({
-      taskId:recovering?await recoveryRunId(id,job.failures):id,repositoryOperation:job.mode,
+      taskId:recovering||job.mode==='observe'?await recoveryRunId(id,job.failures):id,repositoryOperation:job.mode,
       ...(job.mode==='reconcile'?{reviewNumber:job.review_number}:{}),
       executionId:job.attempt_id,repositoryBinding:result.repository.binding,
       repositoryAuthority:JSON.parse(job.repository_authority_json??'null'),logicalTaskId:job.task_id,
