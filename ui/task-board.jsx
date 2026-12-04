@@ -77,7 +77,7 @@ export function TaskBoard({ onOpenTask, refreshKey }) {
               }}>
                 <strong>#{card.number} {card.title}</strong>
                 <span {...stylex.props(styles.binding)}>{card.repositoryBinding || 'Standalone'}</span>
-                <span>{card.state}{card.waiting_reason ? ' · '+waitingReasonLabel(card.waiting_reason, 'Waiting: ') : ''}</span>
+                <span>{card.queued_rework?'Queued rework · '+card.state:card.state}{card.waiting_reason ? ' · '+waitingReasonLabel(card.waiting_reason, 'Waiting: ') : ''}</span>
                 {card.publication?.state === 'recovering' && <span>Automatic review publication recovery</span>}
                 {card.publication?.detail?.requiredAction &&
                   <span>{card.publication.detail.message} {card.publication.detail.requiredAction}</span>}

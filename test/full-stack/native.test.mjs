@@ -313,11 +313,18 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   await page.getByRole('button',{name:'Rework change',exact:true}).click();
   await page.getByLabel('Reason',{exact:true}).selectOption('resolve_conflicts');
   await page.getByLabel('Rework instructions',{exact:true}).fill('Resolve the conflicts against the new target base.');
-  const rejectedRework=page.waitForResponse(r=>r.url().endsWith('/rework'));
-  await page.getByRole('button',{name:'Start new attempt',exact:true}).click();
-  assert.equal((await rejectedRework).status(),503);
-  await page.getByRole('dialog',{name:'Rework submitted change'}).getByText('Repository binding is not configured',{exact:true}).waitFor();
-  await page.getByRole('dialog',{name:'Rework submitted change'}).getByRole('button',{name:'Cancel',exact:true}).click();
+  const queuedRework=page.waitForResponse(r=>r.url().endsWith('/rework'));
+  await page.getByRole('button',{name:'Queue rework',exact:true}).click();
+  assert.equal((await queuedRework).status(),202);
+  await page.getByText('Queued rework',{exact:true}).waitFor();
+  await page.getByText('Resolve the conflicts against the new target base.',{exact:true}).waitFor();
+  const queuedDetail=await (await ui.fetch('https://localhost/api/tasks/'+parentId)).json();
+  assert.equal(queuedDetail.task.state,'queued_rework');
+  assert.equal(queuedDetail.rework_requests[0].reason,'resolve_conflicts');
+  const queuedBoard=await (await ui.fetch('https://localhost/api/tasks/board')).json();
+  assert.equal(queuedBoard.cards.find(card=>card.id===parentId).queued_rework,1);
+  // End this synthetic queue fixture before the existing lifecycle observation checks.
+  await db.prepare("UPDATE native_rework_requests SET state='dispatched',dispatched_at=unixepoch() WHERE task_id=?").bind(parentId).run();
   await page.getByRole("button",{name:"All tasks",exact:true}).click();
 
   assert.equal((await unauthorizedUi.fetch("https://localhost/repositories")).status, 401);

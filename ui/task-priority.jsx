@@ -126,7 +126,7 @@ export function TaskPriorityQueue({ onOpenRow, refreshKey, archiveAction }) {
     </Select>
     <Select label="Filter by status" value={filters.status} disabled={busy} onChange={event => changeFilter('status', event.target.value)}>
       <option value="">All statuses</option>
-      {['draft', 'ready', 'queued', 'running', 'retry_wait', 'completed', 'blocked', 'failed', 'cancelled'].map(state => <option key={state}>{state}</option>)}
+      {['draft', 'ready', 'queued', 'running', 'retry_wait','queued_rework', 'completed', 'blocked', 'failed', 'cancelled'].map(state => <option key={state}>{state}</option>)}
     </Select>
     {busy && <Status>Saving priority…</Status>}
     {moveError && <Status tone="danger">{moveError}</Status>}
