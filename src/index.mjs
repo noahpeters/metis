@@ -1,7 +1,7 @@
 import {authenticateNoteWorker,taskNotes} from './task-notes.mjs';
 import {chatgptMcp} from './chatgpt-mcp.mjs';
 import { scheduleBoardObservations } from './native-task-board.mjs';
-import { executeNativeAttempt, flushNativeOutbox, reconcileNativeRunnerStops, expireUnstartedForceRuns, reconcileNativeTasks } from './native-tasks.mjs';
+import { executeNativeAttempt, flushNativeOutbox, reconcileNativeRunnerStops, reconcileStandaloneReleaseSlots, expireUnstartedForceRuns, reconcileNativeTasks } from './native-tasks.mjs';
 import { executeRepositoryPublication, flushRepositoryPublications } from './repository-publication.mjs';
 import { repositoryStore } from './repository-store.mjs';
 import { executeStandaloneCodex } from './standalone-codex.mjs';
@@ -72,6 +72,7 @@ export default {
     const outboxes = [
       ['Unstarted force runs', expireUnstartedForceRuns],
       ['Native runner reconciliation', reconcileNativeRunnerStops],
+      ['Standalone runner reconciliation', reconcileStandaloneReleaseSlots],
       ['Native scheduler', reconcileNativeTasks],
       ['Native task', flushNativeOutbox],
       ['Repository observation scheduling', scheduleBoardObservations],

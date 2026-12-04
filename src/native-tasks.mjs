@@ -344,6 +344,22 @@ export async function reconcileNativeRunnerStops(env) {
         AND COALESCE(json_type(result_json),'null') IN ('null','object')`).bind(JSON.stringify(evidence),id,state,error).run();
   }
 }
+// A non-native Codex submission can also lose its supervisor. Only a
+// runtime-confirmed retirement releases an ambiguous terminal reservation.
+export async function reconcileStandaloneReleaseSlots(env) {
+  if(!env.CODEX_RUNTIME)return;
+  const {results}=await env.DB.prepare(`SELECT s.id FROM runtime_active_slices active
+    JOIN standalone_tasks s ON s.id=active.attempt_id AND s.state IN ('blocked','failed')
+    WHERE NOT EXISTS (SELECT 1 FROM native_task_attempts a WHERE a.id=s.id)`).all();
+  for(const {id} of results){
+    const retired=await env.CODEX_RUNTIME.reconcileStoppedRunner(id,null).catch(()=>null);
+    if(typeof retired?.retrySafe!=='boolean')continue;
+    await env.DB.prepare(`UPDATE standalone_tasks SET result_json=json_set(
+      COALESCE(NULLIF(result_json,'null'),'{}'),'$.runnerRetired',json('true'))
+      WHERE id=? AND state IN ('blocked','failed') AND EXISTS (
+        SELECT 1 FROM runtime_active_slices WHERE attempt_id=standalone_tasks.id)`).bind(id).run();
+  }
+}
 export async function expireUnstartedForceRuns(env) {
   // Recover a crash between admission and Workflow creation using the same
   // identity. A slow Workflow gets the configured remediation window, rather
@@ -449,7 +465,9 @@ export async function reconcileNativeTasks(env) {
     ORDER BY (${dependenciesCompleteSQL}) DESC,t.priority_rank`).all();
   for(const task of results) {
     if(!task.dependencies_complete){await schedulingWait(env,task,'dependencies');continue;}
-    const {available}=await env.DB.prepare(`SELECT ${codexCapacityAvailableSQL} AS available`).bind(codexCapacity(env)).first();
+    const {available,deploying}=await env.DB.prepare(`SELECT ${codexCapacityAvailableSQL} AS available,
+      EXISTS(SELECT 1 FROM runtime_release_hold WHERE expires_at>unixepoch()) AS deploying`).bind(codexCapacity(env)).first();
+    if(deploying){await schedulingWait(env,task,'runtime_deployment');continue;}
     if(!available){await schedulingWait(env,task,'capacity');continue;}
     if(await env.DB.prepare(`SELECT ${pendingReworkSQL} AS pending FROM native_tasks t WHERE t.id=?`).bind(task.id).first().then(row=>row?.pending)) {
       try {

@@ -5,18 +5,20 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {readFileSync} from 'node:fs';
-import {nativeTasksForIdentity,flushNativeOutbox,reconcileNativeTasks,reconcileNativeRunnerStops,executeNativeAttempt} from '../src/native-tasks.mjs';
+import {nativeTasksForIdentity,flushNativeOutbox,reconcileNativeTasks,reconcileNativeRunnerStops,reconcileStandaloneReleaseSlots,executeNativeAttempt} from '../src/native-tasks.mjs';
 import worker from '../src/index.mjs';
+import {runtimeReleaseGuard} from '../scripts/runtime-release-guard.mjs';
 import {chatgptMcp} from '../src/chatgpt-mcp.mjs';
 import {proxyApi} from '../src/ui/api.mjs';
 import {executeRepositoryPublication,flushRepositoryPublications} from '../src/repository-publication.mjs';
 import {scheduleBoardObservations} from '../src/native-task-board.mjs';
 import {planNativeRpcRecovery} from '../src/native-recovery.mjs';
-function fixture(t,{beforeSchedulingMigration,beforeDeploymentMigration,databasePath,restored=false}={}){
+function fixture(t,{beforeSchedulingMigration,beforeDeploymentMigration,beforeReleaseGuardMigration,databasePath,restored=false}={}){
   const sql=new DatabaseSync(databasePath??':memory:');t.after(()=>{if(sql.isOpen)sql.close();});
-  if(!restored)for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_notes.sql','0034_task_archival.sql','0035_task_priority.sql','0036_queued_rework.sql','0038_deployment_archival.sql']) {
+  if(!restored)for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_notes.sql','0034_task_archival.sql','0035_task_priority.sql','0036_queued_rework.sql','0038_deployment_archival.sql','0039_runtime_release_guard.sql']) {
     if(file==='0031_native_scheduling.sql')beforeSchedulingMigration?.(sql);
     if(file==='0038_deployment_archival.sql')beforeDeploymentMigration?.(sql);
+    if(file==='0039_runtime_release_guard.sql')beforeReleaseGuardMigration?.(sql);
     sql.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
   }
   const DB={prepare(query){let args=[];return {bind(...v){args=v;return this;},async first(){return sql.prepare(query).get(...args)??null;},async all(){return {results:sql.prepare(query).all(...args)};},async run(){return {meta:{changes:Number(sql.prepare(query).run(...args).changes)}};},batchResult(){return query.startsWith('SELECT') ? {results:sql.prepare(query).all(...args)} : {meta:{changes:Number(sql.prepare(query).run(...args).changes)}};}};},async batch(statements){sql.exec('BEGIN');try{const out=[];for(const s of statements)out.push(s.batchResult());sql.exec('COMMIT');return out;}catch(e){sql.exec('ROLLBACK');throw e;}}};
@@ -2201,4 +2203,112 @@ test('a newly available broker session wakes an existing sign-in retry before it
   const detail=await f.get(id);
   assert.equal(detail.attempts.length,2);assert.equal(detail.attempts[0].retry_count,1);
   assert.equal(detail.attempts[1].error,'Cloud runtime: '+reason);
+});
+
+test('production release waits for the current slice, holds its continuation and resumes the same attempt',async t=>{
+  const f=fixture(t),taskId=crypto.randomUUID(),attemptId=crypto.randomUUID();
+  const query=sql=>f.sql.prepare(sql).all();
+  f.env.CODEX_RUNTIME.repositoryCapabilities=async()=>({configured:true});
+  await f.request('POST','',{id:taskId,title:'Drain integration',instructions:'Implement the change',data:{repositoryBinding:'example'}});
+  await f.action(taskId,'ready');
+  assert.equal((await f.action(taskId,'start',{attempt_id:attemptId})).status,202);
+  const slices=[],started=Promise.withResolvers(),finish=Promise.withResolvers();
+  f.env.CODEX_RUNTIME.execute=async task=>{
+    slices.push(task.executionSlice);
+    if(task.executionSlice===0){
+      started.resolve();await finish.promise;
+      return {state:'continuing',reason:'execution_timeout',result:{
+        containerStopped:true,credentialCheckin:'confirmed',artifactsCredentialRevocation:'confirmed'}};
+    }
+    return {state:'blocked',reason:'repository_agent_blocked',result:{containerStopped:true,credentialCheckin:'confirmed'}};
+  };
+  const first=executeNativeAttempt(f.env,attemptId,1,0);await started.promise;
+  await runtimeReleaseGuard('drain','123-1',query,{wait:async()=>{
+    assert.equal(query('SELECT COUNT(*) AS n FROM runtime_release_pending')[0].n,1);
+    finish.resolve();assert.equal(await first,true);
+    await executeNativeAttempt(f.env,attemptId,1,1);
+    assert.deepEqual(slices,[0]);
+    assert.equal((await f.get(taskId)).task.waiting_reason,'runtime_deployment');
+  }});
+  await runtimeReleaseGuard('release','122-1',query);
+  await assert.rejects(runtimeReleaseGuard('drain','124-1',query),/does not own/);
+  await runtimeReleaseGuard('release','123-1',query);
+  f.sql.prepare('UPDATE native_task_attempts SET rpc_retry_at=unixepoch(),sent_at=NULL WHERE id=?').run(attemptId);
+  await flushNativeOutbox(f.env);
+  assert.equal(f.env.DISPATCH_QUEUE.sent.at(-1).taskId,attemptId);
+  await deliver(f,attemptId);
+  assert.deepEqual(slices,[0,1]);
+  assert.equal(query('SELECT COUNT(*) AS n FROM runtime_release_pending')[0].n,0);
+});
+
+test('release hold gates new admissions and expires without a manual restart',async t=>{
+  const f=fixture(t),query=sql=>f.sql.prepare(sql).all();
+  await runtimeReleaseGuard('drain','123-1',query);
+  const id=await f.create();await f.action(id,'ready');
+  await reconcileNativeTasks(f.env);
+  assert.equal((await f.get(id)).task.waiting_reason,'runtime_deployment');
+  assert.equal((await f.action(id,'start',{attempt_id:crypto.randomUUID()})).status,409);
+  f.sql.exec('UPDATE runtime_release_hold SET expires_at=unixepoch()-1');
+  await reconcileNativeTasks(f.env);
+  const detail=await f.get(id);assert.equal(detail.attempts.length,1);
+  assert.equal(f.env.DISPATCH_QUEUE.sent.at(-1).taskId,detail.attempts[0].id);
+});
+
+test('an unconfirmed credential return during the drain stops deployment and preserves the original outcome',async t=>{
+  const f=fixture(t),id=await f.create(),run=crypto.randomUUID(),query=sql=>f.sql.prepare(sql).all();
+  await f.action(id,'ready');await f.action(id,'start',{attempt_id:run});
+  f.sql.prepare("UPDATE standalone_tasks SET state='running',execution_started_at=unixepoch() WHERE id=?").run(run);
+  await assert.rejects(runtimeReleaseGuard('drain','123-1',query,{wait:async()=>{
+    f.sql.prepare("UPDATE standalone_tasks SET state='blocked',result_json=? WHERE id=?").run(
+      JSON.stringify({containerStopped:true,credentialCheckin:'unconfirmed'}),run);
+  }}),/without confirmed credential cleanup/);
+  assert.equal(query("SELECT json_extract(result_json,'$.credentialCheckin') AS outcome FROM standalone_tasks")[0].outcome,'unconfirmed');
+  await runtimeReleaseGuard('release','123-1',query);
+  await runtimeReleaseGuard('drain','124-1',query);
+});
+
+test('first release adopts running work and drains a previously accepted standalone queue message',async t=>{
+  const f=fixture(t,{beforeReleaseGuardMigration(db){
+    const insert=db.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor,execution_started_at) VALUES(?,'task',?,'codex',?)");
+    insert.run('running','running',1);insert.run('queued','queued',null);
+  }});
+  const query=sql=>f.sql.prepare(sql).all();
+  assert.deepEqual(query('SELECT attempt_id FROM runtime_release_pending ORDER BY attempt_id').map(r=>r.attempt_id),['queued','running']);
+  await runtimeReleaseGuard('drain','123-1',query,{wait:async()=>{
+    assert.equal(f.sql.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor) VALUES('new','task','queued','codex')").run().changes,0);
+    assert.equal(f.sql.prepare("UPDATE standalone_tasks SET execution_started_at=unixepoch(),state='running' WHERE id='queued'").run().changes,1);
+    f.sql.prepare("UPDATE standalone_tasks SET state='completed',result_json=? WHERE id IN ('queued','running')").run(
+      JSON.stringify({containerStopped:true,credentialCheckin:'confirmed'}));
+  }});
+  assert.equal(query('SELECT COUNT(*) AS n FROM runtime_release_pending')[0].n,0);
+});
+
+test('a missing receipt keeps the release closed through timeout and an old owner cannot unlock a replacement',async t=>{
+  const f=fixture(t),query=sql=>f.sql.prepare(sql).all();
+  f.sql.exec("INSERT INTO standalone_tasks(id,instructions,state,executor) VALUES('lost','task','queued','codex')");
+  let now=0;
+  await assert.rejects(runtimeReleaseGuard('drain','123-1',query,{now:()=>now,wait:async()=>{
+    f.sql.exec("UPDATE standalone_tasks SET execution_started_at=unixepoch(),state='running' WHERE id='lost'");
+    f.sql.exec("UPDATE standalone_tasks SET state='blocked',error='receipt missing' WHERE id='lost'");
+    now+=47*60_000;
+  }}),/Timed out/);
+  assert.equal(query('SELECT COUNT(*) AS n FROM runtime_release_pending')[0].n,1);
+  f.sql.exec("UPDATE runtime_release_hold SET expires_at=unixepoch()-1");
+  f.env.CODEX_RUNTIME.reconcileStoppedRunner=async()=>null;
+  await reconcileStandaloneReleaseSlots(f.env);
+  assert.equal(query('SELECT COUNT(*) AS n FROM runtime_release_pending')[0].n,1);
+  f.env.CODEX_RUNTIME.reconcileStoppedRunner=async()=>({retrySafe:false});
+  await reconcileStandaloneReleaseSlots(f.env);
+  await runtimeReleaseGuard('drain','124-1',query);
+  await runtimeReleaseGuard('release','123-1',query);
+  assert.equal(query('SELECT owner FROM runtime_release_hold')[0].owner,'124-1');
+});
+
+test('only a completed prior release can hand its unexpired hold to another GitHub attempt',async t=>{
+  const f=fixture(t),query=sql=>f.sql.prepare(sql).all();
+  await runtimeReleaseGuard('drain','123-1',query);
+  await assert.rejects(runtimeReleaseGuard('drain','124-1',query,{previousJobFinished:()=>false}),/does not own/);
+  await runtimeReleaseGuard('drain','124-1',query,{previousJobFinished:prior=>prior==='123-1'});
+  await runtimeReleaseGuard('release','123-1',query);
+  assert.equal(query('SELECT owner FROM runtime_release_hold')[0].owner,'124-1');
 });
