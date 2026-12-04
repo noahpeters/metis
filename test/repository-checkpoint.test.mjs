@@ -63,6 +63,14 @@ test('broker reads only the usable predecessor checkpoint for the same native ta
   addAttempt(9,1,'running',false);
   assert.equal((await prepare(9,1)).checkpointAttemptId,id(8));
 
+  const saved=sql.prepare('UPDATE repository_records SET value=? WHERE key=?');
+  for(const record of [{state:'running',snapshot,previousCheckpoint:changeSet},{state:'checkpointed',snapshot,changeSet}]){
+    saved.run(JSON.stringify(record),'execution:'+id(8));
+    assert.deepEqual(await openStore(await prepare(9,1)).read('retry-checkpoint'),{snapshot,changeSet});
+  }
+  saved.run(JSON.stringify({state:'running',snapshot}),'execution:'+id(8));
+  assert.equal((await prepare(9,1)).checkpointAttemptId,undefined);
+
   addAttempt('a',1,'completed',true);
   addAttempt('b',1,'running',false);
   assert.equal((await prepare('b',1)).checkpointAttemptId,undefined);

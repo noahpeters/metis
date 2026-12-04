@@ -18,7 +18,11 @@ export function recoveryDelay(env,count) {
   return Math.min(p.max,p.base*2**Math.min(count,20));
 }
 export function transientReceipt(receipt) {
-  return transientReasons.has(receipt.reason)&&receipt.result?.containerStopped===true
+  // These broker replies explicitly precede a grant. Legacy receipts without
+  // that evidence and execution-time authentication errors retain their blocker.
+  const checkoutWait = ['credential_pool_busy','credential_validation_failed','credential_reauthorization_required'].includes(receipt.reason)
+    && receipt.result?.credentialWait?.outcome === receipt.reason;
+  return (transientReasons.has(receipt.reason)||checkoutWait)&&receipt.result?.containerStopped===true
     && receipt.result?.credentialCheckin!=='unconfirmed'&&receipt.result?.artifactsCredentialRevocation!=='pending';
 }
 // Commit terminal evidence and retry intent together. A crash must never turn

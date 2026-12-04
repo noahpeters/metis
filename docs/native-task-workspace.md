@@ -174,7 +174,8 @@ failure cannot defer a newer slice or exhaust its recovery budget.
 | Eligible approved work | Queued through transactional admission and durable outbox |
 | Lost runtime RPC / D1 receipt write | Running with `receipt_retry` and persisted backoff; request same identity |
 | Known transient service/container receipt with shutdown evidence | `retry_wait`; new attempt when due |
-| Authentication, authority, invalid configuration, model blocker, unknown outcome, cleanup unconfirmed | Persistent Blocked/failed; explicit Unblock required |
+| Broker reports all slots busy, validation failed, or reauthorization needed before a grant | Retry with the existing backoff and elapsed budget. Reauthorize signed-out sessions in the broker console. |
+| Execution-time authentication, authority, invalid configuration, model blocker, unknown outcome, cleanup unconfirmed | Persistent Blocked/failed; explicit Unblock required |
 | Repeated recoverable failures exceed elapsed recovery budget | Persistent blocker with evidence/history; inspect and Unblock |
 
 Automatic new-attempt retries use a fixed allowlist of observed runtime reason
@@ -184,6 +185,10 @@ receipt. They require `containerStopped: true` and refuse unconfirmed credential
 checkin or pending artifact credential revocation. Unknown reason codes require
 intervention. An execution timeout is not permission to restart an entire task;
 repository continuation uses its checkpointed slice identity and cleanup evidence.
+
+New runtime receipts expose `credentialWait.outcome` and `waitMs` in attempt details and MCP. The duration covers broker checkout, including validation. The runner requests a 30-second budget for waiting on unassigned slots. The broker completes validation for an already reserved slot. Transport errors without a broker decision carry no measured checkout outcome.
+
+GitHub review observation can follow a merged PR after human conflict resolution when the original submission is a verified ancestor of its final head on the configured target. Checks refer to the original submitted commit and deployment refers to the merge commit. A read-only observation retry fetches fresh evidence.
 
 Recovery is configurable using positive integer seconds:
 `NATIVE_RETRY_BASE_SECONDS` (60), `NATIVE_RETRY_MAX_SECONDS` (3600), and

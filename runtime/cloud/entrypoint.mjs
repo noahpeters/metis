@@ -77,14 +77,21 @@ export class CodexContainer extends Container {
       }:undefined;
       if(task.executionId)return this.#runContainer(task,'',repositoryConfig,{artifacts});
       const requestId=await credentialRequestId(task);
+      const checkoutStartedAt = Date.now();
       let grant;
       // Replay an interrupted grant reply with the original request identity.
       for(let transportAttempt=0;transportAttempt<3;transportAttempt++){
-        try {grant=await broker.waitForCredential(requestId);break;}catch{}
+        try {grant=await broker.waitForCredential(requestId, 30_000);break;}catch{}
       }
       if(!grant)return {state:'blocked',reason:'credential_broker_unavailable',result:{containerStopped:true}};
-      if(grant.kind!=='granted')return {state:'blocked',reason:grant.kind==='validation_failed'?'credential_validation_failed':'credential_reauthorization_required',result:{containerStopped:true}};
-      return this.#runContainer(task,grant.auth,repositoryConfig,{broker,grant:{...grant,requestId},artifacts});
+      const waitMs = Date.now() - checkoutStartedAt;
+      if (grant.kind !== 'granted') {
+        const reasons = {busy:'credential_pool_busy', validation_failed:'credential_validation_failed', reauthorize:'credential_reauthorization_required'};
+        const reason = Object.hasOwn(reasons,grant.kind) ? reasons[grant.kind] : 'credential_broker_unexpected_response';
+        return {state:'blocked',reason,result:{containerStopped:true,credentialWait:{outcome:reason,waitMs}}};
+      }
+      const receipt = await this.#runContainer(task,grant.auth,repositoryConfig,{broker,grant:{...grant,requestId},artifacts});
+      return {...receipt,result:{...receipt.result,credentialWait:{outcome:'granted',waitMs}}};
     },fn=>this.ctx.blockConcurrencyWhile(fn));
   }
 }

@@ -34,7 +34,7 @@ export class RepositoryPublisher extends Container {
           taskId:crypto.randomUUID(),repository:config.source.repository,deadline:Date.now()+420_000,
         }};
       }else auth=['observe','reconcile'].includes(command.operation)
-        ?await providerObservationAuthorization(env,config,fetch,command.operation==='reconcile')
+        ?await providerObservationAuthorization(env,config,fetch)
         :await providerAuthorization(this.env,config,true);
       if(config.machineReview){
         const reviewBranch=await reviewBranchFor(command.claims.logicalTaskId);

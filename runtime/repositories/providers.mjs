@@ -12,16 +12,29 @@ export class GitHubReviews {
   async feedback(row){const reviews=await this.api.pages(this.base+'/pulls/'+row.number+'/comments');const comments=await this.api.pages(this.base+'/issues/'+row.number+'/comments');check(reviews.length+comments.length<=100,'review_feedback_limit');return [...reviews,...comments].map(r=>({id:String(r.id),revision:r.commit_id??row.head.sha,kind:'review_comment',body:r.body??''}));}
   async update({id,head,base,body,key,reconcileOnly=false}){const row=this.verify(await this.read(id),head,base);check(row.state==='open'&&!row.merged,'review_no_longer_updateable');const comments=await this.api.pages(this.base+'/issues/'+id+'/comments');const marker='<!-- '+key+' -->',revisionBody='## Revision `'+head+'`\n\n'+body;const found=comments.find(c=>c.body?.includes(marker));if(found)check(found.body===revisionBody,'review_comment_mismatch');else {check(!reconcileOnly,'review_write_outcome_unknown');await this.api.request(this.base+'/issues/'+id+'/comments',{method:'POST',body:{body:revisionBody}});}return row;}
   async observe(publication){
-    const observation=unknownObservation(publication),row=await this.read(publication.review.id);check(row.head.sha===publication.review.revision,'review_head_moved');const normalized=this.normalized(row);observation.review.state=normalized.state;
+    const observation=unknownObservation(publication);
+    const row=await this.read(publication.review.id);
+    const submitted=publication.review.revision;
+    if(row.head.sha!==submitted){
+      // Human conflict resolution can advance the same PR before it merges.
+      // Require proof that the PR on the enrolled target retained our commit.
+      check(row.merged && String(row.number)===publication.review.id &&
+        row.base?.ref===publication.targetRef && row.base?.repo?.full_name===this.repository &&
+        row.head?.repo?.full_name===this.repository && /^[0-9a-f]{40}$/.test(submitted) &&
+        /^[0-9a-f]{40}$/.test(row.head.sha),'review_head_moved');
+      const comparison=await this.api.request(this.base+'/compare/'+submitted+'...'+row.head.sha+'?per_page=1');
+      check(comparison.status==='ahead' && comparison.merge_base_commit?.sha===submitted,'review_head_moved');
+    }
+    observation.review.state=this.normalized(row).state;
     // Approval/ruleset semantics are not inferred from a list of reviews.
-    const status=await this.api.request(this.base+'/commits/'+row.head.sha+'/status').catch(()=>null);
+    const status=await this.api.request(this.base+'/commits/'+submitted+'/status').catch(()=>null);
     // /check-runs is an object, so query it separately; missing permissions stay unknown.
-    const runs=await this.api.request(this.base+'/commits/'+row.head.sha+'/check-runs?per_page=100').catch(()=>null);
-    if(runs&&Array.isArray(runs.check_runs)&&runs.total_count<=100&&Array.isArray(status?.statuses)&&status.sha===row.head.sha&&runs.check_runs.every(c=>c.head_sha===row.head.sha)){
+    const runs=await this.api.request(this.base+'/commits/'+submitted+'/check-runs?per_page=100').catch(()=>null);
+    if(runs&&Array.isArray(runs.check_runs)&&runs.total_count<=100&&Array.isArray(status?.statuses)&&status.sha===submitted&&runs.check_runs.every(c=>c.head_sha===submitted)){
       const all=runs.check_runs,failed=all.some(c=>c.status==='completed'&&!['success','neutral','skipped'].includes(c.conclusion))||status.state==='failure'||status.state==='error';
       const names=new Set([...all.map(c=>c.name),...status.statuses.map(s=>s.context)]);
       const passed=this.requiredChecks.length>0&&this.requiredChecks.every(name=>names.has(name))&&all.every(c=>c.status==='completed'&&['success','neutral','skipped'].includes(c.conclusion))&&(!status.statuses.length||status.state==='success');
-      observation.checks={state:failed?'failed':passed?'passed':this.requiredChecks.length?'pending':'unknown',revision:row.head.sha};
+      observation.checks={state:failed?'failed':passed?'passed':this.requiredChecks.length?'pending':'unknown',revision:submitted};
     }
     if(row.merged&&row.merge_commit_sha)observation.integration={state:'integrated',revision:row.merge_commit_sha};else observation.integration={state:'not_integrated',revision:null};
     if(row.merged&&row.merge_commit_sha&&this.requiredDeploymentWorkflows.length){

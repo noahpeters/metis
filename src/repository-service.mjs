@@ -89,8 +89,8 @@ async function priorCheckpointAttempt(db,task) {
     JOIN repository_records record ON record.key='execution:'||prior.id
     WHERE current.id=? AND current.task_id=? AND current.rework_reason IS NULL AND prior.rework_reason IS NULL
       AND run.state IN ('blocked','failed') AND json_extract(run.result_json,'$.containerStopped')=1
-      AND json_extract(record.value,'$.state') IN ('blocked','failed')
-      AND json_type(record.value,'$.changeSet')='object'
+      AND ((json_extract(record.value,'$.state') IN ('blocked','failed','checkpointed') AND json_type(record.value,'$.changeSet')='object')
+        OR (json_extract(record.value,'$.state')='running' AND json_type(record.value,'$.previousCheckpoint')='object'))
       AND NOT EXISTS (
         SELECT 1 FROM native_task_attempts intervening JOIN standalone_tasks outcome ON outcome.id=intervening.id
         WHERE intervening.task_id=current.task_id AND intervening.rowid>prior.rowid AND intervening.rowid<current.rowid
@@ -232,8 +232,9 @@ export async function providerAuthorization(env,config,write=false,fetchImpl=fet
   return githubAuthorization(env,config,permissions,write?config.token:config.readToken,fetchImpl);
 }
 
-export async function providerObservationAuthorization(env,config,fetchImpl=fetch,readSource=false){
-  const permissions={pull_requests:'read',...(readSource?{contents:'read'}:{})};
+export async function providerObservationAuthorization(env,config,fetchImpl=fetch){
+  // GitHub commit comparisons establish ancestry after human conflict resolution.
+  const permissions={pull_requests:'read',contents:'read'};
   if(config.requiredDeploymentWorkflows?.length)permissions.actions='read';
   if(config.requiredChecks?.length)Object.assign(permissions,{checks:'read',statuses:'read'});
   return githubAuthorization(env,config,permissions,config.token??config.readToken,fetchImpl);
@@ -298,8 +299,10 @@ export async function repositoryServiceFetch(request,env,{fetchImpl=fetch,publis
         const prior=claims.checkpointAttemptId;
         requireValue(uuid.test(prior??'')&&prior!==claims.executionId&&!claims.readOnlyDiagnostic);
         const record=await storeCall(env,config,{action:'read',key:'execution:'+prior});
-        requireValue(['blocked','failed'].includes(record?.state)&&record.snapshot&&record.changeSet);
-        return json({snapshot:record.snapshot,changeSet:record.changeSet});
+        const changeSet=record?.state==='running'?record.previousCheckpoint:
+          ['blocked','failed','checkpointed'].includes(record?.state)?record.changeSet:null;
+        requireValue(record?.snapshot&&changeSet);
+        return json({snapshot:record.snapshot,changeSet});
       }
       if(body.action==='read')requireValue(body.key===execution||body.key==='change:'+claims.logicalTaskId||/^publication:metis-review-[a-f0-9]{64}$/.test(body.key));
       else if(body.action==='save'){
