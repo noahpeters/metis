@@ -1902,6 +1902,8 @@ test('recovery evidence distinguishes saved source, telemetry, unknown and fresh
   assert.equal(newest.recovery.checkpoint.attemptId,attempt);
   assert.deepEqual((await call('get_execution_attempt',{task_id:id,attempt_id:next})).recovery,newest.recovery);
   f.sql.prepare("UPDATE standalone_tasks SET state='blocked',error='Cloud runtime: repository_checkpoint_conflict' WHERE id=?").run(next);
+  newest=(await f.get(id)).attempts[0];assert.equal(newest.recovery.retryMode,'resume_checkpoint');
+  f.sql.prepare("UPDATE standalone_tasks SET error='Cloud runtime: repository_checkpoint_merge_conflict' WHERE id=?").run(next);
   newest=(await f.get(id)).attempts[0];assert.equal(newest.recovery.retryMode,'start_fresh');
   assert.equal(newest.recovery.checkpoint,null);
 

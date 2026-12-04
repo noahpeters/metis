@@ -18,7 +18,13 @@ export function checkpointSelectionSQL({current='current',inclusive=false,projec
         SELECT 1 FROM native_task_attempts intervening JOIN standalone_tasks outcome ON outcome.id=intervening.id
         WHERE intervening.task_id=${current}.task_id AND intervening.rowid>prior.rowid AND intervening.rowid${boundary}${current}.rowid
           AND (outcome.state='completed' OR (
-            outcome.state='blocked' AND outcome.error='Cloud runtime: repository_checkpoint_conflict'
+            outcome.state='blocked' AND (
+              outcome.error='Cloud runtime: repository_checkpoint_merge_conflict'
+              OR (outcome.error='Cloud runtime: repository_checkpoint_conflict' AND EXISTS (
+                SELECT 1 FROM native_task_attempts later JOIN repository_records started ON started.key='execution:'||later.id
+                WHERE later.task_id=intervening.task_id AND later.rowid>intervening.rowid AND later.rowid${boundary}${current}.rowid
+              ))
+            )
             AND json_extract(outcome.result_json,'$.containerStopped')=1
           ))
       ) ORDER BY prior.rowid DESC LIMIT 1`;

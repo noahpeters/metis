@@ -17,7 +17,7 @@ const fail = (message,status=400)=>json({error:{message}},status);
 const attemptsSQL = `SELECT a.*,(${recoveryCandidateSQL}) AS recovery_candidate_json,
   json_object('invalidRecord',r.value IS NOT NULL AND NOT json_valid(r.value),
     'sourcePresent',CASE WHEN json_valid(r.value) THEN json_type(r.value,'$.changeSet')='object' OR json_type(r.value,'$.previousCheckpoint')='object' ELSE 0 END,
-    'checkpointConflict',s.error='Cloud runtime: repository_checkpoint_conflict') AS recovery_evidence_json,s.state,s.error,CASE WHEN a.force_immediate=0 THEN s.created_at END AS queued_at,s.execution_started_at,s.updated_at,s.result_json,p.value AS progress_json,CASE WHEN json_extract(s.result_json,'$.repository.publication.reason')='${uiEvidenceRequired}'
+    'checkpointConflict',s.error IN ('Cloud runtime: repository_checkpoint_conflict','Cloud runtime: repository_checkpoint_merge_conflict')) AS recovery_evidence_json,s.state,s.error,CASE WHEN a.force_immediate=0 THEN s.created_at END AS queued_at,s.execution_started_at,s.updated_at,s.result_json,p.value AS progress_json,CASE WHEN json_extract(s.result_json,'$.repository.publication.reason')='${uiEvidenceRequired}'
   AND json_extract(s.result_json,'$.repository.publication.detail') IS NULL THEN
     ${legacyUiEvidenceSQL}
   END AS evidence_record_json,p.updated_at AS progress_updated_at,
