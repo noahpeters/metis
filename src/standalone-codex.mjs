@@ -1,5 +1,5 @@
 import {provisionTaskNotes,recordRuntimeNote} from './task-notes.mjs';
-import {persistNativeReceipt,planNativeRpcRecovery,transientReceipt} from './native-recovery.mjs';
+import {persistNativeReceipt,planNativeRpcRecovery,transientReceipt,leaseRetryBoundary} from './native-recovery.mjs';
 import {publicRepositoryResult} from './repository-adapters/progress.mjs';
 import {requiresUiEvidence,uiEvidenceRequired} from './repository-adapters/ui-evidence.mjs';
 
@@ -71,7 +71,8 @@ export async function executeStandaloneCodex(env,id,attempts=1,repositoryTask=nu
     if (receipt.state==='completed' && row.verification && (result.verification?.kind!==row.verification || result.verification.passed!==true)) throw new Error('Cloud runtime independent verification missing');
     if (receipt.state==='completed' && result.containerStopped!==true) throw new Error('Cloud runtime shutdown was not confirmed');
     if(native&&receipt.state!=='completed') {
-      const note=await recordRuntimeNote(env,native,receipt,repositoryTask?.executionSlice??null,transientReceipt(receipt));
+      const automatic=transientReceipt(receipt)||Boolean(repositoryTask?.executionSlice!=null&&leaseRetryBoundary(receipt));
+      const note=await recordRuntimeNote(env,native,receipt,repositoryTask?.executionSlice??null,automatic);
       if(!note.posted)receipt={...receipt,result:{...receipt.result,runtimeNoteWriteFallback:note}};
     }
     result=receipt.result;

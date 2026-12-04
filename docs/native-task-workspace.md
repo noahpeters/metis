@@ -186,6 +186,15 @@ checkin or pending artifact credential revocation. Unknown reason codes require
 intervention. An execution timeout is not permission to restart an entire task;
 repository continuation uses its checkpointed slice identity and cleanup evidence.
 
+A sliced repository attempt whose process exited can receive one automatic retry
+per recovery window when its final broker return is unconfirmed. The supervisor
+must confirm shutdown and record both the broker lease expiry and signed repository
+capability expiry. Any Artifacts grant must also have confirmed closure. Dispatch
+waits until both expiries have passed, within the existing recovery budget.
+The retry has a new attempt identity and requests a fresh validated credential.
+The original unconfirmed return stays in its receipt. Missing evidence or a
+second such failure leaves the task blocked for operator review.
+
 New runtime receipts expose `credentialWait.outcome` and `waitMs` in attempt details and MCP. The duration covers broker checkout, including validation. The runner requests a 30-second budget for waiting on unassigned slots. The broker completes validation for an already reserved slot. Transport errors without a broker decision carry no measured checkout outcome.
 
 GitHub review observation can follow a merged PR after human conflict resolution when the original submission is a verified ancestor of its final head on the configured target. Checks refer to the original submitted commit and deployment refers to the merge commit. A read-only observation retry fetches fresh evidence.

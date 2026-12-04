@@ -700,6 +700,47 @@ test('unknown runners do not starve later retirement checks across reconciliatio
   assert.equal(attempt.state,'blocked');
   assert.equal(JSON.parse(attempt.result_json).runnerRetired,true);
 });
+test('stopped repository runs wait for both credential expiries and get one fresh attempt',async t=>{
+  const {executeStandaloneCodex}=await import('../src/standalone-codex.mjs');
+  const {leaseRetryBoundary}=await import('../src/native-recovery.mjs');
+  const f=fixture(t),id=await f.create();
+  await f.action(id,'ready');await reconcileNativeTasks(f.env);
+  const first=(await f.get(id)).attempts[0].id, lease=Date.now()+120000;
+  const evidence={leaseExpiresAtMs:lease,capabilityExpiresAtMs:lease+15000,artifactsGrant:'none'};
+  const result={containerStopped:true,containerPoll:{exit:'process_exited'},credentialCheckin:'unconfirmed',credentialRecovery:evidence};
+  const receipt={state:'blocked',reason:'container_process_exited',result};
+  const boundary=Math.floor(evidence.capabilityExpiresAtMs/1000)+1;
+  assert.equal(leaseRetryBoundary(receipt),boundary);
+  for(const patch of [{containerStopped:false},{credentialRecovery:undefined},{artifactsCredentialRevocation:'pending'},
+    {containerPoll:{exit:'deadline'}},{credentialRecovery:{...evidence,capabilityExpiresAtMs:null}}]){
+    assert.equal(leaseRetryBoundary({...receipt,result:{...result,...patch}}),null);
+  }
+  const requests=[];
+  f.env.CODEX_RUNTIME.execute=async task=>{requests.push(task.taskId);return receipt;};
+  const task={repositoryBinding:'metis',logicalTaskId:id,executionSlice:0};
+  await executeStandaloneCodex(f.env,first,1,task);
+  let detail=await f.get(id);
+  assert.equal(detail.task.state,'retry_wait');
+  assert.equal(detail.attempts[0].retry_at,boundary);
+  f.sql.prepare('UPDATE native_task_attempts SET retry_at=unixepoch()-1 WHERE id=?').run(first);
+  await reconcileNativeTasks(f.env);
+  assert.equal((await f.get(id)).attempts.length,1);
+  // Move the fixture past both expiries without weakening the production gate.
+  f.sql.prepare("UPDATE standalone_tasks SET result_json=json_set(result_json,'$.credentialRecovery.leaseExpiresAtMs',1,'$.credentialRecovery.capabilityExpiresAtMs',2) WHERE id=?").run(first);
+  await reconcileNativeTasks(f.env);
+  detail=await f.get(id);
+  assert.equal(detail.attempts.length,2);
+  const second=detail.attempts[0].id;
+  assert.notEqual(second,first);
+  await executeStandaloneCodex(f.env,second,1,task);
+  detail=await f.get(id);
+  assert.deepEqual(requests,[first,second]);
+  assert.equal(detail.task.state,'blocked');
+  assert.equal(detail.attempts[0].retry_at,null);
+  assert.equal(detail.history.filter(event=>event.kind==='retry_scheduled').length,1);
+  for(const attempt of detail.attempts)assert.equal(attempt.result.credentialCheckin,'unconfirmed');
+});
+
 test('safe transient receipt backs off durably and recovers with a new attempt; original evidence survives',async t=>{
   const f=fixture(t),id=await f.create();await f.action(id,'ready');await reconcileNativeTasks(f.env);
   const first=(await f.get(id)).attempts[0].id,execute=f.env.CODEX_RUNTIME.execute;
