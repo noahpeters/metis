@@ -6,8 +6,8 @@ on:
     branches: [main]
 
 concurrency:
-  group: metis-${{ github.ref }}
-  cancel-in-progress: true
+  group: metis-${{ github.event_name == 'push' && github.ref || github.run_id }}
+  queue: max
 
 permissions:
   contents: read
@@ -20,6 +20,9 @@ env:
 
 jobs:
   verify:
+    concurrency:
+      group: metis-verify-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -75,6 +78,9 @@ jobs:
           if-no-files-found: warn
 
   terraform-plan:
+    concurrency:
+      group: metis-plan-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     needs: verify
     runs-on: ubuntu-latest
     environment: production
@@ -100,6 +106,9 @@ jobs:
           terraform -chdir=infra/production show -no-color /tmp/production.tfplan | tail -n 1 >> "$GITHUB_STEP_SUMMARY"
 
   terraform-apply:
+    permissions:
+      contents: read
+      actions: read
     if: github.event_name == 'push'
     needs: terraform-plan
     runs-on: ubuntu-latest
@@ -110,6 +119,13 @@ jobs:
       mcp_operator: ${{ steps.mcp.outputs.operator }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - &release-order
+        name: Verify release order
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/check-release-order.mjs
       - uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: 1.16.0
@@ -138,6 +154,9 @@ jobs:
           echo "Infrastructure applied from the checked-in production configuration." >> "$GITHUB_STEP_SUMMARY"
 
   deploy-production:
+    permissions:
+      contents: read
+      actions: read
     if: github.event_name == 'push'
     needs: [verify, terraform-apply]
     runs-on: ubuntu-latest
@@ -147,6 +166,9 @@ jobs:
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - *release-order
       - uses: actions/setup-node@v4
         with:
           node-version: 24

@@ -19,6 +19,11 @@ repositories use their configured native review service.
 
 Use Node 24 and run `npm ci`, `npm run verify`, and `npm run test:full-stack`.
 Deployments run from the reviewed GitHub Actions workflow.
+Main releases share one production queue. Before applying infrastructure and
+before deploying Workers, the workflow checks that the candidate contains the
+last successful production revision and any later revision that began changing
+production. A rejected older release needs a forward change on current main.
+Task deployment evidence continues to require success for its exact merge SHA.
 
 ## GitHub intake retirement
 
