@@ -82,10 +82,10 @@ export class CodexContainer extends Container {
       }:undefined;
       if(task.executionId)return this.#runContainer(task,'',repositoryConfig,{artifacts});
       const requestId=await credentialRequestId(task);
-      const {grant,reason,waitMs}=await checkoutCredential(broker,requestId,this.ctx.storage);
-      if(reason)return {state:'blocked',reason,result:{containerStopped:true,credentialWait:{outcome:reason,waitMs}}};
+      const {grant,reason,waitMs,timing}=await checkoutCredential(broker,requestId,this.ctx.storage);
+      if(reason)return {state:'blocked',reason,credentialWait:timing,result:{containerStopped:true,credentialWait:{outcome:reason,waitMs}}};
       const receipt = await this.#runContainer(task,grant.auth,repositoryConfig,{broker,grant:{...grant,requestId},artifacts});
-      return {...receipt,result:{...receipt.result,credentialWait:{outcome:'granted',waitMs}}};
+      return {...receipt,credentialWait:timing,result:{...receipt.result,credentialWait:{outcome:'granted',waitMs}}};
     },fn=>this.ctx.blockConcurrencyWhile(fn));
   }
 }
@@ -104,6 +104,7 @@ export default class CodexRuntime extends WorkerEntrypoint {
     if(typeof id!=='string'||!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id))return false;
     return this.env.CODEX_CONTAINER.getByName(id).reconcileStoppedRunner(id,reason);
   }
+  repositoryReworkStatus(binding,input){return this.env.REPOSITORY_SERVICE.reworkStatus(binding,input);}
   async repositoryCapabilities(binding) {
     try{
       const available=await this.env.REPOSITORY_SERVICE?.capabilities(binding);

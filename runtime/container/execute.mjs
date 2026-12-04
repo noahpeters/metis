@@ -1,4 +1,5 @@
 import {readWorkerNotes,postWorkerBlocker,workerNoteContext} from './task-notes.mjs';
+import {executionAgentPrompt} from './note-instructions.mjs';
 import {spawn} from 'node:child_process';
 import {createHash,randomBytes,randomInt} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
@@ -260,7 +261,7 @@ export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=90000,
       if(!pendingSnapshot)pendingSnapshot=captureCredential().finally(()=>{pendingSnapshot=null;});
     },500):null;
     child.stdin.on('error',()=>{});
-    child.stdin.end('Execute the task below in this isolated workspace. Do not use GitHub, merge, deploy, or request API keys. Use shell commands to verify your work. If blocked, explain why.\n\n'+task.instructions+notesContext);
+    child.stdin.end(executionAgentPrompt+'\n\n'+task.instructions+notesContext);
     let exitCode;
     try {exitCode=await exited;} finally {
       clearTimeout(timer);
@@ -291,16 +292,15 @@ export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=90000,
       const category=['unsupported_option','authentication','sandbox','unclassified'][Math.min(outputCategory,cliFailureCategory(diagnostic+'\n'+output))];
       return {state:'blocked',reason:`codex_execution_not_verified_exit_${Number.isInteger(exitCode)?exitCode:'unknown'}_${category}`,result:progress.snapshot()};
     }
-    let agentOutcome=null;
+    let agentOutcome=null,noteWriteFallback=null;
     if(task.repositoryBinding||task.notes){
       try{agentOutcome=JSON.parse(evidence.finalMessage);}catch{return {state:'blocked',reason:'repository_outcome_invalid'};}
       if(!agentOutcome||typeof agentOutcome!=='object'||Object.keys(agentOutcome).some(k=>!['status','summary','blockers'].includes(k))||Buffer.byteLength(JSON.stringify(agentOutcome))>32000||!['completed','blocked'].includes(agentOutcome.status)||typeof agentOutcome.summary!=='string'||!agentOutcome.summary.trim()||!Array.isArray(agentOutcome.blockers)||agentOutcome.blockers.length>20||agentOutcome.blockers.some(item=>typeof item!=='string'||!item.trim()||item.length>1000))return {state:'blocked',reason:'repository_outcome_invalid'};
       evidence.finalMessage=agentOutcome.summary;
       if(agentOutcome.status==='blocked'&&task.notes){
-        try{await postWorkerBlocker(task.notes,agentOutcome,createHash('sha256').update(JSON.stringify([task.notes.attemptId,task.executionSlice??0,'blocker'])).digest('hex').slice(0,32).replace(/(.{8})(.{4})(.{4})(.{4})(.{12})/,'$1-$2-$3-$4-$5'),notesFetch);}
-        catch{return {state:'failed',reason:'task_notes_unavailable',result:progress.snapshot()};}
+        noteWriteFallback=await postWorkerBlocker(task.notes,agentOutcome,createHash('sha256').update(JSON.stringify([task.notes.attemptId,task.executionSlice??0,'blocker'])).digest('hex').slice(0,32).replace(/(.{8})(.{4})(.{4})(.{4})(.{12})/,'$1-$2-$3-$4-$5'),notesFetch);
       }
-      if(agentOutcome.status==='blocked')return {state:'blocked',reason:task.repositoryBinding?'repository_agent_blocked':'task_agent_blocked',result:{...(notesRead?{notesRead}:{}),operation:'codex_exec',taskId:task.taskId,billingMode:'included_subscription',startedAt,completedAt:new Date().toISOString(),exitCode,...evidence,executionProgress:progress.snapshot().executionProgress,blockers:agentOutcome.blockers.length?agentOutcome.blockers:[agentOutcome.summary]}};
+      if(agentOutcome.status==='blocked')return {state:'blocked',reason:task.repositoryBinding?'repository_agent_blocked':'task_agent_blocked',result:{...(notesRead?{notesRead}:{}),...(noteWriteFallback?.posted===false?{noteWriteFallback}:{}),operation:'codex_exec',taskId:task.taskId,billingMode:'included_subscription',startedAt,completedAt:new Date().toISOString(),exitCode,...evidence,executionProgress:progress.snapshot().executionProgress,blockers:agentOutcome.blockers.length?agentOutcome.blockers:[agentOutcome.summary]}};
       if(agentOutcome.blockers.length)return {state:'blocked',reason:'repository_outcome_inconsistent'};
       if(evidence.commandCount<1)return {state:'blocked',reason:'repository_no_successful_verification_command'};
     }

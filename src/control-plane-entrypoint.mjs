@@ -1,3 +1,4 @@
+import {dashboardForIdentity} from './dashboard.mjs';
 import { WorkerEntrypoint, WorkflowEntrypoint } from 'cloudflare:workers';
 import worker from './index.mjs';
 import { chatgptMcp } from './chatgpt-mcp.mjs';
@@ -29,6 +30,10 @@ export default class MetisControlPlane extends WorkerEntrypoint {
 
   async chatgptMcp(email, message) {
     return rpcResult(await chatgptMcp(email, message, this.env));
+  }
+
+  async dashboard(email, options) {
+    return rpcResult(await dashboardForIdentity(email, options, this.env));
   }
 
   async uiStatus(email) {

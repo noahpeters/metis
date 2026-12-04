@@ -3,6 +3,7 @@ import { createServer } from "node:http";
 import { mkdir, readFile } from "node:fs/promises";
 import { extname, join } from "node:path";
 import { chromium } from "playwright";
+import {dashboardSeries} from '../src/dashboard.mjs';
 import uiWorker from "../src/ui/worker.mjs";
 
 const root = new URL("..", import.meta.url).pathname;
@@ -29,6 +30,11 @@ const env = {
     },
   },
   CONTROL_PLANE: {
+    async dashboard(email,options){
+      const now=Date.now()/1000;
+      const attempts=[{id:attemptId,task_id:taskId,created_at:now-120,repository:'metis',ordinal:1}];
+      return {status:200,body:JSON.stringify({...dashboardSeries({attempts,events:[{task_id:attemptId,state:'completed',created_at:now-60,sequence:1}],now,days:Number(options.days),repository:options.repository??null}),lifecycle:{published:0,deployed:0}})};
+    },
     async nativeTasks(email,method,path){return {status:200,body:JSON.stringify(path.endsWith('/notes')?{notes:[],next:null}:path==='/api/tasks/board'?{cards:[
       {id:taskId,number:123,title:'Review board layout',lane:'ready',state:'retry_wait',last_credential_wait:{phase:'credential_reauthorization_required',waitMs:30000},retry_at:Math.floor(Date.now()/1000)+60,repositoryBinding:'metis'},
       {id:attemptId,number:124,title:'Verify the runner receipt',lane:'in_progress',state:'running',waiting_reason:'receipt_retry',credential_observation:checkoutObservation(),repositoryBinding:'metis-sandbox'},
@@ -107,6 +113,19 @@ try {
   await page.setViewportSize({width:390,height:844});
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
   await page.screenshot({path:join(root,'output/playwright/metis-live-task-mobile.png'),fullPage:true});
+  await page.goto(`http://127.0.0.1:${address.port}/dashboard`,{waitUntil:'domcontentloaded'});
+  await page.getByRole('heading',{name:'Execution dashboard',exact:true}).waitFor();
+  await page.getByRole('table').waitFor();
+  assert.equal(await page.getByRole('img').count(),6);
+  assert.equal(await page.getByRole('row').count(),31);
+  await page.getByLabel('Range',{exact:true}).selectOption('7');
+  await page.waitForFunction(()=>document.querySelectorAll('tbody tr').length===7);
+  await page.getByLabel('Repository',{exact:true}).selectOption('metis');
+  await page.getByRole('table').waitFor();
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
+  await page.screenshot({path:join(root,'output/playwright/metis-dashboard-mobile.png'),fullPage:true});
+  await page.setViewportSize({width:1440,height:1000});
+  await page.screenshot({path:join(root,'output/playwright/metis-dashboard.png'),fullPage:true});
   assert.equal(failures.length,0,failures.join('\n'));
   console.log(`Rendered UI verified: ${screenshot}, ${mobileScreenshot}`);
 } finally {
