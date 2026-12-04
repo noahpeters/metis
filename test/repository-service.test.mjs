@@ -358,18 +358,31 @@ test('Artifacts registrations keep the protected source and require broker enrol
 });
 
 
-test('npm registry access is selected by the approved repository and binding, outside task data',async t=>{
- const f=fixture(t),source={adapter:'github',repository:'noahpeters/metis',ref:'main'};
- const enrolled={...f.config,source,remote:'https://github.com/noahpeters/metis.git'};
+test('only the FTOPS implementation binding receives its local migration baseline',async t=>{
+ const f=fixture(t),source={adapter:'github',repository:'noahpeters/ftops',ref:'main'};
+ const config={...f.config,source,remote:'https://github.com/noahpeters/ftops.git'};
+ const task={...claims,localBaseline:true};
+ f.env.REPOSITORY_PROVIDERS_JSON=JSON.stringify({ftops:config,alias:config});
+ assert.equal((await prepareRepositoryExecution(f.env,'ftops',task)).localBaseline,true);
+ assert.equal((await prepareRepositoryExecution(f.env,'alias',task)).localBaseline,undefined);
+ f.env.REPOSITORY_PROVIDERS_JSON=JSON.stringify({ftops:f.config});
+ assert.equal((await prepareRepositoryExecution(f.env,'ftops',task)).localBaseline,undefined);
+ f.env.REPOSITORY_PROVIDERS_JSON=JSON.stringify({ftops:{...config,readOnlyDiagnostic:true}});
+ assert.equal((await prepareRepositoryExecution(f.env,'ftops',{...task,readOnlyDiagnostic:true})).localBaseline,undefined);
+});
+
+for(const [binding,repository] of [['ftops','noahpeters/ftops'],['credential-broker','from-trees/credential-broker'],['metis','noahpeters/metis']])test(binding+' npm registry access is selected by the approved repository and binding, outside task data',async t=>{
+ const f=fixture(t),source={adapter:'github',repository,ref:'main'};
+ const enrolled={...f.config,source,remote:'https://github.com/'+repository+'.git'};
  const task={...claims,packageRegistry:'npm'};
- f.env.REPOSITORY_PROVIDERS_JSON=JSON.stringify({metis:enrolled,example:f.config,alias:enrolled});
- assert.equal((await prepareRepositoryExecution(f.env,'metis',task)).packageRegistry,'npm');
+ f.env.REPOSITORY_PROVIDERS_JSON=JSON.stringify({[binding]:enrolled,example:f.config,alias:enrolled});
+ assert.equal((await prepareRepositoryExecution(f.env,binding,task)).packageRegistry,'npm');
  assert.equal((await prepareRepositoryExecution(f.env,'example',task)).packageRegistry,undefined);
  assert.equal((await prepareRepositoryExecution(f.env,'alias',task)).packageRegistry,undefined);
- f.env.REPOSITORY_PROVIDERS_JSON=JSON.stringify({metis:f.config});
- assert.equal((await prepareRepositoryExecution(f.env,'metis',task)).packageRegistry,undefined);
- f.env.REPOSITORY_PROVIDERS_JSON=JSON.stringify({metis:{...enrolled,readOnlyDiagnostic:true}});
- const diagnostic=await prepareRepositoryExecution(f.env,'metis',{...task,readOnlyDiagnostic:true});
+ f.env.REPOSITORY_PROVIDERS_JSON=JSON.stringify({[binding]:f.config});
+ assert.equal((await prepareRepositoryExecution(f.env,binding,task)).packageRegistry,undefined);
+ f.env.REPOSITORY_PROVIDERS_JSON=JSON.stringify({[binding]:{...enrolled,readOnlyDiagnostic:true}});
+ const diagnostic=await prepareRepositoryExecution(f.env,binding,{...task,readOnlyDiagnostic:true});
  assert.equal(diagnostic.packageRegistry,undefined);
 });
 
