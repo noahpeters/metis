@@ -123,18 +123,29 @@ export async function scheduleEvidenceRecovery(env){
   // Reconcile after the execution receipt commits, including after restarts.
   // Legacy GitHub false positives need an operator to choose publication or
   // reconciliation with a review already opened outside the publisher.
-  await env.DB.prepare(`INSERT OR IGNORE INTO repository_publication_jobs(id,attempt_id,mode)
-    SELECT lower(hex(randomblob(4))||'-'||hex(randomblob(2))||'-4'||substr(hex(randomblob(2)),2)||'-8'||substr(hex(randomblob(2)),2)||'-'||hex(randomblob(6))),s.id,'publish'
+  const storeOutage=`json_extract(s.result_json,'$.repository.publication.state')='blocked'
+    AND json_extract(s.result_json,'$.repository.publication.reason')='repository_store_unavailable'`;
+  await env.DB.prepare(`INSERT OR IGNORE INTO repository_publication_jobs(id,attempt_id,mode,retry_at)
+    SELECT lower(hex(randomblob(4))||'-'||hex(randomblob(2))||'-4'||substr(hex(randomblob(2)),2)||'-8'||substr(hex(randomblob(2)),2)||'-'||hex(randomblob(6))),s.id,'publish',
+      CASE WHEN ${storeOutage} THEN unixepoch()+? END
     FROM native_tasks t JOIN standalone_tasks s ON s.id=${latestAttemptSQL}
     LEFT JOIN repository_records r ON r.key='execution:'||s.id
     WHERE t.archived_at IS NULL AND s.state='completed' AND json_extract(s.result_json,'$.containerStopped')=1
       AND (json_extract(s.result_json,'$.repository.publication.state')='recovering'
+        OR (${storeOutage}
+          AND json_extract(r.value,'$.state')='completed'
+          AND json_extract(r.value,'$.intent.operation')='create'
+          AND json_extract(r.value,'$.intent.snapshot.source.adapter')='github'
+          AND json_extract(r.value,'$.intent.attemptId')=s.id AND json_extract(r.value,'$.intent.taskId')=t.id
+          AND json_extract(r.value,'$.intent.snapshot.revision')=json_extract(s.result_json,'$.repository.publication.detail.evidence.baseRevision')
+          AND json_extract(r.value,'$.intent.changeSetDigest')=json_extract(s.result_json,'$.repository.publication.detail.evidence.changeSetDigest')
+          AND NOT EXISTS (SELECT 1 FROM repository_publication_jobs past WHERE past.attempt_id=s.id AND past.mode='publish'))
         OR (json_extract(s.result_json,'$.repository.publication.state')='blocked'
           AND json_extract(s.result_json,'$.repository.publication.reason')=?
           AND json_extract(s.result_json,'$.repository.publication.detail') IS NULL
           AND json_extract(r.value,'$.intent.snapshot.source.adapter')='artifacts'))
       AND NOT EXISTS (SELECT 1 FROM repository_publication_jobs j WHERE j.attempt_id=s.id AND j.state IN ('queued','running'))
-    ORDER BY s.updated_at,t.rowid LIMIT 10`).bind(uiEvidenceRequired).run();
+    ORDER BY s.updated_at,t.rowid LIMIT 10`).bind(recoveryDelay(env,0),uiEvidenceRequired).run();
 }
 
 export async function flushRepositoryPublications(env){

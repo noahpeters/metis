@@ -1053,6 +1053,36 @@ test('outbox redelivery rotates through more active attempts than its batch size
   assert.equal(new Set(f.env.DISPATCH_QUEUE.sent.map(message=>message.taskId)).size,12);
 });
 
+test('a saved GitHub create retries one store interruption without restarting implementation',async t=>{
+  const f=fixture(t),id=await f.create(),run=crypto.randomUUID();
+  await f.action(id,'ready');await f.action(id,'start',{attempt_id:run});
+  const evidence={baseRevision:'a'.repeat(40),changeSetDigest:'b'.repeat(64)};
+  const publication={state:'blocked',reason:'repository_store_unavailable',detail:{evidence}};
+  const result={taskId:run,containerStopped:true,repository:{binding:'example',publication}};
+  f.sql.prepare("UPDATE standalone_tasks SET state='completed',result_json=? WHERE id=?").run(JSON.stringify(result),run);
+  const intent={taskId:id,attemptId:run,operation:'create',snapshot:{source:{adapter:'github'},revision:evidence.baseRevision},changeSetDigest:evidence.changeSetDigest};
+  const save=f.sql.prepare('INSERT OR REPLACE INTO repository_records(key,value) VALUES (?,?)');
+  const jobs=()=>f.sql.prepare('SELECT * FROM repository_publication_jobs WHERE attempt_id=?').all(run);
+  for(const invalid of [{operation:'update'},{taskId:'other'},{changeSetDigest:'other'},{snapshot:{source:{adapter:'artifacts'},revision:evidence.baseRevision}}]){
+    save.run('execution:'+run,JSON.stringify({state:'completed',intent:{...intent,...invalid}}));
+    await flushRepositoryPublications(f.env);assert.equal(jobs().length,0);
+  }
+  save.run('execution:'+run,JSON.stringify({state:'completed',intent}));
+  await flushRepositoryPublications(f.env);await flushRepositoryPublications(f.env);
+  assert.equal(jobs().length,1);const [job]=jobs();
+  assert.ok(job.retry_at>Math.floor(Date.now()/1000));assert.equal(job.sent_at,null);
+  f.sql.prepare('UPDATE repository_publication_jobs SET retry_at=unixepoch()-1 WHERE id=?').run(job.id);
+  let calls=0;
+  f.env.CODEX_RUNTIME.execute=async task=>{
+    calls++;assert.equal(task.executionId,run);assert.equal(task.repositoryOperation,'publish');
+    return {state:'completed',result};
+  };
+  await flushRepositoryPublications(f.env);await executeRepositoryPublication(f.env,job.id);
+  await flushRepositoryPublications(f.env);assert.equal(jobs().length,1);
+  assert.equal(jobs()[0].state,'completed');assert.equal(calls,1);
+  assert.equal((await f.get(id)).attempts.length,1);
+});
+
 test('publication receipt outages recover running jobs after restart with durable backoff and bounded escalation',async t=>{
   const f=fixture(t),id=await f.create();await f.action(id,'ready');
   const run=crypto.randomUUID(),job=crypto.randomUUID();await f.action(id,'start',{attempt_id:run});
