@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
 import {repositoryExecutionTimeoutMs,repositoryRequestTimeoutMs,repositorySleepAfter,repositoryLeaseSeconds,repositoryCapabilitySeconds} from '../runtime/repositories/deadline.mjs';
 
 test('binding deadlines preserve defaults, accept a ten-minute opt-in and stay within lease/capability lifetimes',()=>{
@@ -14,6 +15,16 @@ test('binding deadlines preserve defaults, accept a ten-minute opt-in and stay w
   assert.equal(repositorySleepAfter({executionTimeoutMs:90000},true),'15m');
 });
 
+
+test('deployments protect active containers through their request and cleanup windows', async () => {
+  const runtime = JSON.parse(await readFile('wrangler.codex.jsonc', 'utf8'));
+  const publisher = JSON.parse(await readFile('wrangler.repository.jsonc', 'utf8'));
+  const longestRequest = repositoryRequestTimeoutMs({readOnlyDiagnostic:true, executionTimeoutMs:2100000, capture:true});
+  // Allow 90 seconds for placement and readiness, then one minute for cleanup.
+  assert.ok(runtime.containers[0].rollout_active_grace_period * 1000 >= longestRequest + 150000);
+  // A publisher has its own four-minute request deadline.
+  assert.ok(publisher.containers[0].rollout_active_grace_period * 1000 >= 240000 + 150000);
+});
 
 test('private read-only diagnostic allows a thirty-minute check with overhead and durable lifetimes',()=>{
  const config={readOnlyDiagnostic:true,executionTimeoutMs:2100000};
