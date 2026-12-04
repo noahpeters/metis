@@ -1905,6 +1905,12 @@ test('recovery evidence distinguishes saved source, telemetry, unknown and fresh
   const ambiguous='Cloud runtime: execution_acceptance_ambiguous';
   update({runnerRetired:true},ambiguous);await check('unknown','unknown');
   update(retired,ambiguous);await check('resume_checkpoint','available');
+  save('execution:'+attempt,{state:'running',slice:3,previousCheckpoint:source.changeSet,snapshot:source.snapshot});
+  recovery=await check('resume_checkpoint','available');
+  assert.equal(recovery.checkpoint.executionSlice,2);
+  save('execution:'+attempt,{state:'running',slice:4,previousCheckpoint:source.changeSet,snapshot:source.snapshot});
+  await check('unknown','unknown');
+  save('execution:'+attempt,source);
   assert.equal((await f.get(id)).task.state,'blocked');
   save('checkpoint:'+attempt+':2',{executionSlice:2,status:'started',startedAtMs:100000});
   await check('unknown','unknown');
