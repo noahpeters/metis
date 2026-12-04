@@ -150,7 +150,18 @@ export class GitRepository {
       const commit=(await this.run(['-C',root,'commit-tree',tree,'-p',intent.snapshot.revision],{input:message,env:{GIT_AUTHOR_NAME:'Metis',GIT_AUTHOR_EMAIL:'metis@example.invalid',GIT_COMMITTER_NAME:'Metis',GIT_COMMITTER_EMAIL:'metis@example.invalid',GIT_AUTHOR_DATE:'2000-01-01T00:00:00Z',GIT_COMMITTER_DATE:'2000-01-01T00:00:00Z'}})).toString().trim();
       const current=await this.branchHead(branch);if(current===commit)return commit;
       check(current===(expected??null),'review_head_moved');
-      check(await this.head()===intent.snapshot.revision,'stale_target_base');
+      const target=await this.head();
+      if(target!==intent.snapshot.revision){
+        check(this.source.adapter==='github' && intent.operation==='create' && !expected,'stale_target_base');
+        // Keep the verified commit unchanged. Prove compatibility in this
+        // isolated Git object store without checking out or running target code.
+        await this.run(['-C',root,'fetch','--depth=256','--no-tags','--no-recurse-submodules',this.remote,target],{auth:true});
+        try{
+          await this.run(['-C',root,'merge-base','--is-ancestor',intent.snapshot.revision,target]);
+          await this.run(['-C',root,'merge-tree','--write-tree',target,commit]);
+        }catch{throw new AdapterError('stale_target_base');}
+        check(await this.head()===target,'stale_target_base');
+      }
       await this.run(['-C',root,'push','--porcelain',`--force-with-lease=refs/heads/${branch}:${expected??''}`,this.remote,`${commit}:refs/heads/${branch}`],{auth:true});return commit;
     });
   }

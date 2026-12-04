@@ -521,3 +521,7 @@ publisher's capability authorizes reads and submission for the task's
 deterministic change branch, and Cabinitron records `service:metis` as the
 author. Human review and landing use the normal native controls. UI changes
 continue to require the configured before/after capture and media transport.
+
+### GitHub target changes during initial publication
+
+For a new GitHub pull request, the publisher can keep the original tested commit if the target advances during execution. It verifies that the pinned base is an ancestor of the new target and computes a clean Git merge in its temporary object store. GitHub receives the original review commit and runs the repository's normal PR checks. The publisher checks the target again before pushing the review branch. If ancestry cannot be proven within the bounded fetch or there is a conflict, publication retains the package for recovery. Updates to existing reviews and native Artifacts publication still require their pinned base.
