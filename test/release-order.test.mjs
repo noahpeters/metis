@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {checkReleaseOrder} from '../scripts/check-release-order.mjs';
+import {checkReleaseOrder,readReleaseEvidence} from '../scripts/check-release-order.mjs';
 
 const time = minute => new Date(Date.UTC(2026,11,4,8,minute)).toISOString();
 const run = (id,sha,minute) => ({id,head_sha:sha,updated_at:time(minute),status:'completed'});
@@ -48,4 +48,14 @@ test('parallel checks authorize one exact successful main push including rerun j
   requireSuccessfulJobs([...jobs,{...jobs[0],id:0,conclusion:'failure'}]);
   assert.throws(()=>requireSuccessfulJobs([jobs[0]]),/terraform-plan/);
   assert.throws(()=>requireSuccessfulJobs([...jobs,{...jobs[0],id:3,conclusion:'skipped'}]),/verify/);
+});
+
+test('release evidence retries transient gateway errors and discards partial pages',()=>{
+  const error=Object.assign(new Error('gateway'),{stderr:Buffer.from('gh: Server Error (HTTP 502)'),stdout:'partial'});
+  const waits=[];
+  let calls=0;
+  assert.equal(readReleaseEvidence(()=>{if(++calls<3)throw error;return 'complete';},s=>waits.push(s)),'complete');
+  assert.deepEqual(waits,[1,2]);
+  assert.throws(()=>readReleaseEvidence(()=>{throw error;},()=>{}),/HTTP 502/);
+  assert.throws(()=>readReleaseEvidence(()=>{throw Object.assign(new Error(),{stderr:'HTTP 403'});},()=>assert.fail()),/HTTP 403/);
 });
