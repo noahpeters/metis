@@ -1,3 +1,5 @@
+import {JsonApi} from '../runtime/repositories/http.mjs';
+import {observeGithubReview} from '../runtime/repositories/github-observation.mjs';
 import {githubHeaders, repositoryInstallation, githubTrackingOptions, discoveryPermissions, missingPublishingPermissions, writePermissions, githubAppCredentials, publicGithubTrackingOptions} from './github-installation.mjs';
 import {bindingPattern,loadRegistration,listRegistrations,parseRegistration,parseRepositoryDiscovery} from './repository-registration.mjs';
 import {cabinitronRepository,cabinitronReviewOrigin,cabinitronReviewPurpose,cabinitronReviewRequest} from '../runtime/repositories/cabinitron-review.mjs';
@@ -314,6 +316,24 @@ export async function repositoryServiceFetch(request,env,{fetchImpl=fetch,publis
     if(['publish','update','reconcile'].includes(body.operation))await requireGrantedContent(env,objectScope(claims),body.intent);
     const value=await publish({claims,operation:body.operation,intent:body.intent,publication:body.publication});if(value.ok)await grantReturnedContent(env,objectScope(claims),value.value);return json(value);
   }catch{return json({error:'repository_service_rejected'},403);}
+}
+
+// Verify the publisher receipt against the enrolled repository directly. A
+// delivery outage in the execution container cannot prevent this read.
+export async function observeRecordedGithubReview(env,binding,{taskId,publication,repositoryAuthority},fetchImpl=fetch){
+  const config=repositoryBinding(env,binding);
+  requireAuthority(repositoryAuthority,config);
+  requireValue(publication?.taskId===taskId&&publication.changeId===taskId&&config.source.adapter==='github'&&
+    publication.adapter==='github'&&publication.repository===config.source.repository&&publication.targetRef===config.source.ref);
+  const auth=await providerObservationAuthorization(env,config,fetchImpl);
+  try{
+    const api=new JsonApi({origin:'https://api.github.com',headers:async()=>githubHeaders('Bearer '+auth.token),fetchImpl});
+    return await observeGithubReview(api,publication,{repository:config.source.repository,requiredChecks:config.requiredChecks,
+      requiredDeploymentWorkflows:config.requiredDeploymentWorkflows,verifyTarget:true});
+  }finally{
+    if(githubAppFor(env,config))await fetchImpl('https://api.github.com/installation/token',{method:'DELETE',redirect:'manual',
+      headers:githubHeaders('Bearer '+auth.token),signal:AbortSignal.timeout(5000)}).catch(()=>{});
+  }
 }
 
 // Read-only provider probe; no execution runner or subscription credential is needed.

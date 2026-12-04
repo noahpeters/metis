@@ -3,7 +3,7 @@ import {reviewBranchFor} from '../../src/repository-adapters/branch.mjs';
 import {cabinitronReviewPurpose} from '../repositories/cabinitron-review.mjs';
 import {WorkerEntrypoint} from 'cloudflare:workers';
 import {Container} from '@cloudflare/containers';
-import {repositoryReworkStatus,repositoryServiceFetch,repositoryBinding,prepareRepositoryExecution,providerAuthorization,providerObservationAuthorization,repositoryCapabilities,issueRepositoryCapability,repositoryCatalog,validateRepositoryRegistration,discoverRepositoryTrackingOptions,repositoryRegistrationEnv,matchesAuthority} from '../../src/repository-service.mjs';
+import {observeRecordedGithubReview,repositoryReworkStatus,repositoryServiceFetch,repositoryBinding,prepareRepositoryExecution,providerAuthorization,providerObservationAuthorization,repositoryCapabilities,issueRepositoryCapability,repositoryCatalog,validateRepositoryRegistration,discoverRepositoryTrackingOptions,repositoryRegistrationEnv,matchesAuthority} from '../../src/repository-service.mjs';
 import {startArtifactsDelivery} from '../cloud/artifacts-delivery.mjs';
 import {stopContainerAndConfirm} from '../cloud/container-task.mjs';
 export class RepositoryPublisher extends Container {
@@ -60,6 +60,7 @@ export default class RepositoryService extends WorkerEntrypoint {
     try{return await repositoryServiceFetch(request,await repositoryRegistrationEnv(this.env,binding));}
     catch{return new Response(null,{status:503});}
   }
+  async observeRecordedGithubReview(binding,input){return observeRecordedGithubReview(await repositoryRegistrationEnv(this.env,binding),binding,input);}
   async reworkStatus(binding,input){return repositoryReworkStatus(await repositoryRegistrationEnv(this.env,binding),binding,input);}
   async capabilities(binding){
     const available=repositoryCapabilities(await repositoryRegistrationEnv(this.env,binding),binding);
