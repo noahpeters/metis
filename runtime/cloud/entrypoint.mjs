@@ -1,3 +1,4 @@
+import {timedCredentialWait} from './credential-timing.mjs';
 import {WorkerEntrypoint} from 'cloudflare:workers';
 import {Container} from '@cloudflare/containers';
 import {executeOnce, retireStoppedRunner, runnerRetirement} from './execution-ledger.mjs';
@@ -77,14 +78,12 @@ export class CodexContainer extends Container {
       }:undefined;
       if(task.executionId)return this.#runContainer(task,'',repositoryConfig,{artifacts});
       const requestId=await credentialRequestId(task);
-      let grant;
-      // Replay an interrupted grant reply with the original request identity.
-      for(let transportAttempt=0;transportAttempt<3;transportAttempt++){
-        try {grant=await broker.waitForCredential(requestId);break;}catch{}
-      }
-      if(!grant)return {state:'blocked',reason:'credential_broker_unavailable',result:{containerStopped:true}};
-      if(grant.kind!=='granted')return {state:'blocked',reason:grant.kind==='validation_failed'?'credential_validation_failed':'credential_reauthorization_required',result:{containerStopped:true}};
-      return this.#runContainer(task,grant.auth,repositoryConfig,{broker,grant:{...grant,requestId},artifacts});
+      const {grant,timing}=await timedCredentialWait(broker,requestId);
+      let receipt;
+      if(!grant)receipt={state:'blocked',reason:'credential_broker_unavailable',result:{containerStopped:true}};
+      else if(grant.kind!=='granted')receipt={state:'blocked',reason:grant.kind==='validation_failed'?'credential_validation_failed':'credential_reauthorization_required',result:{containerStopped:true}};
+      else receipt=await this.#runContainer(task,grant.auth,repositoryConfig,{broker,grant:{...grant,requestId},artifacts});
+      return {...receipt,credentialWait:timing};
     },fn=>this.ctx.blockConcurrencyWhile(fn));
   }
 }

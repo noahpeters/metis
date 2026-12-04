@@ -1,10 +1,17 @@
 const repositoryRoutes=new Set(["/api/repository-registrations","/api/task-repositories","/api/repository-options"]);
-export const allowedApiRequest = (method, pathname) => (method==="GET"&&repositoryRoutes.has(pathname)&&pathname!=="/api/repository-options")||(method==="POST"&&["/api/repository-registrations","/api/repository-options"].includes(pathname))|| ((method === "GET" && (/^\/api\/tasks(?:\/[0-9a-f-]+(?:\/notes)?)?$/.test(pathname) || pathname === "/api/tasks/board")) || (method === "POST" && /^\/api\/tasks(?:\/[0-9a-f-]+\/(?:move|notes|edit|dependencies|ready|cancel|start|force-run|unblock|rework|publish|observe|recover-evidence|reconcile-review|archive|restore))?$/.test(pathname))) || (method === "GET" && pathname === "/api/status");
+export const allowedApiRequest = (method, pathname) => (method === "GET" && pathname === "/api/dashboard") || (method==="GET"&&repositoryRoutes.has(pathname)&&pathname!=="/api/repository-options")||(method==="POST"&&["/api/repository-registrations","/api/repository-options"].includes(pathname))|| ((method === "GET" && (/^\/api\/tasks(?:\/[0-9a-f-]+(?:\/notes)?)?$/.test(pathname) || pathname === "/api/tasks/board")) || (method === "POST" && /^\/api\/tasks(?:\/[0-9a-f-]+\/(?:move|notes|edit|dependencies|ready|cancel|start|force-run|unblock|rework|publish|observe|recover-evidence|reconcile-review|archive|restore))?$/.test(pathname))) || (method === "GET" && pathname === "/api/status");
 
 export async function proxyApi(request, env, identity) {
   const url = new URL(request.url);
   if (!allowedApiRequest(request.method, url.pathname)) return response({ error: { code: "not_found", message: "API route is not allowed" } }, 404);
   let upstream;
+  if(url.pathname==='/api/dashboard'){
+    if([...url.searchParams.keys()].some(k=>!['days','repository'].includes(k))||['days','repository'].some(k=>url.searchParams.getAll(k).length>1))return response({error:{message:'Invalid dashboard filters'}},400);
+    try{
+      upstream=await env.CONTROL_PLANE.dashboard(identity.email,Object.fromEntries(url.searchParams));
+      return new Response(upstream.body,{status:upstream.status,headers:{'content-type':'application/json','cache-control':'no-store'}});
+    }catch{return response({error:{message:'Dashboard is temporarily unavailable'}},503);}
+  }
   if(repositoryRoutes.has(url.pathname)){
     let body=null;
     if(request.method==="POST"){

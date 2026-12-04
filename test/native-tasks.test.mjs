@@ -1624,3 +1624,14 @@ test('notes survive database reopen and independent concurrent writers preserve 
   assert.equal(new Set(rows.map(n=>n.sequence)).size,82);
   assert.equal(rows.filter(n=>n.request_id==='shared-request').length,1);
 });
+
+test('credential wait receipt telemetry is retained once without credential contents',async t=>{
+  const f=fixture(t),id=await f.create();await f.action(id,'ready');
+  const run=crypto.randomUUID();await f.action(id,'start',{attempt_id:run});
+  const original=f.env.CODEX_RUNTIME.execute;
+  f.env.CODEX_RUNTIME.execute=async task=>({...await original(task),credentialWait:{startedAtMs:1000,endedAtMs:9000,auth:'must-not-persist'}});
+  await executeNativeAttempt(f.env,run);
+  await executeNativeAttempt(f.env,run);
+  const rows=f.sql.prepare("SELECT evidence_json FROM native_task_history WHERE kind='credential_wait' AND attempt_id=?").all(run);
+  assert.equal(rows.length,1);assert.deepEqual(JSON.parse(rows[0].evidence_json),{slice:0,startedAtMs:1000,endedAtMs:9000});
+});

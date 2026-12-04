@@ -63,3 +63,10 @@ test("UI serves the shared bundle and stylesheet from the asset binding", async 
   for (const path of paths) assert.equal((await uiWorker.fetch(new Request(`https://ui${path}`), env)).status, 200);
   assert.deepEqual(seen, paths);
 });
+
+test('dashboard has an authenticated native workspace route',async()=>{
+  const env={ENVIRONMENT:'local',LOCAL_AUTH_ENABLED:'true',LOCAL_AUTH_EMAIL:'admin@from-trees.com'};
+  const response=await uiWorker.fetch(new Request('https://ui/dashboard'),env);
+  assert.equal(response.status,200);assert.match(await response.text(),/data-page="dashboard"/);
+  assert.equal((await uiWorker.fetch(new Request('https://ui/dashboard'),{})).status,401);
+});
