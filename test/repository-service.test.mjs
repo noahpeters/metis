@@ -238,6 +238,8 @@ test('registration enforces administrators, provider enrollment, concurrent edit
  assert.equal((await prepareRepositoryExecution(effective,'example',claims)).source.ref,'main');
  const execution=await prepareRepositoryExecution(effective,'example',{...claims,repositoryAuthority:authority});
  assert.equal(execution.executionTimeoutMs,90000);
+ const signed=await verifyRepositoryCapability(effective,execution.broker.token);
+ assert.equal(execution.capabilityExpiresAtMs,signed.expires*1000);
  assert.equal((await call(admin,'POST',{...settings,version:1,credentialBinding:'github-app'})).status,409);
  assert.equal((await call(admin,'POST',{...settings,version:1,ref:'release'})).status,200);
  const updated=await repositoryRegistrationEnv(env,'example');

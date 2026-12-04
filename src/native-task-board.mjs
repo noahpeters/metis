@@ -1,3 +1,4 @@
+import {safeCredentialWait,observeCredentials} from './credential-observation.mjs';
 import {uiEvidenceRequired} from './repository-adapters/ui-evidence.mjs';
 export const latestAttemptSQL = `(SELECT a.id FROM native_task_attempts a WHERE a.task_id=t.id ORDER BY a.created_at DESC,a.rowid DESC LIMIT 1)`;
 export const repositoryBindingSQL = "NULLIF(CASE WHEN json_type(t.data_json,'$.repositoryBinding')='text' THEN json_extract(t.data_json,'$.repositoryBinding') END,'')";
@@ -90,9 +91,10 @@ const laneSQL = `CASE
 
 END`;
 
-export async function taskBoard(db, limit) {
+export async function taskBoard(db, limit, env={}) {
   const { results } = await db.prepare(`WITH cards AS (
-    SELECT t.id,t.number,t.title,t.version,${pendingReworkSQL} AS queued_rework,${taskStateSQL} AS state,${eligibilitySQL} AS waiting_reason,
+    SELECT t.id,t.number,t.title,t.version,${pendingReworkSQL} AS queued_rework,s.id AS attempt_id,(SELECT retry_at FROM native_task_attempts WHERE id=s.id) AS retry_at,
+      json_extract(s.result_json,'$.credentialWait') AS credential_wait_json,${taskStateSQL} AS state,${eligibilitySQL} AS waiting_reason,
       COALESCE(t.scheduling_blocker_json,CASE WHEN (${taskStateSQL}) IN ('blocked','failed') THEN json_object('reason',s.error,'attempt_id',s.id,'required_intervention','Resolve the condition, then Unblock; runner retirement is required before dispatch.') END) AS blocker_json,${repositoryBindingSQL} AS repositoryBinding,${laneSQL} AS lane,
       CASE WHEN ${publication('state')} IS NOT NULL THEN
         json_object('state',${publication('state')},'reason',${publication('reason')},
@@ -101,13 +103,13 @@ export async function taskBoard(db, limit) {
     FROM native_tasks t LEFT JOIN standalone_tasks s ON s.id=${latestAttemptSQL}
     WHERE t.archived_at IS NULL
   ), ranked AS (
-    SELECT id,number,title,version,queued_rework,state,waiting_reason,blocker_json,repositoryBinding,publication_json,lane,
+    SELECT id,number,title,version,queued_rework,attempt_id,retry_at,credential_wait_json,state,waiting_reason,blocker_json,repositoryBinding,publication_json,lane,
       COUNT(*) OVER (PARTITION BY lane) AS lane_total,
       ROW_NUMBER() OVER (PARTITION BY lane ORDER BY updated_at DESC,ordinal DESC) AS position
     FROM cards WHERE lane IS NOT NULL
   )
-  SELECT id,number,title,version,queued_rework,state,waiting_reason,blocker_json,repositoryBinding,publication_json,lane,lane_total FROM ranked WHERE position<=? ORDER BY lane,position`).bind(limit).all();
-  return { counts:Object.fromEntries(['ready','in_progress','attention','completed'].map(lane=>[lane,results.find(row=>row.lane===lane)?.lane_total??0])), cards: results.map(({blocker_json,publication_json,lane_total,...card})=>{
+  SELECT id,number,title,version,queued_rework,attempt_id,retry_at,credential_wait_json,state,waiting_reason,blocker_json,repositoryBinding,publication_json,lane,lane_total FROM ranked WHERE position<=? ORDER BY lane,position`).bind(limit).all();
+  return { counts:Object.fromEntries(['ready','in_progress','attention','completed'].map(lane=>[lane,results.find(row=>row.lane===lane)?.lane_total??0])), cards: await Promise.all(results.map(async ({blocker_json,publication_json,credential_wait_json,lane_total,...card})=>{
     const publication=publication_json?JSON.parse(publication_json):null;
     if(publication){
       const {legacyEvidence,observation}=publication;
@@ -117,8 +119,9 @@ export async function taskBoard(db, limit) {
         publication.detail=legacyUiEvidenceDetail(publication.attemptId,legacyEvidence);
       if(!publication.detail)publication.detail=reviewAttentionDetail(observation,publication.attemptId);
     }
-    return {...card,blocker:blocker_json?JSON.parse(blocker_json):null,publication};
-  }) };
+    let lastWait=null;try{lastWait=safeCredentialWait(JSON.parse(credential_wait_json));}catch{}
+    return {...card,last_credential_wait:lastWait,credential_observation:card.state==='running'?await observeCredentials(env,{id:card.attempt_id,state:card.state}):null,blocker:blocker_json?JSON.parse(blocker_json):null,publication};
+  })) };
 }
 
 export async function scheduleBoardObservations(env) {

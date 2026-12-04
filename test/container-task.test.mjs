@@ -124,6 +124,34 @@ test('cloud delivery preserves note grants and safely retries pre-launch note-se
   assert.equal(transientReceipt(receipt),true);
   assert.doesNotMatch(JSON.stringify(receipt),/private-note-grant|original/);
 });
+test('only the stopped supervisor records expiry for a missing final credential',async()=>{
+  const expiresAt=Date.now()+2700000, capabilityExpiresAtMs=expiresAt+10000;
+  for(const [stop,lease,capability,closure,eligible] of [
+    [true,expiresAt,capabilityExpiresAtMs,null,true],
+    [true,expiresAt,capabilityExpiresAtMs,'closed',true],
+    [true,expiresAt,capabilityExpiresAtMs,'pending',false],
+    [false,expiresAt,capabilityExpiresAtMs,null,false],
+    [true,undefined,capabilityExpiresAtMs,null,false],
+    [true,expiresAt,undefined,null,false],
+  ]){
+    const runner=controller({
+      fetchRunning:async()=>{throw Error('container_process_exited');},
+      getState:async()=>{if(!stop)throw Error('state unavailable');return {status:'stopped'};},
+    });
+    const receipt=await executeContainerTask(runner,{...task,executionSlice:0},'synthetic',{capabilityExpiresAtMs:capability},{
+      grant:{slot:1,leaseId:'private-lease',expiresAt:lease},
+      broker:{returnStatus:async()=>'unknown',checkin:async()=>assert.fail('no final credential')},
+      artifacts:closure?{request:{taskId:'t'},broker:{close:async()=>({kind:closure})}}:undefined,
+    });
+    assert.equal(receipt.reason,'container_process_exited');
+    assert.equal(receipt.result.credentialCheckin,'unconfirmed');
+    assert.deepEqual(receipt.result.credentialRecovery,eligible?{
+      leaseExpiresAtMs:expiresAt,capabilityExpiresAtMs,artifactsGrant:closure??'none',
+    }:undefined);
+    assert.doesNotMatch(JSON.stringify(receipt),/private-lease|synthetic/);
+  }
+});
+
 test('a rejected launch returns the original credential only after the runner fences it',async()=>{
   const requests=[];
   const checkins=[];

@@ -58,7 +58,9 @@ function summarizeAttempt(row) {
   return {
     id: row.id, state: row.state, queuedAt: row.queued_at, startedAt: row.execution_started_at,
     retryAt: row.retry_at, receiptRetryAt: row.rpc_retry_at, retryCount: row.retry_count,
-    recovery: row.recovery, threadId: row.thread_id, url: metisOrigin + row.url, error: row.error,
+    recovery: row.recovery,
+    credentialObservation: row.credential_observation, credentialWait: row.result?.credentialWait,
+    threadId: row.thread_id, url: metisOrigin + row.url, error: row.error,
     publication: publication && {
       state: publication.state, reason: publication.reason, retryable: publication.retryable, detail: publication.detail,
       reviewUrl: publication.receipt?.review?.url, reviewState: observation?.review?.state,
@@ -114,7 +116,7 @@ define('get_execution_attempt', 'Read one attempt’s latest progress, blockers,
     return Response.json({
       ...summarizeAttempt(row), containerStopped: row.result?.containerStopped, runnerRetired: row.result?.runnerRetired,
       containerStopForced: row.result?.containerStopForced, credentialCheckin: row.result?.credentialCheckin,
-      artifactsCredentialRevocation: row.result?.artifactsCredentialRevocation, credentialWait: row.result?.credentialWait,
+      artifactsCredentialRevocation: row.result?.artifactsCredentialRevocation, credentialWait: row.result?.credentialWait, credentialObservation: row.credential_observation,
       executionRecord: row.execution_record, checkpoint: row.checkpoint, containerPoll: row.result?.containerPoll,
       blockers: row.result?.blockers, observedAt: row.observed_progress?.updated_at,
       progress: progress && { elapsedMs: progress.elapsedMs, lastEvent: progress.lastEvent, commandCount: progress.commands?.length },
