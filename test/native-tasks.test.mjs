@@ -905,6 +905,42 @@ test('publication receipt outages recover running jobs after restart with durabl
   assert.equal((await f.action(id,'observe',{attempt_id:run,publication_id:crypto.randomUUID()})).status,202);
 });
 
+test('lost publication acknowledgement reads the recorded GitHub review without republishing',async t=>{
+  const f=fixture(t),id=await f.create();
+  await f.action(id,'ready');
+  const run=crypto.randomUUID(),job=crypto.randomUUID();
+  await f.action(id,'start',{attempt_id:run});
+  const result={taskId:run,containerStopped:true,repository:{binding:'example',publication:{state:'blocked',retryable:true}}};
+  f.sql.prepare("UPDATE standalone_tasks SET state='completed',result_json=? WHERE id=?").run(JSON.stringify(result),run);
+  await f.action(id,'publish',{attempt_id:run,publication_id:job});
+  f.env.CODEX_RUNTIME.execute=async()=>{throw Error('lost reply');};
+  await executeRepositoryPublication(f.env,job);
+  const idempotencyKey='metis-review-'+'a'.repeat(64),changeSetDigest='b'.repeat(64);
+  const snapshot={revision:'base',source:{adapter:'github',repository:'example/project',ref:'main'}};
+  const intent={taskId:id,changeId:id,attemptId:run,operation:'create',idempotencyKey,changeSetDigest,snapshot};
+  const receipt={version:1,taskId:id,changeId:id,attemptId:run,operation:'create',parentIdempotencyKey:null,
+    idempotencyKey,changeSetDigest,adapter:'github',repository:'example/project',targetRef:'main',baseRevision:'base',
+    review:{id:'173',url:'https://github.com/example/project/pull/173',revision:'submitted'}};
+  const save=f.sql.prepare('INSERT OR REPLACE INTO repository_records(key,value) VALUES (?,?)');
+  const due=()=>f.sql.prepare('UPDATE repository_publication_jobs SET retry_at=0 WHERE id=?').run(job);
+  save.run('execution:'+run,JSON.stringify({state:'completed',intent}));
+  save.run('publication:'+idempotencyKey,JSON.stringify({receipt:{...receipt,attemptId:'another-attempt'}}));
+  let calls=0;
+  f.env.CODEX_RUNTIME.execute=async task=>{
+    calls++;
+    assert.equal(task.repositoryOperation,'observe');assert.notEqual(task.taskId,job);
+    assert.equal(task.executionId,run);
+    return {state:'completed',result:{...result,repository:{binding:'example',publication:{state:'published',receipt,
+      observation:{review:{state:'open'},integration:{revision:null}}}}}};
+  };
+  due();await executeRepositoryPublication(f.env,job);assert.equal(calls,0);
+  save.run('publication:'+idempotencyKey,JSON.stringify({receipt}));
+  due();await executeRepositoryPublication(f.env,job);
+  assert.equal(calls,1);
+  assert.equal(f.sql.prepare('SELECT state FROM repository_publication_jobs WHERE id=?').get(job).state,'completed');
+  assert.deepEqual((await f.get(id)).attempts[0].result.repository.publication.receipt,receipt);
+});
+
 test('priority migration preserves former newest-first order and capture appends distinctly',t=>{
   const sql=new DatabaseSync(':memory:');t.after(()=>sql.close());
   sql.exec(readFileSync(new URL('../migrations/0023_native_tasks.sql',import.meta.url),'utf8'));
