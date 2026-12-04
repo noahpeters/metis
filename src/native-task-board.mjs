@@ -8,6 +8,7 @@ const hasReviewSQL = `json_extract(s.result_json,'$.repository.publication.state
 const observation = field => `json_extract(s.result_json,'$.repository.publication.observation.${field}')`;
 export const deployedSQL = `(${observation('review.state')}='integrated'
   AND ${observation('integration.state')}='integrated'
+  AND length(${observation('integration.revision')})>0
   AND ${observation('deployment.state')}='succeeded'
   AND ${observation('deployment.revision')}=${observation('integration.revision')})`;
 
@@ -79,6 +80,7 @@ const publicationRecoverySQL = `(${publication('state')}='recovering' OR
     (SELECT 1 FROM repository_records r WHERE r.key='execution:'||s.id AND json_extract(r.value,'$.intent.snapshot.source.adapter')='artifacts')))`;
 const laneSQL = `CASE
   WHEN (${taskStateSQL}) IN ('ready','retry_wait','queued_rework') THEN 'ready'
+  WHEN s.state='completed' AND ${hasReviewSQL} THEN 'completed'
   WHEN t.scheduling_blocker_json IS NOT NULL THEN 'attention'
   WHEN s.state IN ('queued','running') THEN 'in_progress'
   WHEN s.state IN ('blocked','failed') THEN 'attention'
@@ -86,12 +88,7 @@ const laneSQL = `CASE
     AND j.id=(SELECT latest.id FROM repository_publication_jobs latest WHERE latest.attempt_id=s.id ORDER BY latest.created_at DESC,latest.rowid DESC LIMIT 1)) THEN 'attention'
   WHEN s.state='completed' AND ${publicationRecoverySQL} THEN 'in_progress'
   WHEN s.state='completed' AND ${publication('state')}='blocked' THEN 'attention'
-  WHEN s.state='completed' AND ${hasReviewSQL} THEN
-    CASE WHEN ${deployedSQL} THEN NULL
-      WHEN ${observation('review.state')}='closed' OR ${observation('review.approval')}='changes_requested'
-        OR ${observation('checks.state')}='failed' OR ${observation('deployment.state')}='failed' THEN 'attention'
-      ELSE 'completed'
-    END
+
 END`;
 
 export async function taskBoard(db, limit, env={}) {
@@ -131,7 +128,7 @@ export async function scheduleBoardObservations(env) {
   // Reuse the publication outbox. The ten-minute cron takes the least
   // recently scheduled reviews first, independently of board views.
   const { results } = await env.DB.prepare(`SELECT s.id FROM native_tasks t JOIN standalone_tasks s ON s.id=${latestAttemptSQL}
-    WHERE s.state='completed' AND ${hasReviewSQL} AND NOT COALESCE(${deployedSQL},0)
+    WHERE t.archived_at IS NULL AND s.state='completed' AND ${hasReviewSQL} AND NOT COALESCE(${deployedSQL},0)
       AND NOT EXISTS (SELECT 1 FROM repository_publication_jobs j WHERE j.attempt_id=s.id AND
         (j.state IN ('queued','running') OR (j.state='blocked' AND j.id=(SELECT latest.id FROM repository_publication_jobs latest WHERE latest.attempt_id=s.id ORDER BY latest.created_at DESC,latest.rowid DESC LIMIT 1)) OR (j.mode='observe' AND j.created_at>unixepoch()-600)))
     ORDER BY COALESCE((SELECT MAX(j.created_at) FROM repository_publication_jobs j

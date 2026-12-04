@@ -12,10 +12,11 @@ import {proxyApi} from '../src/ui/api.mjs';
 import {executeRepositoryPublication,flushRepositoryPublications} from '../src/repository-publication.mjs';
 import {scheduleBoardObservations} from '../src/native-task-board.mjs';
 import {planNativeRpcRecovery} from '../src/native-recovery.mjs';
-function fixture(t,{beforeSchedulingMigration,databasePath,restored=false}={}){
+function fixture(t,{beforeSchedulingMigration,beforeDeploymentMigration,databasePath,restored=false}={}){
   const sql=new DatabaseSync(databasePath??':memory:');t.after(()=>{if(sql.isOpen)sql.close();});
-  if(!restored)for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_notes.sql','0034_task_archival.sql','0035_task_priority.sql','0036_queued_rework.sql']) {
+  if(!restored)for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_notes.sql','0034_task_archival.sql','0035_task_priority.sql','0036_queued_rework.sql','0038_deployment_archival.sql']) {
     if(file==='0031_native_scheduling.sql')beforeSchedulingMigration?.(sql);
+    if(file==='0038_deployment_archival.sql')beforeDeploymentMigration?.(sql);
     sql.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
   }
   const DB={prepare(query){let args=[];return {bind(...v){args=v;return this;},async first(){return sql.prepare(query).get(...args)??null;},async all(){return {results:sql.prepare(query).all(...args)};},async run(){return {meta:{changes:Number(sql.prepare(query).run(...args).changes)}};},batchResult(){return query.startsWith('SELECT') ? {results:sql.prepare(query).all(...args)} : {meta:{changes:Number(sql.prepare(query).run(...args).changes)}};}};},async batch(statements){sql.exec('BEGIN');try{const out=[];for(const s of statements)out.push(s.batchResult());sql.exec('COMMIT');return out;}catch(e){sql.exec('ROLLBACK');throw e;}}};
@@ -503,7 +504,7 @@ test('Operations tracks only active tasks and published reviews until exact depl
   const read=async()=>(await (await f.request('GET','/board')).json()).cards;
   assert.equal((await f.request('GET','/board',null,'outsider@example.com')).status,403);
   assert.deepEqual(Object.fromEntries((await read()).map(row=>[row.title,row.lane])),{
-    'Blocked':'attention','Publication blocked':'attention','Awaiting deployment':'completed','Queued':'in_progress','Ready':'ready',
+    'Already deployed':'completed','Blocked':'attention','Publication blocked':'attention','Awaiting deployment':'completed','Queued':'in_progress','Ready':'ready',
   });
   assert.deepEqual((await read()).find(row=>row.title==='Awaiting deployment').repositoryBinding,'example');
   await worker.scheduled(null,f.env);
@@ -1109,7 +1110,7 @@ test('publication receipt outages recover running jobs after restart with durabl
   f.sql.prepare('UPDATE standalone_tasks SET result_json=? WHERE id=?').run(JSON.stringify({containerStopped:true,repository:{publication:{state:'published',receipt:{review:{id:'review'}}}}}),run);
   await scheduleBoardObservations(f.env);
   assert.equal(f.sql.prepare('SELECT count(*) AS n FROM repository_publication_jobs WHERE attempt_id=?').get(run).n,2);
-  assert.equal((await (await f.request('GET','/board')).json()).cards.find(card=>card.id===id).lane,'attention');
+  assert.equal((await (await f.request('GET','/board')).json()).cards.find(card=>card.id===id).lane,'completed');
   assert.equal((await f.action(id,'observe',{attempt_id:run,publication_id:crypto.randomUUID()})).status,202);
 });
 
@@ -1285,24 +1286,25 @@ test('scheduler rejects an ordering snapshot changed during a capability probe a
   assert.equal((await f.get(a)).attempts.length,0);assert.equal((await f.get(blocked)).attempts.length,0);
 });
 
-test('restoring a higher-priority Ready task invalidates an in-flight admission snapshot',async t=>{
+test('restoring a Ready task appends it and invalidates an in-flight admission snapshot',async t=>{
   const f=fixture(t),first=await f.create('First priority'),second=await f.create('Second priority');
   await f.action(second,'edit',{title:'Second priority',instructions:'Write and execute code',data:{repositoryBinding:'probe'}});
   await f.action(first,'ready');await f.action(second,'ready');
   assert.equal((await f.action(first,'archive',{request_id:crypto.randomUUID()})).status,200);
 
   const archived=await (await nativeTasksForIdentity('tester@from-trees.com','GET','/api/tasks',null,f.env,null,{archival:'archived'})).json();
-  assert.deepEqual(archived.tasks.map(row=>[row.id,row.priority_rank]),[[first,1]]);
+  assert.deepEqual(archived.tasks.map(row=>[row.id,row.priority_rank]),[[first,0]]);
 
   f.env.CODEX_RUNTIME.repositoryCapabilities=async()=>{
     assert.equal((await f.action(first,'restore',{request_id:crypto.randomUUID()})).status,200);
+    f.env.CODEX_RUNTIME.repositoryCapabilities=async()=>({configured:true});
     return {configured:true};
   };
   await reconcileNativeTasks(f.env);
   assert.equal((await f.get(second)).attempts.length,0);
   await reconcileNativeTasks(f.env);
-  assert.equal((await f.get(first)).task.state,'queued');
-  assert.equal((await f.get(second)).attempts.length,0);
+  assert.equal((await f.get(second)).task.state,'queued');
+  assert.equal((await f.get(first)).attempts.length,0);
 });
 
 test('task numbers appear in creation, list, detail, dependency and board responses and support API/MCP search',async t=>{
@@ -1684,7 +1686,7 @@ test('a merged review with a failed exact deployment identifies the release owne
     .run(JSON.stringify({containerStopped:true,repository:{publication}}),run);
   const board=await (await f.request('GET','/board')).json();
   const card=board.cards.find(card=>card.id===id);
-  assert.equal(card.lane,'attention');
+  assert.equal(card.lane,'completed');
   assert.equal(card.publication.state,'published');
   assert.equal(card.publication.detail.evidence.integration.revision,'merge-commit');
   assert.match(card.publication.detail.requiredAction,/release owner/);
@@ -1962,6 +1964,120 @@ test('notes survive database reopen and independent concurrent writers preserve 
   assert.equal(rows.length,82);assert.equal(rows[0].body,'Retained across restart');
   assert.equal(new Set(rows.map(n=>n.sequence)).size,82);
   assert.equal(rows.filter(n=>n.request_id==='shared-request').length,1);
+});
+
+test('published implementation stays Completed through human review and merge until exact deployment archives once',async t=>{
+  const f=fixture(t),before=await f.create('Before'),id=await f.create('Implementation'),after=await f.create('After');
+  const run=crypto.randomUUID();await f.action(id,'ready');await f.action(id,'start',{attempt_id:run});
+  const receipt={review:{id:'review-1',revision:'submitted',url:'https://review.example/1'}};
+  const result={taskId:run,containerStopped:true,repository:{binding:'example',publication:{state:'recovering'}}};
+  f.sql.prepare("UPDATE standalone_tasks SET state='completed',result_json=? WHERE id=?").run(JSON.stringify(result),run);
+  assert.equal((await (await f.request('GET','/board')).json()).cards.find(c=>c.id===id).lane,'in_progress');
+  const observe=async(observation,mode='observe')=>{
+    const job=crypto.randomUUID();
+    f.sql.prepare('INSERT INTO repository_publication_jobs(id,attempt_id,mode) VALUES (?,?,?)').run(job,run,mode);
+    f.env.CODEX_RUNTIME.execute=async()=>({state:'completed',result:{...result,repository:{binding:'example',publication:{state:'published',receipt,observation}}}});
+    await executeRepositoryPublication(f.env,job);
+    await executeRepositoryPublication(f.env,job); // Queue redelivery is harmless.
+    return job;
+  };
+  const active=async()=>{
+    const detail=await f.get(id),board=await (await f.request('GET','/board')).json();
+    assert.equal(detail.task.archived,false);
+    assert.equal(board.cards.find(c=>c.id===id).lane,'completed');
+    assert.deepEqual(Object.keys(board.counts),['ready','in_progress','attention','completed']);
+  };
+  await observe({review:{state:'open',approval:'pending'},checks:{state:'pending'},integration:{state:'pending'},deployment:{state:'unknown'}},'publish');
+  await active(); // Publication, not execution completion alone, enters Completed.
+  await scheduleBoardObservations(f.env);
+  const scheduled=f.sql.prepare("SELECT id FROM repository_publication_jobs WHERE state='queued'").get();assert.ok(scheduled);
+  f.sql.prepare("UPDATE repository_publication_jobs SET state='completed' WHERE id=?").run(scheduled.id);
+  await observe({review:{state:'open',approval:'changes_requested'},checks:{state:'failed'},integration:{state:'pending'},deployment:{state:'unknown'}});
+  await active();
+  for(const deployment of [undefined,{state:'unknown'},{state:'pending',revision:'merge-sha'},{state:'failed',revision:'merge-sha'},{state:'succeeded',revision:'another-sha'}]){
+    await observe({review:{state:'integrated'},integration:{state:'integrated',revision:'merge-sha'},deployment});
+    await active(); // A human merge cannot satisfy deployment.
+  }
+  const prior=await f.get(id),orderBefore=(await (await f.request('GET')).json()).order_version;
+  const confirmed={review:{state:'integrated'},checks:{state:'succeeded'},integration:{state:'integrated',revision:'merge-sha'},deployment:{state:'succeeded',revision:'merge-sha'}};
+  await observe(confirmed);
+  const archived=await f.get(id);
+  assert.equal(archived.task.archived,true);assert.equal(archived.task.archived_by,'repository-tracking');assert.equal(archived.task.priority_rank,0);
+  assert.equal(archived.task.version,prior.task.version+1);
+  assert.equal(archived.attempts.length,prior.attempts.length);assert.deepEqual(archived.events,prior.events);
+  assert.deepEqual(archived.attempts[0].result.repository.publication.observation,confirmed);
+  const audit=archived.history.filter(h=>h.kind==='archived');assert.equal(audit.length,1);
+  assert.equal(JSON.parse(audit[0].evidence_json).publication.observation.deployment.revision,'merge-sha');
+  assert.equal((await (await f.request('GET','/board')).json()).cards.some(c=>c.id===id),false);
+  assert.deepEqual((await listArchived(f)).tasks.map(t=>t.id),[before,after]);
+  assert.equal((await (await f.request('GET')).json()).order_version,orderBefore+1);
+  await observe(confirmed);assert.equal((await f.get(id)).task.version,archived.task.version);
+  await scheduleBoardObservations(f.env);
+  assert.equal(f.sql.prepare("SELECT count(*) AS n FROM repository_publication_jobs WHERE state='queued'").get().n,0);
+  const newTail=await f.create('New tail');
+  await restore(f,id);
+  assert.deepEqual((await listArchived(f)).tasks.map(t=>t.id),[before,after,newTail,id]);
+  await observe(confirmed); // Replaying deployment does not undo an explicit restoration.
+  assert.equal((await f.get(id)).task.archived,false);
+  assert.equal((await f.get(id)).history.filter(h=>h.kind==='archived').length,1);
+});
+
+test('manual archival removes priority neighbors and restoration appends without moving active tasks',async t=>{
+  const f=fixture(t),a=await f.create('A'),b=await f.create('B'),c=await f.create('C');
+  await archive(f,b);
+  const all=await listArchived(f,'all'),inactive=all.tasks.find(row=>row.id===b);
+  assert.equal(inactive.priority_rank,0);assert.equal(inactive.previous_id,null);assert.equal(inactive.next_id,null);
+  assert.equal(all.tasks.find(row=>row.id===a).next_id,c);
+  assert.equal(all.tasks.find(row=>row.id===c).previous_id,a);
+  assert.equal((await f.request('POST',`/${b}/move`,{direction:'up',neighbor_id:a,order_version:all.order_version,filters:{archival:'all'}})).status,409);
+  assert.equal((await f.request('POST',`/${c}/move`,{direction:'up',neighbor_id:a,order_version:all.order_version,filters:{archival:'all'}})).status,200);
+  assert.equal((await f.get(b)).task.priority_rank,0);
+  const tail=await f.create('Tail');await restore(f,b);
+  assert.deepEqual((await listArchived(f)).tasks.map(row=>row.id),[c,a,tail,b]);
+});
+
+test('empty integration revision and non-repository completion do not automatically archive',async t=>{
+  const f=fixture(t),id=await f.create(),run=crypto.randomUUID();
+  await f.action(id,'ready');await f.action(id,'start',{attempt_id:run});
+  f.sql.prepare("UPDATE standalone_tasks SET state='completed',result_json=? WHERE id=?").run(JSON.stringify({containerStopped:true}),run);
+  assert.equal((await f.get(id)).task.archived,false);
+  assert.equal((await (await f.request('GET','/board')).json()).cards.some(c=>c.id===id),false);
+  const publication={state:'published',receipt:{review:{id:'1'}},observation:{review:{state:'integrated'},integration:{state:'integrated',revision:''},deployment:{state:'succeeded',revision:''}}};
+  f.sql.prepare('UPDATE standalone_tasks SET result_json=? WHERE id=?').run(JSON.stringify({repository:{publication}}),run);
+  assert.equal((await f.get(id)).task.archived,false);
+});
+
+test('deployment archival migration preserves legacy active tasks and clears only inactive ordering metadata',t=>{
+  const id=crypto.randomUUID(),archived=crypto.randomUUID(),run=crypto.randomUUID();
+  const f=fixture(t,{beforeDeploymentMigration(sql){
+    sql.prepare("INSERT INTO native_tasks(id,title,instructions,created_by) VALUES (?,'Legacy deployed','Saved','tester@from-trees.com')").run(id);
+    sql.prepare("INSERT INTO native_tasks(id,title,instructions,created_by,archived_at) VALUES (?,'Legacy archived','Saved','tester@from-trees.com',unixepoch())").run(archived);
+    const publication={state:'published',receipt:{review:{id:'legacy'}},observation:{review:{state:'integrated'},integration:{state:'integrated',revision:'merge'},deployment:{state:'succeeded',revision:'merge'}}};
+    sql.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor,result_json) VALUES (?,'Saved','completed','codex',?)").run(run,JSON.stringify({repository:{publication}}));
+    sql.prepare("INSERT INTO native_task_attempts(id,task_id,requested_by) VALUES (?,?,'tester@from-trees.com')").run(run,id);
+  }});
+  assert.equal(f.sql.prepare('SELECT archived_at FROM native_tasks WHERE id=?').get(id).archived_at,null);
+  assert.equal(f.sql.prepare('SELECT priority_rank FROM native_tasks WHERE id=?').get(id).priority_rank,1);
+  assert.equal(f.sql.prepare('SELECT priority_rank FROM native_tasks WHERE id=?').get(archived).priority_rank,0);
+  assert.equal(f.sql.prepare('SELECT count(*) AS n FROM native_task_history').get().n,0);
+});
+
+test('deployment evidence, archive audit and ordering roll back together and retry safely',async t=>{
+  const f=fixture(t),id=await f.create(),run=crypto.randomUUID();await f.action(id,'ready');await f.action(id,'start',{attempt_id:run});
+  const receipt={review:{id:'review'}};
+  const repository={publication:{state:'published',receipt,observation:{review:{state:'open'},integration:{state:'pending'},deployment:{state:'unknown'}}}};
+  f.sql.prepare("UPDATE standalone_tasks SET state='completed',result_json=? WHERE id=?").run(JSON.stringify({containerStopped:true,repository}),run);
+  const before=await f.get(id),order=(await (await f.request('GET')).json()).order_version;
+  const job=crypto.randomUUID();f.sql.prepare("INSERT INTO repository_publication_jobs(id,attempt_id,mode) VALUES (?,?,'observe')").run(job,run);
+  f.env.CODEX_RUNTIME.execute=async()=>({state:'completed',result:{taskId:run,containerStopped:true,repository:{publication:{state:'published',receipt,observation:{review:{state:'integrated'},integration:{state:'integrated',revision:'merge'},deployment:{state:'succeeded',revision:'merge'}}}}}});
+  f.sql.exec("CREATE TRIGGER audit_fault BEFORE INSERT ON native_task_history WHEN NEW.kind='archived' BEGIN SELECT RAISE(ABORT,'audit outage'); END");
+  await assert.rejects(executeRepositoryPublication(f.env,job),/audit outage/);
+  assert.equal((await f.get(id)).task.version,before.task.version);assert.equal((await f.get(id)).task.archived,false);
+  assert.deepEqual((await f.get(id)).attempts[0].result,before.attempts[0].result);
+  assert.equal((await (await f.request('GET')).json()).order_version,order);
+  f.sql.exec('DROP TRIGGER audit_fault');
+  await executeRepositoryPublication(f.env,job);assert.equal((await f.get(id)).task.archived,true);
+  await executeRepositoryPublication(f.env,job);assert.equal((await f.get(id)).history.filter(h=>h.kind==='archived').length,1);
 });
 
 test('failed runtime diagnostic append cannot prevent durable genuine blocker receipt',async t=>{
