@@ -32,3 +32,20 @@ test('an old workflow rerun is ordered by real production activity and skipped m
   assert.equal(checkReleaseOrder('b',runs,jobs,contains),'b');
   assert.throws(()=>checkReleaseOrder('a',runs,jobs,contains),/production revision b/);
 });
+
+test('parallel checks authorize one exact successful main push including rerun jobs',async()=>{
+  const {mergeCheckRun,requireSuccessfulJobs}=await import('../scripts/wait-for-merge-checks.mjs');
+  const repository='owner/repo',sha='a'.repeat(40);
+  const run={id:1,event:'push',head_branch:'main',head_sha:sha,path:'.github/workflows/checks.yml',
+    repository:{full_name:repository},status:'completed',conclusion:'success'};
+  for(const other of [{event:'pull_request'},{head_branch:'other'},{path:'.github/workflows/ci.yml'},
+    {head_sha:'b'.repeat(40)},{repository:{full_name:'fork/repo'}},{status:'queued'}]){
+    assert.equal(mergeCheckRun([{...run,...other}],repository,sha),null);
+  }
+  assert.equal(mergeCheckRun([run],repository,sha),run);
+  assert.throws(()=>mergeCheckRun([run,{...run,id:2,conclusion:'failure'}],repository,sha),/failure/);
+  const jobs=['verify','terraform-plan'].map((name,i)=>({name,id:i+1,status:'completed',conclusion:'success'}));
+  requireSuccessfulJobs([...jobs,{...jobs[0],id:0,conclusion:'failure'}]);
+  assert.throws(()=>requireSuccessfulJobs([jobs[0]]),/terraform-plan/);
+  assert.throws(()=>requireSuccessfulJobs([...jobs,{...jobs[0],id:3,conclusion:'skipped'}]),/verify/);
+});

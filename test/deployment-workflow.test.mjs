@@ -12,9 +12,9 @@ test("routine production deployment preserves secrets and deploys both Workers",
   assert.match(workflow, /npm run db:migrate:production/);
   assert.match(workflow, /npm run deploy:production/);
   assert.match(workflow, /npm run deploy:ui:production/);
-  assert.match(workflow, /terraform-plan:/);
+  assert.match(workflow, /node scripts\/wait-for-merge-checks.mjs/);
   assert.match(workflow, /terraform-apply:/);
-  assert.match(workflow, /needs: \[verify, terraform-apply\]/);
+  assert.match(workflow, /needs: terraform-apply/);
   assert.match(workflow, /environment: production/);
   assert.doesNotMatch(workflow, /TERRAFORM_STATE_ACCESS_KEY_ID|TERRAFORM_STATE_SECRET_ACCESS_KEY/);
   assert.doesNotMatch(workflow, /AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY/);
@@ -22,6 +22,19 @@ test("routine production deployment preserves secrets and deploys both Workers",
   assert.match(workflow, /curl --fail --silent --show-error --retry 12 --retry-all-errors --retry-delay 5 --connect-timeout 10 --max-time 15 https:\/\/metis-control-plane\.gr4gwzrfq2\.workers\.dev\/health/);
   assert.match(workflow, /GITHUB_STEP_SUMMARY/);
   assert.doesNotMatch(workflow, /complete-production-cutover/i);
+});
+
+test("checks start for each merge while production retains the existing release queue",async()=>{
+  const checks=await readFile('.github/workflows/checks.yml','utf8');
+  const release=await readFile('.github/workflows/ci.yml','utf8');
+  assert.match(checks,/pull_request:/);
+  assert.match(checks,/github.event_name == 'pull_request' && github.ref \|\| github.run_id/);
+  assert.match(checks,/^  verify:/m);
+  assert.match(checks,/^  terraform-plan:/m);
+  assert.doesNotMatch(checks,/^    needs:|terraform apply|npm run deploy:/m);
+  assert.match(release,/group: metis-\$\{\{ github.ref \}\}\n  queue: max/);
+  assert.doesNotMatch(release,/^  verify:|pull_request:/m);
+  assert.ok(release.indexOf('node scripts/wait-for-merge-checks.mjs')<release.indexOf('Apply reviewed infrastructure'));
 });
 
 test("control-plane deployments retain dashboard-managed encrypted secrets", () => {
@@ -72,7 +85,7 @@ test('cloud Codex runtime is private, separately provisioned and subscription-on
   assert.doesNotMatch(source,/CODEX_SUBSCRIPTION_AUTH_JSON|OPENAI_API_KEY/);assert.match(source,/fetch\(\) \{return new Response\('Not found'/);
   const workflow=await readFile('.github/workflows/ci.yml','utf8');
   assert.ok(workflow.indexOf('npm run deploy:codex:production')<workflow.indexOf('npm run deploy:production -- --secrets-file'));
-  assert.match(workflow,/docker build --platform linux\/amd64/);
+  assert.match(await readFile('.github/workflows/checks.yml','utf8'),/docker build --platform linux\/amd64/);
   assert.doesNotMatch(workflow,/CODEX_SUBSCRIPTION_AUTH_JSON|OPENAI_API_KEY/);
   const image=await readFile('runtime/container/Dockerfile','utf8');
   assert.match(image,/@openai\/codex@0\.163\.0/);assert.doesNotMatch(image,/ARG.*(?:AUTH|TOKEN|SECRET)|ENV.*(?:AUTH|TOKEN|SECRET)/);

@@ -19,7 +19,10 @@ repositories use their configured native review service.
 
 Use Node 24 and run `npm ci`, `npm run verify`, and `npm run test:full-stack`.
 Deployments run from the reviewed GitHub Actions workflow.
-Main releases share one production queue. Before applying infrastructure and
+The **Métis checks** workflow runs tests and a read-only Terraform plan in parallel
+for each PR or main push. Every main push can start checking immediately. The
+**CI** workflow queues production releases as each push arrives and requires
+both check jobs to pass for that exact main commit. Before applying infrastructure and
 before deploying Workers, the workflow checks that the candidate contains the
 last successful production revision and any later revision that began changing
 production. A rejected older release needs a forward change on current main.
