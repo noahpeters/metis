@@ -715,6 +715,17 @@ test('safe transient receipt backs off durably and recovers with a new attempt; 
   await worker.scheduled(null,{...f.env});
   assert.equal((await f.get(id)).history.filter(event=>event.kind==='retry_budget_exhausted').length,0);
 });
+test('credential wait receipt telemetry is retained once without credential contents',async t=>{
+  const f=fixture(t),id=await f.create();await f.action(id,'ready');
+  const run=crypto.randomUUID();await f.action(id,'start',{attempt_id:run});
+  const original=f.env.CODEX_RUNTIME.execute;
+  f.env.CODEX_RUNTIME.execute=async task=>({...await original(task),credentialWait:{startedAtMs:1000,endedAtMs:9000,auth:'must-not-persist'}});
+  await executeNativeAttempt(f.env,run);
+  await executeNativeAttempt(f.env,run);
+  const rows=f.sql.prepare("SELECT evidence_json FROM native_task_history WHERE kind='credential_wait' AND attempt_id=?").all(run);
+  assert.equal(rows.length,1);assert.deepEqual(JSON.parse(rows[0].evidence_json),{slice:0,startedAtMs:1000,endedAtMs:9000});
+});
+
 test('pre-grant credential waits retry after backoff and keep uncertainty blocked', async t=>{
   const {transientReceipt}=await import('../src/native-recovery.mjs');
   const f=fixture(t),id=await f.create();await f.action(id,'ready');await reconcileNativeTasks(f.env);
