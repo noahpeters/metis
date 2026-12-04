@@ -770,6 +770,32 @@ test('credential wait receipt telemetry is retained once without credential cont
   assert.equal(rows.length,1);assert.deepEqual(JSON.parse(rows[0].evidence_json),{slice:0,startedAtMs:1000,endedAtMs:9000});
 });
 
+test('Artifacts broker outages retry only after verified shutdown, credential return and grant revocation',async t=>{
+  const {transientReceipt}=await import('../src/native-recovery.mjs');
+  const reason='artifacts_credential_broker_unavailable';
+  const result={containerStopped:true,credentialCheckin:'confirmed',artifactsCredentialRevocation:'confirmed'};
+  for(const override of [{containerStopped:false},{containerStopped:undefined},{credentialCheckin:'unconfirmed'},
+    {credentialCheckin:undefined},{artifactsCredentialRevocation:'pending'},{artifactsCredentialRevocation:undefined}]){
+    assert.equal(transientReceipt({reason,result:{...result,...override}}),false);
+  }
+  assert.equal(transientReceipt({reason:'artifacts_repository_access_denied',result}),false);
+  const f=fixture(t),id=await f.create();await f.action(id,'ready');await reconcileNativeTasks(f.env);
+  const first=(await f.get(id)).attempts[0].id;
+  f.env.CODEX_RUNTIME.execute=async()=>({state:'blocked',reason,result});
+  await deliver(f,first);
+  const waiting=await f.get(id);
+  assert.equal(waiting.task.state,'retry_wait');
+  assert.ok(waiting.attempts[0].retry_at);
+  await reconcileNativeTasks(f.env);
+  assert.equal((await f.get(id)).attempts.length,1);
+  f.sql.prepare('UPDATE native_task_attempts SET retry_at=unixepoch()-1 WHERE id=?').run(first);
+  await reconcileNativeTasks(f.env);
+  const retried=await f.get(id);
+  assert.equal(retried.attempts.length,2);
+  assert.equal(retried.attempts[0].retry_count,1);
+  assert.equal(retried.attempts[1].result.artifactsCredentialRevocation,'confirmed');
+});
+
 test('pre-grant credential waits retry after backoff and keep uncertainty blocked', async t=>{
   const {transientReceipt}=await import('../src/native-recovery.mjs');
   const f=fixture(t),id=await f.create();await f.action(id,'ready');await reconcileNativeTasks(f.env);

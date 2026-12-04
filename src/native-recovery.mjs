@@ -18,6 +18,11 @@ export function recoveryDelay(env,count) {
   return Math.min(p.max,p.base*2**Math.min(count,20));
 }
 export function transientReceipt(receipt) {
+  if(receipt.reason==='artifacts_credential_broker_unavailable'){
+    const result=receipt.result;
+    return result?.containerStopped===true && result.credentialCheckin==='confirmed'
+      && result.artifactsCredentialRevocation==='confirmed';
+  }
   // These broker replies explicitly precede a grant. Legacy receipts without
   // that evidence and execution-time authentication errors retain their blocker.
   const checkoutWait = ['credential_pool_busy','credential_validation_failed','credential_reauthorization_required'].includes(receipt.reason)
