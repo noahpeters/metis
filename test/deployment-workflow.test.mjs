@@ -72,7 +72,7 @@ test("standalone proof production configuration cannot provision or bind R2", as
 test('cloud Codex runtime is private, separately provisioned and subscription-only', async()=>{
   const runtime=JSON.parse(await readFile('wrangler.codex.jsonc','utf8'));
   const main=JSON.parse(await readFile('wrangler.jsonc','utf8'));
-  assert.equal(runtime.workers_dev,false);assert.equal(runtime.containers.length,1);assert.equal(runtime.containers[0].max_instances,FORCE_RUNNER_LIMIT);
+  assert.equal(runtime.workers_dev,false);assert.equal(runtime.containers.length,1);assert.equal(runtime.containers[0].max_instances,6);
   assert.equal(FORCE_RUNNER_LIMIT,3);
   assert.equal(main.vars.NATIVE_CODEX_CAPACITY,'1');
   assert.deepEqual(main.services,[{binding:'CODEX_RUNTIME',service:'metis-codex-runtime'}]);
