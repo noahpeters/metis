@@ -35,7 +35,19 @@ export async function executeStandaloneCodex(env,id,attempts=1,repositoryTask=nu
     await env.DB.prepare("UPDATE standalone_tasks SET state='blocked',error='Cloud Codex runtime is disabled or unavailable',updated_at=unixepoch() WHERE id=? AND state IN ('queued','running')").bind(id).run();
     return;
   }
-  const claim=await env.DB.prepare("UPDATE standalone_tasks SET state='running',execution_started_at=COALESCE(execution_started_at,unixepoch()),updated_at=unixepoch() WHERE id=? AND state IN ('queued','running') AND NOT EXISTS (SELECT 1 FROM native_task_attempts a JOIN native_tasks t ON t.id=a.task_id WHERE a.id=standalone_tasks.id AND t.archived_at IS NOT NULL)").bind(id).run();
+  let claim;
+  try {
+    claim=await env.DB.prepare("UPDATE standalone_tasks SET state='running',execution_started_at=COALESCE(execution_started_at,unixepoch()),updated_at=unixepoch() WHERE id=? AND state IN ('queued','running') AND NOT EXISTS (SELECT 1 FROM native_task_attempts a JOIN native_tasks t ON t.id=a.task_id WHERE a.id=standalone_tasks.id AND t.archived_at IS NOT NULL)").bind(id).run();
+  } catch(error) {
+    // The migration also fences older Workers. A release wait consumes no
+    // execution retry budget and the native outbox reuses the exact slice.
+    if(!native||![error,error?.cause].some(e=>String(e?.message??'').includes('metis_runtime_deployment_hold')))throw error;
+    await env.DB.prepare(`UPDATE native_task_attempts SET rpc_retry_at=unixepoch()+30,
+      rpc_execution_slice=COALESCE(rpc_execution_slice,?) WHERE id=?
+      AND EXISTS (SELECT 1 FROM standalone_tasks WHERE id=? AND state IN ('running','queued'))`)
+      .bind(repositoryTask?.executionSlice??null,id,id).run();
+    return;
+  }
   if(!claim.meta.changes)return;
   try {
     if(native&&repositoryTask?.executionSlice!=null) {

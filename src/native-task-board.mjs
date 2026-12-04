@@ -29,6 +29,8 @@ export const taskStateSQL = `CASE
   ELSE COALESCE(s.state,t.phase)
 END`;
 export const eligibilitySQL = `CASE
+  WHEN s.state IN ('queued','running') AND EXISTS (SELECT 1 FROM runtime_release_hold WHERE expires_at>unixepoch())
+    AND NOT EXISTS (SELECT 1 FROM runtime_active_slices WHERE attempt_id=s.id) THEN 'runtime_deployment'
   WHEN (${taskStateSQL}) IN ('ready','queued_rework') THEN CASE WHEN NOT (${dependenciesCompleteSQL}) THEN 'dependencies'
     WHEN s.id=t.manual_unblocked_attempt_id AND s.state IN ('blocked','failed') AND COALESCE(json_extract(s.result_json,'$.containerStopped'),0)<>1 AND COALESCE(json_extract(s.result_json,'$.runnerRetired'),0)<>1 THEN 'runner_retirement'
     ELSE COALESCE(t.scheduling_wait,'scheduler') END

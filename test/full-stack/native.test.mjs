@@ -540,6 +540,21 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   const audit=await db.prepare("SELECT actor,created_at FROM native_task_history WHERE task_id=? AND kind='unblocked'").bind(boardTask).first();
   assert.equal(audit.actor,'tester@from-trees.com');assert.ok(audit.created_at);
 
+  const heldTask=crypto.randomUUID(),heldAttempt=crypto.randomUUID();
+  await db.batch([
+    db.prepare("INSERT INTO native_tasks(id,title,instructions,phase,created_by) VALUES (?,'Held slice','Run after deployment','ready',?)").bind(heldTask,email),
+    db.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor) VALUES (?,'Held slice','queued','codex')").bind(heldAttempt),
+    db.prepare("INSERT INTO native_task_attempts(id,task_id,requested_by) VALUES (?,?,?)").bind(heldAttempt,heldTask,email),
+    db.prepare("INSERT INTO runtime_release_hold(singleton,owner,expires_at) VALUES(1,'100-1',unixepoch()+60)"),
+  ]);
+  const claim=()=>db.prepare("UPDATE standalone_tasks SET state='running',execution_started_at=unixepoch() WHERE id=?").bind(heldAttempt).run();
+  await assert.rejects(claim,/metis_runtime_deployment_hold/);
+  const heldDetail=await (await ui.fetch('https://localhost/api/tasks/'+heldTask)).json();
+  assert.equal(heldDetail.task.waiting_reason,'runtime_deployment');
+  await db.prepare("DELETE FROM runtime_release_hold WHERE owner='100-1'").run();
+  await claim();
+  assert.equal((await db.prepare('SELECT slice FROM runtime_active_slices WHERE attempt_id=?').bind(heldAttempt).first()).slice,0);
+
   async function expectContinued(run){
     const deadline=Date.now()+10_000;
     while(Date.now()<deadline){
