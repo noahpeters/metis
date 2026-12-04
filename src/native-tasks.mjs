@@ -397,6 +397,28 @@ export async function executeNativeAttempt(env,id,attempts,executionSlice) {
   }
 }
 
+async function wakeRecoveredSignInWait(env) {
+  // Wake only a proven pre-grant wait with an existing retry. The usual
+  // admission transaction still enforces ordering, dependencies and capacity.
+  const candidates=`FROM native_tasks t JOIN native_task_attempts a ON a.id=${latestSQL}
+    JOIN standalone_tasks s ON s.id=a.id
+    WHERE t.phase='ready' AND t.archived_at IS NULL AND t.scheduling_blocker_json IS NULL
+      AND a.retry_at>unixepoch() AND s.state='blocked' AND s.error='Cloud runtime: credential_reauthorization_required'
+      AND json_extract(s.result_json,'$.credentialWait.outcome')='credential_reauthorization_required'
+      AND json_extract(s.result_json,'$.containerStopped')=1 AND ${dependenciesCompleteSQL}`;
+  if(!await env.DB.prepare(`SELECT 1 ${candidates} AND ${codexCapacityAvailableSQL} LIMIT 1`).bind(codexCapacity(env)).first())return;
+  let availableAt;
+  try{availableAt=await env.CODEX_RUNTIME.latestAvailableCredentialAt();}catch{return;}
+  if(!Number.isSafeInteger(availableAt)||availableAt<=0||availableAt>Date.now())return;
+  // Older receipts lack precise wait timestamps. Use the end of the recorded
+  // second for those so a stale availability report cannot trigger a new run.
+  await env.DB.prepare(`UPDATE native_task_attempts SET retry_at=unixepoch() WHERE id=(
+    SELECT a.id ${candidates} AND COALESCE((
+      SELECT MAX(json_extract(h.evidence_json,'$.endedAtMs')) FROM native_task_history h
+      WHERE h.attempt_id=a.id AND h.kind='credential_wait'
+    ),(s.updated_at+1)*1000)<? ORDER BY t.priority_rank LIMIT 1)`).bind(availableAt).run();
+}
+
 // Reconciliation is intentionally level triggered: Ready rows survive missed
 // events/restarts. Admission's transactional version and capacity predicates
 // serialize competing schedulers, manual starts and duplicate deliveries.
@@ -414,6 +436,7 @@ export async function reconcileNativeTasks(env) {
     env.DB.prepare(`UPDATE native_task_attempts SET retry_at=NULL WHERE retry_at IS NOT NULL AND EXISTS (SELECT 1 FROM native_tasks t WHERE t.id=task_id AND t.archived_at IS NULL) AND recovery_started_at+?<=unixepoch()`).bind(recoveryPolicy(env).budget),
     recoveryBudgetNote(env.DB)
   ]);
+  await wakeRecoveredSignInWait(env);
   const {results}=await env.DB.prepare(`SELECT t.*,(SELECT version FROM native_task_order WHERE id=1) AS order_version,s.id AS prior_id,
     (SELECT retry_at FROM native_task_attempts WHERE id=s.id) AS retry_at,
     ${dependenciesCompleteSQL} AS dependencies_complete

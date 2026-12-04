@@ -79,6 +79,7 @@ export default class CodexRuntime extends WorkerEntrypoint {
   fetch() {return new Response('Not found',{status:404});}
   discoverRepositoryTrackingOptions(input){return this.env.REPOSITORY_SERVICE.discoverRepositoryTrackingOptions(input);}
   repositoryCatalog(){return this.env.REPOSITORY_SERVICE.repositoryCatalog();}
+  latestAvailableCredentialAt(){return this.env.CREDENTIAL_BROKER.latestAvailableCredentialAt();}
   validateRepositoryRegistration(settings){return this.env.REPOSITORY_SERVICE.validateRepositoryRegistration(settings);}
   async credentialObservation(id) {
     if(typeof id!=='string'||!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id))return null;
