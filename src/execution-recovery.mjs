@@ -11,7 +11,16 @@ export function checkpointSelectionSQL({current='current',inclusive=false,projec
     JOIN repository_records record ON record.key='execution:'||prior.id
     WHERE prior.task_id=${current}.task_id AND prior.rowid${boundary}${current}.rowid
       ${inclusive?'':`AND ${current}.rework_reason IS NULL`} AND prior.rework_reason IS NULL
-      AND run.state IN ('blocked','failed') AND json_extract(run.result_json,'$.containerStopped')=1
+      AND run.state IN ('blocked','failed') AND (json_extract(run.result_json,'$.containerStopped')=1 OR (
+        run.error='Cloud runtime: execution_acceptance_ambiguous'
+        AND json_extract(run.result_json,'$.runnerRetired')=1
+        AND json_extract(run.result_json,'$.containerStopVerifiedBy')='runtime_reconciliation'
+        AND json_extract(${record},'$.state')='checkpointed'
+        AND NOT EXISTS (SELECT 1 FROM repository_publication_jobs j WHERE j.attempt_id=prior.id)
+        AND EXISTS (SELECT 1 FROM repository_records marker
+          WHERE marker.key='checkpoint:'||prior.id||':'||json_extract(${record},'$.slice')
+            AND CASE WHEN json_valid(marker.value) THEN json_extract(marker.value,'$.status')='saved'
+              AND json_extract(marker.value,'$.executionSlice')=json_extract(${record},'$.slice') END)))
       AND ((json_extract(${record},'$.state') IN ('blocked','failed','checkpointed') AND json_type(${record},'$.changeSet')='object')
         OR (json_extract(${record},'$.state')='running' AND json_type(${record},'$.previousCheckpoint')='object'))
       AND NOT EXISTS (
@@ -44,15 +53,17 @@ export function executionRecovery({state,result,observed_progress,execution_reco
   const uncertain=!reset&&(evidence?.invalidRecord||evidence?.sourcePresent||checkpoint?.status==='started'||checkpoint?.status==='saved');
   let verified=false;
   if(candidate)try{validateChangeSet(candidate.changeSet,candidate.snapshot);verified=true;}catch{}
+  const retired=result?.runnerRetired===true&&result.containerStopVerifiedBy==='runtime_reconciliation';
   const checkpointStatus=verified?'available':candidate||uncertain?'unknown':'missing';
-  const retryMode=!terminal||!stopped||checkpointStatus==='unknown'?'unknown':candidate?'resume_checkpoint':'start_fresh';
+  const retryMode=!terminal||!(stopped||(retired&&verified))||checkpointStatus==='unknown'?'unknown':candidate?'resume_checkpoint':'start_fresh';
   const limitations=[
     'Telemetry and thread IDs do not establish recoverability.',
     'Model session state, running processes and installed dependencies are not checkpointed; execution uses a new workspace and session.',
     'Only source changes included in the selected checkpoint can be restored. Later edits may be lost.',
   ];
   if(candidate)limitations.push('Restore still validates source, base files and stored content; conflicts or unavailable content can block recovery.');
-  if(!stopped)limitations.push('Runner shutdown is not confirmed; retry readiness is unknown.');
+  if(!stopped&&retired)limitations.push('The runtime verified retirement. The earlier execution outcome remains unresolved.');
+  else if(!stopped)limitations.push('Runner shutdown is not confirmed; retry readiness is unknown.');
   return {
     telemetryRetained,checkpointStatus,retryMode,
     checkpointVerification:verified?'manifest_verified':'not_verified',

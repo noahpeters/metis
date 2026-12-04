@@ -1875,6 +1875,14 @@ test('recovery evidence distinguishes saved source, telemetry, unknown and fresh
   assert.equal(recovery.latestCheckpointAttempt.endedAtMs,101000);
   assert.equal(recovery.workingTree,'checkpointed_source_only');
   assert.equal(recovery.checkpointVerification,'manifest_verified');
+  const retired={runnerRetired:true,containerStopVerifiedBy:'runtime_reconciliation'};
+  const ambiguous='Cloud runtime: execution_acceptance_ambiguous';
+  update({runnerRetired:true},ambiguous);await check('unknown','unknown');
+  update(retired,ambiguous);await check('resume_checkpoint','available');
+  assert.equal((await f.get(id)).task.state,'blocked');
+  save('checkpoint:'+attempt+':2',{executionSlice:2,status:'started',startedAtMs:100000});
+  await check('unknown','unknown');
+  save('checkpoint:'+attempt+':2',{executionSlice:2,status:'saved',startedAtMs:100000,endedAtMs:101000});
   update(receipt,'Cloud runtime: repository_checkpoint_conflict');
   // A confirmed conflict fences the older checkpoint, even while its records remain.
   // The conflicting attempt itself has no newly saved source record in production.
