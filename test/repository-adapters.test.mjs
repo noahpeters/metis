@@ -20,7 +20,7 @@ async function fixture(t,kind='github',repository='example/project'){
   const fetchImpl=async(url,options={})=>{
     const u=new URL(url),body=options.body?JSON.parse(options.body):null;let data;
     if(kind==='github'){
-      if(u.pathname==='/repos/example/project')data={private:false,full_name:source.repository};
+      if(u.pathname==='/repos/'+source.repository)data={private:false,full_name:source.repository};
       else if(u.pathname.endsWith('/pulls')&&options.method==='POST') {createCalls++;const head=git(root,'--git-dir='+origin,'rev-parse','refs/heads/'+body.head);const row={number:1,head:{sha:head,ref:body.head,repo:{full_name:source.repository}},base:{ref:body.base},state:'open',merged:false,html_url:'https://github.com/example/project/pull/1',body:body.body};reviews.push(row);if(loseCreate){loseCreate=false;throw Error('lost response');}data=row;}
       else if(/\/pulls$/.test(u.pathname))data=reviews.map(r=>({...r,head:{...r.head,sha:git(root,'--git-dir='+origin,'rev-parse','refs/heads/'+r.head.ref)}}));
       else if(/\/pulls\/1$/.test(u.pathname)){const row=reviews[0];data={...row,head:{...row.head,sha:git(root,'--git-dir='+origin,'rev-parse','refs/heads/'+row.head.ref)}};}
@@ -85,6 +85,24 @@ test('affected-test Git baseline has the pinned revision and no remote or captur
   assert.equal(git(f.workspace,'diff','--name-only','HEAD'),'app.txt');
   const {changeSet}=await adapter.collect({snapshot,workspaceHandle:f.workspace});
   assert.deepEqual(changeSet.changes.map(change=>change.path),['app.txt','ui.css']);
+});
+test('FTOPS migration checks distinguish edits and new migrations on the pinned local baseline',async t=>{
+  const f=await fixture(t,'github','noahpeters/ftops');
+  const migrations='apps/api/migrations';
+  await mkdir(join(f.seed,migrations),{recursive:true});
+  await writeFile(join(f.seed,migrations,'001.sql'),'select 1;');
+  git(f.seed,'add',migrations);git(f.seed,'commit','-m','seed migration');git(f.seed,'push','origin','main');
+  const adapter=createGitHubAdapter({...f.config,localBaseline:true});
+  const snapshot=await adapter.resolve({source:f.source});
+  await adapter.prepare({snapshot,workspaceHandle:f.workspace});
+  assert.equal(git(f.workspace,'rev-parse','HEAD'),snapshot.revision);
+  assert.equal(git(f.workspace,'remote'),'');
+  assert.equal(git(f.workspace,'status','--porcelain=1',migrations),'');
+  await writeFile(join(f.workspace,migrations,'001.sql'),'select 2;');
+  await writeFile(join(f.workspace,migrations,'002.sql'),'select 3;');
+  assert.equal(git(f.workspace,'status','--porcelain=1',migrations),'M '+migrations+'/001.sql\n?? '+migrations+'/002.sql');
+  const {changeSet}=await adapter.collect({snapshot,workspaceHandle:f.workspace});
+  assert.deepEqual(changeSet.changes.map(change=>change.path),[migrations+'/001.sql',migrations+'/002.sql']);
 });
 test('lost GitHub create response reconciles the existing PR without rerunning or duplicate creation',async t=>{
   const f=await fixture(t),snapshot=await f.adapter.resolve({source:f.source});await f.adapter.prepare({snapshot,workspaceHandle:f.workspace});await writeFile(join(f.workspace,'app.txt'),'new\n');const {changeSet}=await f.adapter.collect({snapshot,workspaceHandle:f.workspace});const intent=await publicationIntent({taskId:'t',attemptId:'a',changeId:'c',snapshot,changeSet,title:'Title',description:'Description'});f.loseNextCreate();await assert.rejects(f.adapter.publish({intent}));const receipt=await f.adapter.publish({intent});assert.equal(receipt.review.id,'1');assert.equal(f.createCalls,1);
