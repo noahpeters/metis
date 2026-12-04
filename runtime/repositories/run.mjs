@@ -237,10 +237,26 @@ export async function runRepositoryTask(task,auth,config,{store:providedStore,ex
             await recordCheckpoint(state==='checkpointed'?'saved':'no_progress');
             return checkpoint;
           }
+          let checkpointEvidence;
+          if(resumable && !task.reworkReason && receipt.reason==='repository_agent_blocked'){
+            // Save partial source for the next attempt without creating a review intent.
+            const startedAtMs=Date.now();
+            let status;
+            try {
+              const collected=await adapter.collect({snapshot,workspaceHandle:workspace,excludePaths,checkpoint:true});
+              restoredChangeSet=collected.changeSet;
+              if(restoredChangeSet)status='saved';
+            } catch {
+              // Keep the previous verified manifest and the original blocker.
+              status='collection_failed';
+            }
+            if(status)checkpointEvidence={executionSlice:slice,status,startedAtMs,endedAtMs:Date.now()};
+          }
           const state=receipt.state==='failed'?'failed':'blocked';
           const record={identity,state,slice,receipt,result:receipt.result??null,reason:receipt.reason,
             ...(restoredChangeSet?{snapshot,changeSet:restoredChangeSet}:{})};
           await store.save(key,record);
+          if(checkpointEvidence)await store.save('checkpoint:'+executionId+':'+slice,checkpointEvidence,2000).catch(()=>{});
           return record;
         }
         completedExecution={identity,result:receipt.result};
