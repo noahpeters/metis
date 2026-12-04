@@ -1,9 +1,9 @@
-import {checkpointSelectionSQL} from './execution-recovery.mjs';
 import {repositoryInstallation, githubTrackingOptions, discoveryPermissions, missingPublishingPermissions, writePermissions, githubAppCredentials, publicGithubTrackingOptions} from './github-installation.mjs';
 import {bindingPattern,loadRegistration,listRegistrations,parseRegistration,parseRepositoryDiscovery} from './repository-registration.mjs';
 import {cabinitronRepository,cabinitronReviewOrigin,cabinitronReviewPurpose,cabinitronReviewRequest} from '../runtime/repositories/cabinitron-review.mjs';
 import {createGithubAppJwt} from './github.mjs';
 import {repositoryLeaseSeconds,repositoryCapabilitySeconds,repositoryExecutionTimeoutMs} from '../runtime/repositories/deadline.mjs';
+import {checkpointSelectionSQL} from './execution-recovery.mjs';
 const uuid=/^[a-f0-9-]{36}$/;
 const json=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'content-type':'application/json','cache-control':'no-store'}});
 function requireValue(condition){if(!condition)throw Error('repository_service_rejected');}

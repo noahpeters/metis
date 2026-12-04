@@ -1586,67 +1586,6 @@ test('worker bootstrap fails closed on unavailable notes before spawning any mod
   assert.deepEqual(returned,{raw:auth,final:true});
 });
 
-test('checkpoint continuation refreshes notes with the same worker identity before each model launch',async t=>{
-  const {runCodex}=await import('../runtime/container/execute.mjs');
-  const {provisionTaskNotes}=await import('../src/task-notes.mjs');
-  const {EventEmitter}=await import('node:events');
-  const {PassThrough}=await import('node:stream');
-  const f=fixture(t),id=await f.create();
-  await f.action(id,'ready');const attempt=crypto.randomUUID();await f.action(id,'start',{attempt_id:attempt});
-  const access=await provisionTaskNotes(f.env,attempt);
-  const notesFetch=(url,init)=>worker.fetch(new Request(url,init),f.env);
-  for(let slice=0;slice<2;slice++){
-    await f.request('POST',`/${id}/notes`,{body:'Resolution checkpoint '+slice,request_id:crypto.randomUUID()});
-    const receipt=await runCodex({taskId:attempt,logicalTaskId:id,executionSlice:slice,instructions:'Verify resolution.',notes:access},JSON.stringify({tokens:{access_token:'synthetic-access',id_token:'synthetic-id'}}),{
-      notesFetch,spawnProcess(){
-        const child=new EventEmitter();child.stdin=new PassThrough();child.stdout=new PassThrough();child.stderr=new PassThrough();child.kill=()=>{};
-        let prompt='';child.stdin.on('data',chunk=>prompt+=chunk);
-        child.stdin.on('finish',()=>{
-          assert.ok(prompt.includes('Resolution checkpoint '+slice));
-          const outcome={status:'completed',summary:'Verified checkpoint '+slice,blockers:[]};
-          for(const event of [{type:'thread.started',thread_id:'checkpoint-thread'},
-            {type:'item.completed',item:{type:'command_execution',status:'completed',exit_code:0}},
-            {type:'item.completed',item:{type:'agent_message',text:JSON.stringify(outcome)}},{type:'turn.completed'}])child.stdout.write(JSON.stringify(event)+'\n');
-          child.emit('close',0);
-        });
-        return child;
-      },
-    });
-    assert.equal(receipt.state,'completed');
-    assert.equal(receipt.result.notesRead.count,slice+1);
-    assert.equal(receipt.result.notesRead.attemptId,attempt);
-  }
-});
-
-test('notes survive database reopen and independent concurrent writers preserve idempotency and ordering',async t=>{
-  const {mkdtempSync,rmSync}=await import('node:fs');
-  const {tmpdir}=await import('node:os');
-  const {join}=await import('node:path');
-  const {Worker}=await import('node:worker_threads');
-  const dir=mkdtempSync(join(tmpdir(),'metis-notes-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
-  const path=join(dir,'notes.sqlite');const f=fixture(t,{databasePath:path});
-  f.sql.exec('PRAGMA journal_mode=WAL;');const id=await f.create();
-  const key=crypto.randomUUID();await f.request('POST',`/${id}/notes`,{body:'Retained across restart',request_id:key});
-  const code=`
-    const {workerData,parentPort}=require('node:worker_threads');
-    const {DatabaseSync}=require('node:sqlite');
-    const db=new DatabaseSync(workerData.path);db.exec('PRAGMA busy_timeout=10000');
-    const insert=db.prepare("INSERT OR IGNORE INTO native_task_notes(task_id,author_id,author_type,request_id,body) VALUES (?,'tester@from-trees.com','human',?,'Concurrent writer')");
-    for(let i=0;i<20;i++){insert.run(workerData.id,workerData.index+':'+i);insert.run(workerData.id,'shared-request');}
-    db.close();parentPort.postMessage('done');
-  `;
-  await Promise.all(Array.from({length:4},(_,index)=>new Promise((resolve,reject)=>{
-    const writer=new Worker(code,{eval:true,workerData:{path,id,index}});
-    writer.once('error',reject);writer.once('exit',status=>status?reject(Error('Writer exit '+status)):resolve());
-  })));
-  f.sql.close();
-  const reopened=new DatabaseSync(path);t.after(()=>reopened.close());
-  const rows=reopened.prepare('SELECT * FROM native_task_notes WHERE task_id=? ORDER BY sequence').all(id);
-  assert.equal(rows.length,82);assert.equal(rows[0].body,'Retained across restart');
-  assert.equal(new Set(rows.map(n=>n.sequence)).size,82);
-  assert.equal(rows.filter(n=>n.request_id==='shared-request').length,1);
-});
-
 test('recovery evidence distinguishes saved source, telemetry, unknown and fresh retries with MCP parity',async t=>{
   const f=fixture(t),id=await f.create();await f.action(id,'ready');
   const attempt=crypto.randomUUID();await f.action(id,'start',{attempt_id:attempt});
@@ -1710,4 +1649,65 @@ test('recovery evidence distinguishes saved source, telemetry, unknown and fresh
   newest=(await f.get(id)).attempts[0];assert.equal(newest.recovery.retryMode,'start_fresh');
   assert.equal(newest.recovery.checkpoint,null);
 
+});
+
+test('checkpoint continuation refreshes notes with the same worker identity before each model launch',async t=>{
+  const {runCodex}=await import('../runtime/container/execute.mjs');
+  const {provisionTaskNotes}=await import('../src/task-notes.mjs');
+  const {EventEmitter}=await import('node:events');
+  const {PassThrough}=await import('node:stream');
+  const f=fixture(t),id=await f.create();
+  await f.action(id,'ready');const attempt=crypto.randomUUID();await f.action(id,'start',{attempt_id:attempt});
+  const access=await provisionTaskNotes(f.env,attempt);
+  const notesFetch=(url,init)=>worker.fetch(new Request(url,init),f.env);
+  for(let slice=0;slice<2;slice++){
+    await f.request('POST',`/${id}/notes`,{body:'Resolution checkpoint '+slice,request_id:crypto.randomUUID()});
+    const receipt=await runCodex({taskId:attempt,logicalTaskId:id,executionSlice:slice,instructions:'Verify resolution.',notes:access},JSON.stringify({tokens:{access_token:'synthetic-access',id_token:'synthetic-id'}}),{
+      notesFetch,spawnProcess(){
+        const child=new EventEmitter();child.stdin=new PassThrough();child.stdout=new PassThrough();child.stderr=new PassThrough();child.kill=()=>{};
+        let prompt='';child.stdin.on('data',chunk=>prompt+=chunk);
+        child.stdin.on('finish',()=>{
+          assert.ok(prompt.includes('Resolution checkpoint '+slice));
+          const outcome={status:'completed',summary:'Verified checkpoint '+slice,blockers:[]};
+          for(const event of [{type:'thread.started',thread_id:'checkpoint-thread'},
+            {type:'item.completed',item:{type:'command_execution',status:'completed',exit_code:0}},
+            {type:'item.completed',item:{type:'agent_message',text:JSON.stringify(outcome)}},{type:'turn.completed'}])child.stdout.write(JSON.stringify(event)+'\n');
+          child.emit('close',0);
+        });
+        return child;
+      },
+    });
+    assert.equal(receipt.state,'completed');
+    assert.equal(receipt.result.notesRead.count,slice+1);
+    assert.equal(receipt.result.notesRead.attemptId,attempt);
+  }
+});
+
+test('notes survive database reopen and independent concurrent writers preserve idempotency and ordering',async t=>{
+  const {mkdtempSync,rmSync}=await import('node:fs');
+  const {tmpdir}=await import('node:os');
+  const {join}=await import('node:path');
+  const {Worker}=await import('node:worker_threads');
+  const dir=mkdtempSync(join(tmpdir(),'metis-notes-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const path=join(dir,'notes.sqlite');const f=fixture(t,{databasePath:path});
+  f.sql.exec('PRAGMA journal_mode=WAL;');const id=await f.create();
+  const key=crypto.randomUUID();await f.request('POST',`/${id}/notes`,{body:'Retained across restart',request_id:key});
+  const code=`
+    const {workerData,parentPort}=require('node:worker_threads');
+    const {DatabaseSync}=require('node:sqlite');
+    const db=new DatabaseSync(workerData.path);db.exec('PRAGMA busy_timeout=10000');
+    const insert=db.prepare("INSERT OR IGNORE INTO native_task_notes(task_id,author_id,author_type,request_id,body) VALUES (?,'tester@from-trees.com','human',?,'Concurrent writer')");
+    for(let i=0;i<20;i++){insert.run(workerData.id,workerData.index+':'+i);insert.run(workerData.id,'shared-request');}
+    db.close();parentPort.postMessage('done');
+  `;
+  await Promise.all(Array.from({length:4},(_,index)=>new Promise((resolve,reject)=>{
+    const writer=new Worker(code,{eval:true,workerData:{path,id,index}});
+    writer.once('error',reject);writer.once('exit',status=>status?reject(Error('Writer exit '+status)):resolve());
+  })));
+  f.sql.close();
+  const reopened=new DatabaseSync(path);t.after(()=>reopened.close());
+  const rows=reopened.prepare('SELECT * FROM native_task_notes WHERE task_id=? ORDER BY sequence').all(id);
+  assert.equal(rows.length,82);assert.equal(rows[0].body,'Retained across restart');
+  assert.equal(new Set(rows.map(n=>n.sequence)).size,82);
+  assert.equal(rows.filter(n=>n.request_id==='shared-request').length,1);
 });
