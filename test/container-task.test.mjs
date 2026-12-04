@@ -66,25 +66,58 @@ test('a missing launch cannot be replayed and an exited process is distinguished
   },task,{},12000,{wait:async()=>{}});
   assert.equal(exited.receipt.reason,'container_process_exited');
 });
-test('poll evidence distinguishes four failed reads from the outer deadline under the same reason',async()=>{
+test('an accepted run keeps its absolute deadline through repeated read timeouts',async()=>{
   for(const timedOutReads of [true,false]){
     let now=0;
     const evidence={};
     const result=await pollRepositoryExecution(async request=>{
       if(request.method==='POST')return new Response(null,{status:202});
       if(now===0){now=timedOutReads?600000:780000;return new Response(null,{status:202});}
-      now+=8000;
+      now=Math.min(780000,now+8000);
       throw new DOMException('Request timed out with secret-token','TimeoutError');
     },{...task,executionSlice:0},{},780000,{now:()=>now,wait:async ms=>{now+=ms;},evidence});
     assert.equal(result.receipt.reason,'container_result_timeout');
     assert.equal(evidence.executionSlice,0);
     assert.equal(evidence.deadlineAtMs,780000);
     assert.equal(evidence.budgetMs,780000);
-    assert.equal(evidence.exit,timedOutReads?'consecutive_failures':'deadline');
-    assert.equal(evidence.consecutiveFailures,timedOutReads?4:0);
-    assert.equal(evidence.endedAtMs,timedOutReads?640000:782000);
+    assert.equal(evidence.exit,'deadline');
+    if(timedOutReads)assert.ok(evidence.consecutiveFailures>4);
+    else assert.equal(evidence.consecutiveFailures,0);
+    assert.equal(evidence.endedAtMs,780000);
     assert.doesNotMatch(JSON.stringify(evidence),/secret-token/);
   }
+});
+test('an accepted run delivers its receipt after a prolonged status outage without another launch',async()=>{
+  for(const lostLaunchReply of [false,true]){
+    let now=0,reads=0,launches=0;
+    const result=await pollRepositoryExecution(async request=>{
+      if(request.method==='POST'){
+        launches++;
+        if(lostLaunchReply)throw Error('connection reset');
+        return new Response(null,{status:202});
+      }
+      reads++;
+      if(reads===1)return new Response(null,{status:202});
+      if(reads<=5)throw new DOMException('timed out','TimeoutError');
+      if(reads<=9)return new Response(null,{status:503});
+      return Response.json({receipt:{state:'completed'}});
+    },task,{},60000,{now:()=>now,wait:async ms=>{now+=ms;}});
+    assert.equal(result.receipt.state,'completed');
+    assert.equal(launches,1);
+    assert.equal(reads,10);
+  }
+});
+test('persistent access denial stops status reads even after an accepted launch',async()=>{
+  let now=0,reads=0;
+  const evidence={};
+  const result=await pollRepositoryExecution(async request=>{
+    if(request.method==='POST')return new Response(null,{status:202});
+    reads++;
+    return new Response(null,{status:403});
+  },task,{},60000,{now:()=>now,wait:async ms=>{now+=ms;},evidence});
+  assert.equal(result.receipt.reason,'container_result_http_403');
+  assert.equal(evidence.exit,'consecutive_failures');
+  assert.equal(reads,4);
 });
 test('a polled run uses the final credential receipt and confirms shutdown',async()=>{
   const calls=[];

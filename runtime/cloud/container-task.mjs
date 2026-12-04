@@ -66,16 +66,19 @@ export async function pollRepositoryExecution(fetch,task,headers,timeoutMs,{
   };
   const blocked=(exit,reason)=>finish(exit,{receipt:{state:'blocked',reason}});
   const request=(path,init)=>fetch(new Request('http://container'+path,{
-    ...init,signal:AbortSignal.timeout(8000),
+    ...init,signal:AbortSignal.timeout(Math.max(1,Math.min(8000,deadline-now()))),
   }));
-  let launchFailure;
+  let launchFailure,accepted=false;
   try {
     const reply=await request('/execute',{method:'POST',headers:{
       'content-type':'application/json','x-metis-execution-mode':'poll',...headers,
     },body:JSON.stringify(task)});
     evidence.launchStatus=reply.status;
     if(reply.status===200)return finish('receipt',await reply.json());
-    if(reply.status===202)await reply.body?.cancel().catch(()=>{});
+    if(reply.status===202){
+      accepted=true;
+      await reply.body?.cancel().catch(()=>{});
+    }
     else if(reply.status<500)return blocked('launch_rejected',await containerHttpFailure(reply));
     else launchFailure=await containerHttpFailure(reply);
   }catch(error) {
@@ -83,7 +86,7 @@ export async function pollRepositoryExecution(fetch,task,headers,timeoutMs,{
     launchFailure='container_launch_'+category(error);
   }
   if(launchFailure)evidence.launchFailure=launchFailure;
-  let failures=0,reason='container_result_transport';
+  let failures=0,earlyExitFailures=0,reason='container_result_transport';
   while(now()<deadline) {
     evidence.pollCount++;
     evidence.lastPollAtMs=now();
@@ -93,23 +96,30 @@ export async function pollRepositoryExecution(fetch,task,headers,timeoutMs,{
       evidence.lastPollStatus=reply.status;
       if(reply.status===200)return finish('receipt',await reply.json());
       await reply.body?.cancel().catch(()=>{});
-      if(reply.status===202)failures=0;
-      else {
+      if(reply.status===202){
+        accepted=true;
+        failures=0;
+        earlyExitFailures=0;
+      } else {
         reason=reply.status===404?(launchFailure??'container_result_missing'):'container_result_http_'+reply.status;
         failures++;
+        const transient=[408,429,500,502,503,504].includes(reply.status);
+        earlyExitFailures=accepted&&transient?0:earlyExitFailures+1;
       }
     }catch(error) {
       if(error?.message==='container_process_exited')return blocked('process_exited','container_process_exited');
       reason='container_result_'+category(error);
       failures++;
+      earlyExitFailures=accepted&&reason!=='container_result_permission'?0:earlyExitFailures+1;
     }
     evidence.consecutiveFailures=failures;
     if(failures)evidence.lastPollFailure=reason;
     else delete evidence.lastPollFailure;
-    // A per-request timeout and the outer deadline share a public reason.
-    // Retain the actual exit without changing how older receipts are classified.
-    if(failures>=4)return blocked('consecutive_failures',reason);
-    await wait(2000);
+    // A transient status outage cannot prove that an accepted run stopped.
+    // Keep its existing deadline and read only from the original instance.
+    if(earlyExitFailures>=4)return blocked('consecutive_failures',reason);
+    const remaining=deadline-now();
+    if(remaining>0)await wait(Math.min(2000,remaining));
   }
   return blocked('deadline', 'container_result_timeout');
 }
