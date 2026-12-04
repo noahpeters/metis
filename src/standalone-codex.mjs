@@ -1,5 +1,5 @@
 import {provisionTaskNotes,recordRuntimeNote} from './task-notes.mjs';
-import {persistNativeReceipt,planNativeRpcRecovery,transientReceipt} from './native-recovery.mjs';
+import {persistNativeReceipt,planNativeRpcRecovery,transientReceipt,leaseRetryBoundary} from './native-recovery.mjs';
 import {publicRepositoryResult} from './repository-adapters/progress.mjs';
 import {requiresUiEvidence,uiEvidenceRequired} from './repository-adapters/ui-evidence.mjs';
 
@@ -60,7 +60,7 @@ export async function executeStandaloneCodex(env,id,attempts=1,repositoryTask=nu
     if (receipt.state==='completed' && (result?.operation!=='codex_exec' || result.taskId!==id || result.billingMode!=='included_subscription' || result.exitCode!==0 || result.turnCompleted!==true || typeof result.threadId!=='string' || !result.threadId || !Number.isInteger(result.commandCount) || result.commandCount<1)) throw new Error('Cloud runtime did not supply command execution evidence');
     if (receipt.state==='completed' && row.verification && (result.verification?.kind!==row.verification || result.verification.passed!==true)) throw new Error('Cloud runtime independent verification missing');
     if (receipt.state==='completed' && result.containerStopped!==true) throw new Error('Cloud runtime shutdown was not confirmed');
-    if(native&&receipt.state!=='completed')await recordRuntimeNote(env,native,receipt,repositoryTask?.executionSlice??null,transientReceipt(receipt));
+    if(native&&receipt.state!=='completed')await recordRuntimeNote(env,native,receipt,repositoryTask?.executionSlice??null,transientReceipt(receipt)||Boolean(repositoryTask?.executionSlice!=null&&leaseRetryBoundary(receipt)));
     const encoded=JSON.stringify(result??null);
     if (new TextEncoder().encode(encoded).length>48000) throw new Error('Cloud runtime result exceeded limit');
     const error=state==='completed'?null:('Cloud runtime: '+String(receipt.reason??'execution_incomplete').replace(/[^a-z0-9_]/gi,'').slice(0,100));
