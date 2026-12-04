@@ -51,6 +51,9 @@ test('broker reads only the usable predecessor checkpoint for the same native ta
   assert.equal((await prepare(8,1)).checkpointAttemptId,id(3));
 
   recordConflict.run(JSON.stringify({containerStopped:true}),id(7));
+  // A legacy whole-file mismatch can be retried through the verified merge once.
+  assert.equal((await prepare(8,1)).checkpointAttemptId,id(3));
+  sql.prepare("UPDATE standalone_tasks SET error='Cloud runtime: repository_checkpoint_merge_conflict' WHERE id=?").run(id(7));
   const fresh=await prepare(8,1);
   assert.equal(fresh.checkpointAttemptId,undefined);
   await assert.rejects(openStore(fresh).read('retry-checkpoint'),/repository_store_rejected/);

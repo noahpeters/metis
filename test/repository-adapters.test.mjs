@@ -389,11 +389,16 @@ test('the resumed repository turn receives the npm policy and the edited depende
 
 test('a blocked attempt restores its saved files on newer main and records recovery in the next receipt',async t=>{
   const f=await fixture(t);
+  const middle='\nstable line one\nstable line two\nstable line three\n';
+  const original='original'+middle+'original tail\n',saved='saved edit'+middle+'original tail\n';
+  const target='original'+middle+'upstream tail\n',combined='saved edit'+middle+'upstream tail\n';
+  await writeFile(join(f.seed,'app.txt'),original);
+  git(f.seed,'add','.');git(f.seed,'commit','-m','pinned starting text');git(f.seed,'push','origin','main');
   const task={taskId:'prior-attempt',logicalTaskId:'same-task',repositoryBinding:'example',
     instructions:'Implement and verify',review:{title:'Title',description:'Description'},executionSlice:0};
   const options={store:f.store,adapter:f.adapter};
   await runRepositoryTask(task,'{}',f.config,{...options,async execute(task,auth,{workspacePath}){
-    await writeFile(join(workspacePath,'app.txt'),'saved edit');
+    await writeFile(join(workspacePath,'app.txt'),saved);
     await writeFile(join(workspacePath,'checkpoint.bin'),Buffer.from([0,128,255]),{mode:0o755});
     await rm(join(workspacePath,'AGENTS.md'));
     return {state:'failed',reason:'execution_timeout',result:{commandCount:1}};
@@ -403,6 +408,7 @@ test('a blocked attempt restores its saved files on newer main and records recov
   const prior=await f.store.read('execution:'+task.taskId);
   assert.equal(prior.state,'blocked');
   await f.store.save('retry-checkpoint',{snapshot:prior.snapshot,changeSet:prior.changeSet});
+  await writeFile(join(f.seed,'app.txt'),target);
   await writeFile(join(f.seed,'test-config'),'enable localhost');
   git(f.seed,'add','.');git(f.seed,'commit','-m','unrelated main change');git(f.seed,'push','origin','main');
   const baseRevision=git(f.seed,'rev-parse','HEAD');
@@ -413,7 +419,7 @@ test('a blocked attempt restores its saved files on newer main and records recov
     assert.match(task.instructions,/publisher opens or updates the review/);
     assert.match(task.instructions,/full repository verification suite/);
     assert.equal(await readFile(join(workspacePath,'test-config'),'utf8'),'enable localhost');
-    assert.equal(await readFile(join(workspacePath,'app.txt'),'utf8'),'saved edit');
+    assert.equal(await readFile(join(workspacePath,'app.txt'),'utf8'),combined);
     assert.deepEqual(await readFile(join(workspacePath,'checkpoint.bin')),Buffer.from([0,128,255]));
     const {stat}=await import('node:fs/promises');
     assert.ok((await stat(join(workspacePath,'checkpoint.bin'))).mode&0o111);
@@ -425,7 +431,7 @@ test('a blocked attempt restores its saved files on newer main and records recov
   const duplicate=await runRepositoryTask(retry,'{}',recoveryConfig,{...options,execute:()=>assert.fail('Duplicate retry slice')});
   assert.deepEqual(duplicate,interrupted);
   const receipt=await runRepositoryTask({...retry,executionSlice:1},'{}',f.config,{...options,async execute(task,auth,{workspacePath}){
-    assert.equal(await readFile(join(workspacePath,'app.txt'),'utf8'),'saved edit');
+    assert.equal(await readFile(join(workspacePath,'app.txt'),'utf8'),combined);
     return {state:'completed',result:{threadId:'retry-thread',commandCount:1}};
   }});
   assert.equal(receipt.state,'completed');
@@ -433,12 +439,23 @@ test('a blocked attempt restores its saved files on newer main and records recov
   assert.equal(receipt.result.repository.publication.receipt.baseRevision,baseRevision);
   assert.equal(f.createCalls,1);
 
+  const checkpoint={snapshot:prior.snapshot,changeSet:prior.changeSet};
+  const corrupted=structuredClone(checkpoint);
+  corrupted.changeSet.changes.find(change=>change.path==='app.txt').before.sha256='a'.repeat(64);
+  const current=await f.adapter.resolve({source:f.source});
+  await assert.rejects(f.adapter.rebaseCheckpoint(current,corrupted),/repository_checkpoint_base_unverified/);
+
   await writeFile(join(f.seed,'app.txt'),'upstream edit on the same path');
   git(f.seed,'add','.');git(f.seed,'commit','-m','conflicting main change');git(f.seed,'push','origin','main');
   const conflict=await runRepositoryTask({...retry,taskId:'conflicted-attempt'},'{}',recoveryConfig,{...options,
     execute:()=>assert.fail('Conflicted checkpoint must not start the agent')});
   assert.equal(conflict.state,'blocked');
-  assert.equal(conflict.reason,'repository_checkpoint_conflict');
+  assert.equal(conflict.reason,'repository_checkpoint_merge_conflict');
+  git(f.seed,'checkout','--orphan','unrelated-history');git(f.seed,'add','.');
+  git(f.seed,'commit','-m','independent root');git(f.seed,'push','--force','origin','HEAD:main');
+  const rewritten=await f.adapter.resolve({source:f.source});
+  await assert.rejects(f.adapter.rebaseCheckpoint(rewritten,checkpoint),/repository_checkpoint_ancestry_unverified/);
+
   assert.equal(f.createCalls,1);
 });
 

@@ -121,7 +121,11 @@ export function createRepositoryAdapter({source,remote,store,authorization,retai
     },
     update:({intent})=>{check(intent.operation==='update','update_intent_required');return publish(intent);},
     async observe({publication}){check(publication.adapter===source.adapter&&publication.repository===source.repository,'repository_not_configured');return validateObservation(await provider.observe(publication),publication);},
-  });return {...adapter,reconcile};
+  });
+  return {...adapter,reconcile,rebaseCheckpoint(snapshot,checkpoint) {
+    bound(snapshot);bound(checkpoint.snapshot);
+    return git.rebaseCheckpoint(snapshot,checkpoint);
+  }};
 }
 export const createGitHubAdapter=config=>{if(!config.allowFileRemote){const remote=new URL(config.remote);check(remote.origin==='https://github.com'&&[('/'+config.source.repository),('/'+config.source.repository+'.git')].includes(remote.pathname),'github_remote_does_not_match_binding');}return createRepositoryAdapter({...config,provider:new GitHubReviews({...config,repository:config.source.repository})});};
 export const createArtifactsAdapter=config=>createRepositoryAdapter({...config,provider:new ArtifactsReviews(config)});

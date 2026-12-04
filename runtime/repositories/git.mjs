@@ -60,8 +60,70 @@ export class GitRepository {
       const content=await this.store.put(Buffer.from(JSON.stringify({kind:'git-reference-v1',source:this.source,revision})));
       return validateSnapshot({version:1,source:{...this.source,ref},adapterVersion:'git-reference-v1',revision,content,instructions});
   });}
-  async files(snapshot){validateSnapshot(snapshot);const descriptor=JSON.parse((await this.store.get(snapshot.content)).toString());
-    check(snapshot.adapterVersion==='git-reference-v1'&&descriptor.kind==='git-reference-v1'&&descriptor.revision===snapshot.revision&&descriptor.source.adapter===this.source.adapter&&descriptor.source.repository===this.source.repository&&descriptor.source.ref===this.source.ref,'invalid_git_reference');return this.repository(snapshot.revision,root=>this.tree(root,snapshot.revision));
+  async verifySnapshot(snapshot){validateSnapshot(snapshot);const descriptor=JSON.parse((await this.store.get(snapshot.content)).toString());
+    check(snapshot.adapterVersion==='git-reference-v1'&&descriptor.kind==='git-reference-v1'&&descriptor.revision===snapshot.revision&&descriptor.source.adapter===this.source.adapter&&descriptor.source.repository===this.source.repository&&descriptor.source.ref===this.source.ref,'invalid_git_reference');
+  }
+  async files(snapshot){
+    await this.verifySnapshot(snapshot);
+    return this.repository(snapshot.revision,root=>this.tree(root,snapshot.revision));
+  }
+  async rebaseCheckpoint(snapshot, checkpoint) {
+    const original = checkpoint.snapshot;
+    validateChangeSet(checkpoint.changeSet, original);
+    await this.verifySnapshot(original);
+    return this.repository(snapshot.revision, async root => {
+      await this.run(['-C',root,'fetch','--depth=256','--no-tags','--no-recurse-submodules',this.remote,snapshot.revision],{auth:true});
+      try {
+        await this.run(['-C',root,'merge-base','--is-ancestor',original.revision,snapshot.revision]);
+      } catch {
+        // A long-lived checkpoint can predate the shallow history window.
+        const shallow=(await this.run(['-C',root,'rev-parse','--is-shallow-repository'])).toString().trim();
+        if(shallow==='true')await this.run(['-C',root,'fetch','--unshallow','--no-tags','--no-recurse-submodules',this.remote,snapshot.revision],{auth:true});
+        try { await this.run(['-C',root,'merge-base','--is-ancestor',original.revision,snapshot.revision]); }
+        catch { throw new AdapterError('repository_checkpoint_ancestry_unverified'); }
+      }
+      const index = entries => new Map(entries.map(entry => [entry.path,entry]));
+      const before = index(await this.tree(root,original.revision));
+      const target = index(await this.tree(root,snapshot.revision));
+      const readBlob = entry => this.run(['-C',root,'cat-file','blob',entry.blob]);
+      const changes = [];
+      const scratch = await mkdtemp(join(tmpdir(),'metis-checkpoint-merge-'));
+      try {
+        for (const change of checkpoint.changeSet.changes) {
+          const old = before.get(change.path), current = target.get(change.path);
+          if (old?.blob===current?.blob && old?.mode===current?.mode) {
+            // The caller verifies these original hashes against the prepared workspace.
+            changes.push(change);
+            continue;
+          }
+          check((old?.size??0)<=5*1024*1024 && (current?.size??0)<=5*1024*1024,'repository_checkpoint_merge_conflict');
+          const oldBytes = old && await readBlob(old);
+          check(change.before ? old && old.mode===change.before.mode && sha256(oldBytes)===change.before.sha256 : !old,
+            'repository_checkpoint_base_unverified');
+          const currentBytes = current && await readBlob(current);
+          const currentHash = current && sha256(currentBytes);
+          if (change.after && currentHash===change.after.sha256 && current.mode===change.after.mode) continue;
+          // Only auto-combine edits to regular files whose mode is unchanged.
+          // Renames, competing additions/deletions and binary edits stay fenced.
+          check(old && current && change.after && old.mode===current.mode && old.mode===change.after.mode,
+            'repository_checkpoint_merge_conflict');
+          const saved = await this.store.get({ref:change.after.contentRef,sha256:change.after.sha256});
+          check(sha256(saved)===change.after.sha256,'content_integrity_failed');
+          const inputs = [currentBytes,oldBytes,saved];
+          check(inputs.every(bytes=>!bytes.includes(0)),'repository_checkpoint_merge_conflict');
+          const names = ['target','original','checkpoint'].map(name=>join(scratch,name));
+          for (const [i,bytes] of inputs.entries()) await writeFile(names[i],bytes);
+          let merged;
+          try { merged = await this.run(['merge-file','-p','--',...names],{cwd:scratch}); }
+          catch { throw new AdapterError('repository_checkpoint_merge_conflict'); }
+          if (merged.equals(currentBytes)) continue;
+          const output = await this.store.put(merged);
+          changes.push({path:change.path,before:{sha256:currentHash,mode:current.mode},
+            after:{sha256:output.sha256,contentRef:output.ref,mode:current.mode}});
+        }
+        return changes.length ? validateChangeSet({...checkpoint.changeSet,source:snapshot.source,baseRevision:snapshot.revision,changes},snapshot) : null;
+      } finally { await rm(scratch,{recursive:true,force:true}); }
+    });
   }
   async prepare(snapshot,workspace,{localBaseline=false}={}){
     check((await readdir(workspace)).length===0,'workspace_must_be_empty');

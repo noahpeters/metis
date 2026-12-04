@@ -54,13 +54,13 @@ async function checkCheckpointBase(workspace,changes){
     // Git preparation only materializes regular files and directories. A
     // directory at a changed path may be part of a file/directory transition.
     if(!stat||stat.isDirectory()){
-      check(!before,'repository_checkpoint_conflict');
+      check(!before,'repository_checkpoint_merge_conflict');
       continue;
     }
-    check(stat.isFile()&&before&&before.mode===(stat.mode&0o111?'100755':'100644'),'repository_checkpoint_conflict');
+    check(stat.isFile()&&before&&before.mode===(stat.mode&0o111?'100755':'100644'),'repository_checkpoint_merge_conflict');
     const digest=createHash('sha256');
     for await(const chunk of createReadStream(target))digest.update(chunk);
-    check(before.sha256===digest.digest('hex'),'repository_checkpoint_conflict');
+    check(before.sha256===digest.digest('hex'),'repository_checkpoint_merge_conflict');
   }
 }
 function publicationProblem(intent,code,reviewNumber){
@@ -169,11 +169,13 @@ export async function runRepositoryTask(task,auth,config,{store:providedStore,ex
           const source=checkpoint.snapshot.source;
           check(source.adapter===snapshot.source.adapter&&source.repository===snapshot.source.repository&&source.ref===snapshot.source.ref,'repository_checkpoint_source_changed');
           await adapter.prepare({snapshot,workspaceHandle:workspace});
-          await checkCheckpointBase(workspace,checkpoint.changeSet.changes);
-          restoredChangeSet={...checkpoint.changeSet,baseRevision:snapshot.revision,source:snapshot.source};
+          restoredChangeSet=checkpoint.snapshot.revision!==snapshot.revision && adapter.rebaseCheckpoint
+            ? await adapter.rebaseCheckpoint(snapshot,checkpoint)
+            : {...checkpoint.changeSet,baseRevision:snapshot.revision,source:snapshot.source};
+          await checkCheckpointBase(workspace,restoredChangeSet?.changes??[]);
           try{await restoreCheckpoint(snapshot,restoredChangeSet,workspace,store);}
-          catch(error){if(['EEXIST','ENOTDIR','EISDIR','ENOTEMPTY'].includes(error.code))throw new AdapterError('repository_checkpoint_conflict');throw error;}
-          checkpointRecovery={attemptId:config.checkpointAttemptId,files:restoredChangeSet.changes.length,baseRevision:snapshot.revision};
+          catch(error){if(['EEXIST','ENOTDIR','EISDIR','ENOTEMPTY'].includes(error.code))throw new AdapterError('repository_checkpoint_merge_conflict');throw error;}
+          checkpointRecovery={attemptId:config.checkpointAttemptId,files:restoredChangeSet?.changes.length??0,baseRevision:snapshot.revision};
         }else if(task.reworkReason){
           const previousPublication=await store.read('change:'+task.logicalTaskId);
           check(previousPublication,'previous_publication_not_recorded');
