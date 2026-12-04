@@ -89,9 +89,29 @@ test('affected-test Git baseline has the pinned revision and no remote or captur
 test('lost GitHub create response reconciles the existing PR without rerunning or duplicate creation',async t=>{
   const f=await fixture(t),snapshot=await f.adapter.resolve({source:f.source});await f.adapter.prepare({snapshot,workspaceHandle:f.workspace});await writeFile(join(f.workspace,'app.txt'),'new\n');const {changeSet}=await f.adapter.collect({snapshot,workspaceHandle:f.workspace});const intent=await publicationIntent({taskId:'t',attemptId:'a',changeId:'c',snapshot,changeSet,title:'Title',description:'Description'});f.loseNextCreate();await assert.rejects(f.adapter.publish({intent}));const receipt=await f.adapter.publish({intent});assert.equal(receipt.review.id,'1');assert.equal(f.createCalls,1);
 });
-test('source or branch movement prevents destructive publication',async t=>{
-  const f=await fixture(t),snapshot=await f.adapter.resolve({source:f.source});await f.adapter.prepare({snapshot,workspaceHandle:f.workspace});await writeFile(join(f.workspace,'app.txt'),'new');const {changeSet}=await f.adapter.collect({snapshot,workspaceHandle:f.workspace});const intent=await publicationIntent({taskId:'t',attemptId:'a',changeId:'c',snapshot,changeSet,title:'Title',description:'Description'});
-  await writeFile(join(f.seed,'other.txt'),'concurrent');git(f.seed,'add','.');git(f.seed,'commit','-m','concurrent');git(f.seed,'push','origin','main');await assert.rejects(f.adapter.publish({intent}),/stale_target_base/);assert.equal(f.createCalls,0);
+for(const scenario of ['clean','conflict','rewritten','artifacts'])test('publication after target movement: '+scenario,async t=>{
+  const f=await fixture(t,scenario==='artifacts'?'artifacts':'github');
+  const snapshot=await f.adapter.resolve({source:f.source});
+  await f.adapter.prepare({snapshot,workspaceHandle:f.workspace});
+  await writeFile(join(f.workspace,'app.txt'),'verified edit');
+  const {changeSet}=await f.adapter.collect({snapshot,workspaceHandle:f.workspace});
+  const intent=await publicationIntent({taskId:'t',attemptId:'a',changeId:'c',snapshot,changeSet,title:'Title',description:'Description'});
+  if(scenario==='rewritten')git(f.seed,'checkout','--orphan','replacement');
+  await writeFile(join(f.seed,scenario==='conflict'?'app.txt':'other.txt'),'concurrent change');
+  git(f.seed,'add','.');git(f.seed,'commit','-m','target changes');
+  git(f.seed,'push','--force','origin','HEAD:main');
+  const target=git(f.seed,'rev-parse','HEAD');
+  if(scenario==='clean'){
+    const receipt=await f.adapter.publish({intent});
+    assert.equal(receipt.baseRevision,snapshot.revision);
+    assert.equal(git(f.root,'--git-dir='+f.origin,'rev-parse',receipt.review.revision+'^'),snapshot.revision);
+    assert.equal(git(f.root,'--git-dir='+f.origin,'rev-parse','main'),target);
+    assert.deepEqual(await f.adapter.publish({intent}),receipt);
+    assert.equal(f.createCalls,1);
+  }else{
+    await assert.rejects(f.adapter.publish({intent}),/stale_target_base/);
+    assert.equal(f.createCalls,0);
+  }
 });
 test('unsafe workspace symlinks and source bindings fail closed',async t=>{
   const f=await fixture(t),snapshot=await f.adapter.resolve({source:f.source});await f.adapter.prepare({snapshot,workspaceHandle:f.workspace});await rm(join(f.workspace,'app.txt'));await symlink('/etc/passwd',join(f.workspace,'app.txt'));await assert.rejects(f.adapter.collect({snapshot,workspaceHandle:f.workspace}),/unsafe_workspace/);
