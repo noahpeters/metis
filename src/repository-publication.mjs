@@ -1,6 +1,7 @@
 import {recoveryDelay,recoveryPolicy} from './native-recovery.mjs';
 import {latestAttemptSQL} from './native-task-board.mjs';
 import {uiEvidenceRequired} from './repository-adapters/ui-evidence.mjs';
+import {validatePublication} from './repository-adapters/contract.mjs';
 
 async function recoveryRunId(id, generation) {
   if(!generation)return id;
@@ -30,8 +31,27 @@ export async function executeRepositoryPublication(env,id){
   const recovering=prior.state==='recovering'||job.mode==='publish'&&prior.reason===uiEvidenceRequired;
   let returned;
   try{
+    // The publisher can commit the receipt before its execution container
+    // disappears. A replay of that container may retain only its lost reply.
+    let recorded;
+    if(job.mode==='publish'&&job.failures>0){
+      const row=await env.DB.prepare(`SELECT json_extract(e.value,'$.intent') AS intent,
+        json_extract(p.value,'$.receipt') AS receipt FROM repository_records e
+        JOIN repository_records p ON p.key='publication:'||json_extract(e.value,'$.intent.idempotencyKey')
+        WHERE e.key=? AND json_extract(e.value,'$.state')='completed'
+        AND json_extract(e.value,'$.intent.snapshot.source.adapter')='github'
+        AND json_extract(e.value,'$.intent.attemptId')=? AND json_extract(e.value,'$.intent.taskId')=?
+        AND json_type(p.value,'$.receipt')='object'`).bind('execution:'+job.attempt_id,job.attempt_id,job.task_id).first();
+      if(row){
+        recorded=JSON.parse(row.receipt);
+        validatePublication(recorded,JSON.parse(row.intent),['https://github.com']);
+      }
+    }
+    const observing=job.mode==='observe'||Boolean(recorded);
+    const runId=recorded?await recoveryRunId(id+':observe',job.failures):
+      recovering||observing?await recoveryRunId(id,job.failures):id;
     const receipt=await env.CODEX_RUNTIME.execute({
-      taskId:recovering||job.mode==='observe'?await recoveryRunId(id,job.failures):id,repositoryOperation:job.mode,
+      taskId:runId,repositoryOperation:observing?'observe':job.mode,
       ...(job.mode==='reconcile'?{reviewNumber:job.review_number}:{}),
       executionId:job.attempt_id,repositoryBinding:result.repository.binding,
       repositoryAuthority:JSON.parse(job.repository_authority_json??'null'),logicalTaskId:job.task_id,
@@ -46,7 +66,7 @@ export async function executeRepositoryPublication(env,id){
       artifacts_task_authority_changed:'Restore the original enrolled Artifacts repository authority.',
       repository_task_authority_changed:'Restore the original enrolled repository and target ref.',
     }[receipt.reason];
-    if(receipt.state==='blocked'&&intervention&&job.mode!=='observe') {
+    if(receipt.state==='blocked'&&intervention&&!observing) {
       returned={...result.repository,publication:{state:'blocked',reason:receipt.reason,retryable:true,detail:{
         message:'The recovery runner could not open the saved change.',
         evidence:{attemptId:job.attempt_id,code:receipt.reason,previous:prior.detail?.evidence},
@@ -58,9 +78,11 @@ export async function executeRepositoryPublication(env,id){
       returned=receipt.result.repository;
       const current=returned?.publication;
       if(!current)throw Error('Publication status unavailable');
-      if(job.mode==='observe'){
-        if(current.state!=='published'||current.receipt?.review?.id!==prior.receipt?.review?.id||
-          current.receipt?.review?.revision!==prior.receipt?.review?.revision||
+      if(observing){
+        const expected=recorded??prior.receipt;
+        if(current.state!=='published'||current.receipt?.review?.id!==expected?.review?.id||
+          current.receipt?.review?.revision!==expected?.review?.revision||
+          (recorded&&current.receipt?.idempotencyKey!==recorded.idempotencyKey)||
           !current.observation||current.observation.review.state==='unknown')throw Error('Review status unavailable');
         // A later lookup cannot erase an already proven deployment of this revision.
         const priorDeployment=prior.observation?.deployment;
