@@ -251,6 +251,12 @@ export async function executeContainerTask(container,task,auth,repositoryConfig,
       receipt.result??={};
       receipt.result.credentialCheckin=credentialReturned?'confirmed':'unconfirmed';
       delete receipt.result.credentialRecovery;
+      delete receipt.result.launchNotAccepted;
+      if(receipt.reason==='container_launch_unknown'&&pollEvidence?.lastPollStatus===404&&
+        finalCredential?.launchFenced===true&&finalCredential.sequence===0&&finalCredential.auth===auth&&
+        credentialReturned&&confirmedStop&&(!artifacts||artifactsRevocation==='confirmed')){
+        receipt.result.launchNotAccepted=true;
+      }
       const capabilityExpiresAtMs=repositoryConfig?.capabilityExpiresAtMs;
       if(!credentialReturned&&confirmedStop&&task.executionSlice!=null&&pollEvidence?.exit==='process_exited'&&
         (!artifacts||artifactsRevocation==='confirmed')&&Number.isSafeInteger(grant.expiresAt)&&grant.expiresAt>0&&

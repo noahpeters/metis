@@ -96,7 +96,7 @@ const server=createServer(async(req,res)=>{
       // Fence an unaccepted launch before certifying the original cache.
       used=true;
       acceptedAttempt=attempt;
-      finalCredential=auth?{sequence:0,auth}:null;
+      finalCredential=auth?{sequence:0,auth,launchFenced:true}:null;
       auth='';
     }
     if(finalCredential)return send(finalCredential);

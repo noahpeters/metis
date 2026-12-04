@@ -18,6 +18,11 @@ export function recoveryDelay(env,count) {
   return Math.min(p.max,p.base*2**Math.min(count,20));
 }
 export function transientReceipt(receipt) {
+  if(receipt.reason==='container_launch_unknown'){
+    const r=receipt.result;
+    return r?.launchNotAccepted===true && r.containerStopped===true && r.credentialCheckin==='confirmed'
+      && (r.artifactsCredentialRevocation===undefined || r.artifactsCredentialRevocation==='confirmed');
+  }
   if(receipt.reason==='artifacts_credential_broker_unavailable'){
     const result=receipt.result;
     return result?.containerStopped===true && result.credentialCheckin==='confirmed'
