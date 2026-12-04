@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {readFileSync,readdirSync} from 'node:fs';
 import {dayFor,dashboardSeries,dashboardForIdentity} from '../src/dashboard.mjs';
-import {timedCredentialWait} from '../runtime/cloud/credential-timing.mjs';
+import {checkoutCredential} from '../runtime/cloud/credential-checkout.mjs';
 import {allowedApiRequest,proxyApi} from '../src/ui/api.mjs';
 const time=s=>Date.parse(s)/1000;
 const now=time('2026-12-03T20:00:00Z');
@@ -49,9 +49,10 @@ test('historical measured waits are counted once only on an unambiguous Pacific 
 });
 
 test('credential timing includes transport retries and carries no secrets',async()=>{
-  let calls=0,ticks=[1000,9000];
-  const {grant,timing}=await timedCredentialWait({async waitForCredential(id,budget){assert.equal(id,"id");assert.equal(budget,30000);if(++calls<3)throw Error('secret');return {kind:'granted',auth:'secret'};}},'id',()=>ticks.shift());
-  assert.equal(grant.kind,'granted');assert.deepEqual(timing,{startedAtMs:1000,endedAtMs:9000});
+  let calls=0,now=1000;
+  const broker={async waitForCredential(id,budget){assert.equal(id,'id');assert.equal(budget,30000);if(++calls<3)throw Error('secret');return {kind:'granted',auth:'secret'};}};
+  const {grant,timing}=await checkoutCredential(broker,'id',{put:async()=>{}},{clock:()=>now,wait:async ms=>{now+=ms;}});
+  assert.equal(grant.kind,'granted');assert.deepEqual(timing,{startedAtMs:1000,endedAtMs:4000});
   assert.equal(JSON.stringify(timing).includes('secret'),false);
 });
 test('dashboard SQL backfill, prospective recovery trigger, auth and API filters',async()=>{

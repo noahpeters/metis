@@ -11,7 +11,9 @@ const screenshot = join(root, "output/playwright/metis-operations.png");
 const mobileScreenshot = join(root, "output/playwright/metis-operations-mobile.png");
 const taskId='11111111-1111-4111-8111-111111111111',attemptId='22222222-2222-4222-8222-222222222222';
 let progressRevision=1;
-const taskFixture=()=>({task:{id:taskId,number:123,title:'Sequential verification smoke test',state:'running',waiting_reason:'receipt_retry',phase:'ready',created_by:'fixture@from-trees.com',created_at:1,instructions:'README-only fixture',data:{}},dependencies:[],events:[],attempts:[{id:attemptId,state:'running',url:`/tasks/${taskId}/attempts/${attemptId}`,queued_at:1,execution_started_at:1,result:null,thread_id:'33333333-3333-4333-8333-333333333333',observed_progress:{running:true,updated_at:Math.floor(Date.now()/1000)-30,executionProgress:{elapsedMs:progressRevision*10000,idleMs:1000,lastEvent:'item.completed:command_execution',commandsTruncated:0,commands:[{hint:'pnpm_test',status:'running',startedMs:1000,elapsedMs:progressRevision*9000,outputTail:'Test suite progress '+progressRevision+' <script>window.injected=true</script>'}]}}}]});
+let credentialWaiting=true;
+const checkoutObservation=()=>({phase:credentialWaiting?'credential_wait':'credential_granted',startedAt:Date.now()-900000,updatedAt:Date.now()-900000,endedAt:credentialWaiting?null:Date.now(),waitMs:900000,transportAttempt:1,active:true});
+const taskFixture=()=>({task:{id:taskId,number:123,title:'Sequential verification smoke test',state:'running',waiting_reason:'receipt_retry',phase:'ready',created_by:'fixture@from-trees.com',created_at:1,instructions:'README-only fixture',data:{}},dependencies:[],events:[],attempts:[{id:attemptId,state:'running',url:`/tasks/${taskId}/attempts/${attemptId}`,queued_at:1,execution_started_at:1,result:null,credential_observation:checkoutObservation(),thread_id:credentialWaiting?null:'33333333-3333-4333-8333-333333333333',observed_progress:credentialWaiting?null:{running:true,updated_at:Math.floor(Date.now()/1000)-30,executionProgress:{elapsedMs:progressRevision*10000,idleMs:1000,lastEvent:'item.completed:command_execution',commandsTruncated:0,commands:[{hint:'pnpm_test',status:'running',startedMs:1000,elapsedMs:progressRevision*9000,outputTail:'Test suite progress '+progressRevision+' <script>window.injected=true</script>'}]}}}]});
 
 const contentTypes = { ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8" };
 const env = {
@@ -33,9 +35,9 @@ const env = {
       const attempts=[{id:attemptId,task_id:taskId,created_at:now-120,repository:'metis',ordinal:1}];
       return {status:200,body:JSON.stringify({...dashboardSeries({attempts,events:[{task_id:attemptId,state:'completed',created_at:now-60,sequence:1}],now,days:Number(options.days),repository:options.repository??null}),lifecycle:{published:0,deployed:0}})};
     },
-    async nativeTasks(email,method,path){return {status:200,body:JSON.stringify(path==='/api/tasks/board'?{cards:[
-      {id:taskId,number:123,title:'Review board layout',lane:'ready',repositoryBinding:'metis'},
-      {id:attemptId,number:124,title:'Verify the runner receipt',lane:'in_progress',state:'running',waiting_reason:'receipt_retry',repositoryBinding:'metis-sandbox'},
+    async nativeTasks(email,method,path){return {status:200,body:JSON.stringify(path.endsWith('/notes')?{notes:[],next:null}:path==='/api/tasks/board'?{cards:[
+      {id:taskId,number:123,title:'Review board layout',lane:'ready',state:'retry_wait',last_credential_wait:{phase:'credential_reauthorization_required',waitMs:30000},retry_at:Math.floor(Date.now()/1000)+60,repositoryBinding:'metis'},
+      {id:attemptId,number:124,title:'Verify the runner receipt',lane:'in_progress',state:'running',waiting_reason:'receipt_retry',credential_observation:checkoutObservation(),repositoryBinding:'metis-sandbox'},
       {id:'attention-fixture',number:125,title:'Resolve branch feedback',lane:'attention',repositoryBinding:'cabinitron'},
       {id:'completed-fixture',number:126,title:'Review the submitted update',lane:'completed',repositoryBinding:'metis'},
     ]}:path==='/api/tasks'?{tasks:[taskFixture().task],bindings:[],total:1,order_version:0}:taskFixture())};},
@@ -68,6 +70,9 @@ try {
   await board.getByRole("link",{name:"Review the submitted update metis"}).waitFor();
   await board.getByText('running · Waiting for Receipt', {exact:true}).waitFor();
   assert.equal(await board.getByText(/receipt retry/i).count(),0);
+  await board.getByText(/Waiting for credentials/).waitFor();
+  await board.getByText(/Reauthorize affected configured sessions/).waitFor();
+  await board.getByText(/Retry eligible after/).waitFor();
   assert.equal(await board.evaluate(node=>getComputedStyle(node).gridTemplateColumns.split(" ").length),4);
   assert.equal(failures.length, 0, failures.join("\n"));
   await mkdir(join(root, "output/playwright"), { recursive: true });
@@ -81,6 +86,18 @@ try {
   await assertReceiptWaiting(page);
   await page.goto(`http://127.0.0.1:${address.port}/tasks/${taskId}`,{waitUntil:'domcontentloaded'});
   await assertReceiptWaiting(page);
+  await page.getByRole('heading',{name:'Credential checkout',exact:true}).waitFor();
+  await page.getByText(/Waiting for credentials/).waitFor();
+  await page.getByText('No Codex thread observed yet.',{exact:true}).waitFor();
+  await page.getByRole('heading',{name:'Credential checkout',exact:true}).scrollIntoViewIfNeeded();
+  await page.screenshot({path:join(root,'output/playwright/metis-credential-wait.png'),fullPage:true});
+  await page.setViewportSize({width:390,height:844});
+  await page.getByRole('heading',{name:'Credential checkout',exact:true}).scrollIntoViewIfNeeded();
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
+  await page.screenshot({path:join(root,'output/playwright/metis-credential-wait-mobile.png'),fullPage:true});
+  await page.setViewportSize({width:1440,height:1000});
+  credentialWaiting=false;
+  await page.getByText(/Credentials granted; checkout finished/).waitFor({timeout:10000});
   await page.getByRole('heading',{name:'Execution progress',exact:true}).waitFor();
   assert.ok((await page.getByText(/updates may be stale/).count())>0);
   await page.getByText('Command timeline and diagnostic output', {exact:true}).click();

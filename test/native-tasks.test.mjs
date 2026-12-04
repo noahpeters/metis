@@ -703,8 +703,10 @@ test('unknown runners do not starve later retirement checks across reconciliatio
 test('safe transient receipt backs off durably and recovers with a new attempt; original evidence survives',async t=>{
   const f=fixture(t),id=await f.create();await f.action(id,'ready');await reconcileNativeTasks(f.env);
   const first=(await f.get(id)).attempts[0].id,execute=f.env.CODEX_RUNTIME.execute;
-  f.env.CODEX_RUNTIME.execute=async()=>({state:'blocked',reason:'credential_broker_unavailable',result:{containerStopped:true}});
+  f.env.CODEX_RUNTIME.execute=async()=>({state:'blocked',reason:'credential_broker_unavailable',result:{containerStopped:true,credentialWait:{outcome:'credential_broker_unavailable',waitMs:3000}}});
   await deliver(f,first);let detail=await f.get(id);assert.equal(detail.task.state,'retry_wait');assert.ok(detail.attempts[0].retry_at);
+  const card=(await (await f.request('GET','/board')).json()).cards.find(card=>card.id===id);
+  assert.deepEqual(card.last_credential_wait,{phase:'credential_broker_unavailable',waitMs:3000});assert.ok(card.retry_at);
   await reconcileNativeTasks(f.env);assert.equal((await f.get(id)).attempts.length,1);
   f.sql.prepare('UPDATE native_task_attempts SET retry_at=unixepoch()-1 WHERE id=?').run(first);
   await worker.scheduled(null,{...f.env});detail=await f.get(id);assert.equal(detail.attempts.length,2);assert.equal(detail.attempts[0].retry_count,1);
@@ -741,6 +743,8 @@ test('pre-grant credential waits retry after backoff and keep uncertainty blocke
   f.env.CODEX_RUNTIME.execute=async()=>({state:'blocked',reason,result:{containerStopped:true,credentialWait:{outcome:reason,waitMs:30000}}});
   await deliver(f,attempt);
   assert.equal((await f.get(id)).task.state,'retry_wait');
+  const waitCard=(await (await f.request('GET','/board')).json()).cards.find(card=>card.id===id);
+  assert.deepEqual(waitCard.last_credential_wait,{phase:reason,waitMs:30000});assert.ok(waitCard.retry_at);
   f.sql.prepare('UPDATE native_task_attempts SET retry_at=unixepoch()-1 WHERE id=?').run(attempt);
   await reconcileNativeTasks(f.env);
   f.env.CODEX_RUNTIME.execute=run;
@@ -1908,4 +1912,40 @@ test('failed runtime diagnostic append cannot prevent durable genuine blocker re
   assert.equal(detail.attempts[0].result.runtimeNoteWriteFallback.posted,false);
   assert.match(detail.attempts[0].result.runtimeNoteWriteFallback.intendedNote,/task_agent_blocked/);
   assert.doesNotMatch(JSON.stringify(detail),/private database diagnostics/);
+});
+
+test('live credential wait reaches Operations, task detail and MCP while holding the single admission slot',async t=>{
+  const {checkoutCredential,credentialObservationKey}=await import('../runtime/cloud/credential-checkout.mjs');
+  const {executeStandaloneCodex}=await import('../src/standalone-codex.mjs');
+  const f=fixture(t),id=await f.create('Waiting for sign-in'),other=await f.create('Next task');
+  f.env.NATIVE_CODEX_CAPACITY='1';
+  await f.action(id,'ready');await f.action(other,'ready');
+  const attempt=crypto.randomUUID();assert.equal((await f.action(id,'start',{attempt_id:attempt})).status,202);
+  const rows=new Map(),storage={async put(k,v){rows.set(k,v);}};
+  let authorize,checkouts=0,executions=0;const original=f.env.CODEX_RUNTIME.execute;
+  f.env.CODEX_RUNTIME.credentialObservation=async requested=>{assert.equal(requested,attempt);return {...rows.get(credentialObservationKey),auth:'private-auth'};};
+  f.env.CODEX_RUNTIME.execute=async task=>{
+    const result=await checkoutCredential({waitForCredential:async()=>{checkouts++;return new Promise(resolve=>{authorize=()=>resolve({kind:'granted',auth:'private-auth'});});}},attempt,storage);
+    assert.equal(result.grant.auth,'private-auth');executions++;
+    return original(task);
+  };
+  const pending=executeStandaloneCodex(f.env,attempt);await new Promise(setImmediate);
+  assert.equal(executions,0);assert.equal(checkouts,1);
+  let detail=await f.get(id);
+  assert.equal(detail.task.state,'running');assert.equal(detail.attempts[0].thread_id,null);
+  assert.equal(detail.attempts[0].credential_observation.phase,'credential_wait');
+  assert.doesNotMatch(JSON.stringify(detail),/private-auth/);
+  const board=await (await f.request('GET','/board')).json();
+  assert.equal(board.cards.find(c=>c.id===id).credential_observation.phase,'credential_wait');
+  assert.equal((await f.action(other,'start',{attempt_id:crypto.randomUUID()})).status,409);
+  const call=async(name,args)=>(await (await chatgptMcp('tester@from-trees.com',{jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}},f.env)).json()).result.structuredContent;
+  assert.equal((await call('get_execution_attempt',{task_id:id,attempt_id:attempt})).credentialObservation.phase,'credential_wait');
+  assert.equal((await call('get_task',{task_id:id})).attempts[0].credentialObservation.phase,'credential_wait');
+  assert.equal((await call('get_operations_board',{})).lanes.in_progress[0].credential_observation.phase,'credential_wait');
+  authorize();await pending;detail=await f.get(id);
+  assert.equal(checkouts,1);assert.equal(executions,1);assert.equal(detail.task.state,'completed');
+  assert.equal(detail.attempts[0].credential_observation.phase,'credential_granted');
+  assert.equal(detail.attempts[0].credential_observation.active,false);
+  f.env.CODEX_RUNTIME.credentialObservation=async()=>{throw Error('private-auth');};
+  assert.deepEqual((await f.get(id)).attempts[0].credential_observation,{available:false});
 });
