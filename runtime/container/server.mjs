@@ -24,6 +24,9 @@ let invokedCodex=false;
 let acceptedAttempt;
 let asyncAttempt;
 let executionResult;
+let awaitingReceiptDelivery=false;
+let draining=false;
+let closing=false;
 const execute=(task,auth,options)=>{
   invokedCodex=true;
   return runCodex(task,auth,{...options,onCredentialSnapshot:observeCredential});
@@ -46,6 +49,14 @@ async function executeTask(task) {
 // Container DO can route to this port; the runtime Worker has no public route.
 const server=createServer(async(req,res)=>{
   const send=(body,status=200)=>{res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify(body));};
+  const sendReceipt=value=>{
+    res.once('finish',()=>{
+      if(!awaitingReceiptDelivery)return;
+      awaitingReceiptDelivery=false;
+      if(draining)setTimeout(closeServer,5000).unref();
+    });
+    send(value);
+  };
   if(req.url==='/health')return send({ok:true});
   if(['/execute','/execution-result','/credential-update','/credential-return'].includes(req.url)&&
       !publisherConfig&&(!runnerKey||req.headers['x-metis-runner-key']!==runnerKey)){
@@ -54,7 +65,7 @@ const server=createServer(async(req,res)=>{
   if(req.method==='GET'&&req.url==='/execution-result'&&!publisherConfig){
     res.setHeader('cache-control','no-store');
     if(!asyncAttempt||req.headers['x-metis-attempt']!==asyncAttempt)return send({state:'not_started'},404);
-    return executionResult?send(executionResult):send({state:'running'},202);
+    return executionResult?sendReceipt(executionResult):send({state:'running'},202);
   }
   if(req.url==='/artifacts-credential'){
     const key=req.headers['x-metis-artifacts-delivery'];
@@ -108,24 +119,36 @@ const server=createServer(async(req,res)=>{
     if(typeof task.taskId!=='string'||typeof task.instructions!=='string'||!task.instructions.trim()||task.instructions.length>10000)return send({error:'invalid task'},400);
     used=true;
     acceptedAttempt=task.taskId;
+    awaitingReceiptDelivery=true;
     res.setHeader('cache-control','no-store');
     if(task.repositoryBinding&&req.headers['x-metis-execution-mode']==='poll') {
       asyncAttempt=task.taskId;
       void executeTask(task).then(result=>{executionResult=result;});
       return send({state:'running'},202);
     }
-    send(await executeTask(task));
+    sendReceipt(await executeTask(task));
   }catch {send({state:'blocked',reason:'runtime_request_error'},500);}
   finally{if(!asyncAttempt)artifactsInbox=undefined;}
 });
 // Explicit handlers are required when Node is the container's PID 1.
-const shutdown=()=>{
+function closeServer(){
+  if(closing)return;
+  closing=true;
   auth='';
   server.close(()=>process.exit(0));
   server.closeAllConnections();
   setTimeout(()=>process.exit(1),2000).unref();
+}
+const shutdown=()=>{
+  if(!awaitingReceiptDelivery)return closeServer();
+  if(draining)return;
+  draining=true;
+  // A rollout can signal PID 1 before the supervisor has the final cache.
+  // Keep the accepted task and its private receipt endpoints alive during
+  // Cloudflare's 15-minute drain window. The single-use launch stays fenced.
+  setTimeout(closeServer,14*60_000).unref();
 };
-process.once('SIGTERM',shutdown);process.once('SIGINT',shutdown);
+process.on('SIGTERM',shutdown);process.on('SIGINT',shutdown);
 server.listen(Number(process.env.PORT??8080),'0.0.0.0',()=>{
   // IPC is present only in the subprocess lifecycle test; production logs stay empty.
   process.send?.({port:server.address().port});

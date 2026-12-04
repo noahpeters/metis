@@ -77,3 +77,26 @@ test('the private credential return atomically fences an unaccepted launch',asyn
     await exited;
   }
 });
+
+test('a rollout signal preserves the accepted task credential and receipt until collection',async()=>{
+  const key=crypto.randomUUID(),auth='synthetic-credential';
+  const child=fork(fileURLToPath(new URL('../runtime/container/server.mjs',import.meta.url)),[],{
+    env:{PATH:process.env.PATH,PORT:'0',METIS_CREDENTIAL_JSON:auth,METIS_RUNNER_KEY:key},stdio:['ignore','ignore','ignore','ipc'],
+  });
+  const exited=new Promise(resolve=>child.once('exit',resolve));
+  const timeout=setTimeout(()=>child.kill('SIGKILL'),10000);
+  try{
+    const {port}=await new Promise((resolve,reject)=>{child.once('message',resolve);child.once('error',reject);});
+    const host='http://127.0.0.1:'+port,headers={'x-metis-runner-key':key,'x-metis-attempt':'fixture'};
+    const launch={method:'POST',headers:{...headers,'x-metis-execution-mode':'poll'},
+      body:JSON.stringify({taskId:'fixture',instructions:'Verify',repositoryBinding:'fixture'})};
+    assert.equal((await fetch(host+'/execute',launch)).status,202);
+    child.kill('SIGTERM');
+    assert.equal((await fetch(host+'/execute',launch)).status,409);
+    assert.deepEqual(await (await fetch(host+'/credential-return',{method:'POST',headers})).json(),{sequence:0,auth});
+    const value=await (await fetch(host+'/execution-result',{headers})).json();
+    assert.equal(value.receipt.reason,'repository_binding_not_configured');
+    assert.deepEqual(value.credential,{sequence:0,auth});
+    child.kill('SIGTERM');await exited;
+  }finally{clearTimeout(timeout);child.kill('SIGKILL');}
+});
