@@ -1,8 +1,9 @@
-import {repositoryInstallation, githubTrackingOptions, discoveryPermissions, missingPublishingPermissions, writePermissions, githubAppCredentials, publicGithubTrackingOptions} from './github-installation.mjs';
+import {githubHeaders, repositoryInstallation, githubTrackingOptions, discoveryPermissions, missingPublishingPermissions, writePermissions, githubAppCredentials, publicGithubTrackingOptions} from './github-installation.mjs';
 import {bindingPattern,loadRegistration,listRegistrations,parseRegistration,parseRepositoryDiscovery} from './repository-registration.mjs';
 import {cabinitronRepository,cabinitronReviewOrigin,cabinitronReviewPurpose,cabinitronReviewRequest} from '../runtime/repositories/cabinitron-review.mjs';
 import {createGithubAppJwt} from './github.mjs';
 import {repositoryLeaseSeconds,repositoryCapabilitySeconds,repositoryExecutionTimeoutMs} from '../runtime/repositories/deadline.mjs';
+import {checkpointSelectionSQL} from './execution-recovery.mjs';
 const uuid=/^[a-f0-9-]{36}$/;
 const json=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'content-type':'application/json','cache-control':'no-store'}});
 function requireValue(condition){if(!condition)throw Error('repository_service_rejected');}
@@ -82,24 +83,7 @@ export function repositoryBinding(env,binding){
 async function priorCheckpointAttempt(db,task) {
   // Do not replay work from before a completion or a confirmed checkpoint
   // conflict. The next retry starts clean and can save a new checkpoint.
-  const row=await db.prepare(`
-    SELECT prior.id FROM native_task_attempts current
-    JOIN native_task_attempts prior ON prior.task_id=current.task_id AND prior.rowid<current.rowid
-    JOIN standalone_tasks run ON run.id=prior.id
-    JOIN repository_records record ON record.key='execution:'||prior.id
-    WHERE current.id=? AND current.task_id=? AND current.rework_reason IS NULL AND prior.rework_reason IS NULL
-      AND run.state IN ('blocked','failed') AND json_extract(run.result_json,'$.containerStopped')=1
-      AND ((json_extract(record.value,'$.state') IN ('blocked','failed','checkpointed') AND json_type(record.value,'$.changeSet')='object')
-        OR (json_extract(record.value,'$.state')='running' AND json_type(record.value,'$.previousCheckpoint')='object'))
-      AND NOT EXISTS (
-        SELECT 1 FROM native_task_attempts intervening JOIN standalone_tasks outcome ON outcome.id=intervening.id
-        WHERE intervening.task_id=current.task_id AND intervening.rowid>prior.rowid AND intervening.rowid<current.rowid
-          AND (outcome.state='completed' OR (
-            outcome.state='blocked' AND outcome.error='Cloud runtime: repository_checkpoint_conflict'
-            AND json_extract(outcome.result_json,'$.containerStopped')=1
-          ))
-      )
-    ORDER BY prior.rowid DESC LIMIT 1`).bind(task.taskId,task.logicalTaskId).first();
+  const row=await db.prepare(`SELECT (${checkpointSelectionSQL()}) AS id FROM native_task_attempts current WHERE current.id=? AND current.task_id=?`).bind(task.taskId,task.logicalTaskId).first();
   return row?.id??null;
 }
 export async function prepareRepositoryExecution(env,binding,task){
@@ -330,4 +314,34 @@ export async function repositoryServiceFetch(request,env,{fetchImpl=fetch,publis
     if(['publish','update','reconcile'].includes(body.operation))await requireGrantedContent(env,objectScope(claims),body.intent);
     const value=await publish({claims,operation:body.operation,intent:body.intent,publication:body.publication});if(value.ok)await grantReturnedContent(env,objectScope(claims),value.value);return json(value);
   }catch{return json({error:'repository_service_rejected'},403);}
+}
+
+// Read-only provider probe; no execution runner or subscription credential is needed.
+export async function repositoryReworkStatus(env,binding,{taskId,publication,repositoryAuthority},fetchImpl=fetch) {
+  let auth,config;
+  try {
+    config=repositoryBinding(env,binding);
+    requireAuthority(repositoryAuthority,config);
+    if(publication?.taskId!==taskId||publication.repository!==config.source.repository||publication.adapter!==config.source.adapter||publication.targetRef!==config.source.ref)return {ok:false,blocker:'Queued review repository or target differs from the enrolled binding. Restore the original binding before Unblock.'};
+    if(config.source.adapter!=='github')return {ok:false,blocker:'Provider does not support atomic same-review updates.'};
+    const reviewId=String(publication.review?.id);
+    if(!/^[1-9]\d*$/.test(reviewId))return {ok:false,blocker:'The submitted review has no valid GitHub pull request number.'};
+    auth=await providerObservationAuthorization(env,config,fetchImpl);
+    const response=await fetchImpl('https://api.github.com/repos/'+config.source.repository+'/pulls/'+reviewId,{
+      headers:githubHeaders('Bearer '+auth.token),redirect:'error',signal:AbortSignal.timeout(5000),
+    });
+    if(!response.ok)return {ok:false};
+    const row=await response.json();
+    if(String(row.number)!==reviewId||!['open','closed'].includes(row.state)||typeof row.merged!=='boolean')return {ok:false};
+    if(row.merged)return {ok:false,blocker:'Review is merged. Create a new task for follow-up work.'};
+    if(row.state==='closed')return {ok:false,blocker:'Review is closed. Ask the owner to reopen it, then Unblock.'};
+    if(row.head?.sha!==publication.review.revision||row.base?.ref!==publication.targetRef||row.head?.repo?.full_name!==publication.repository||row.base?.repo?.full_name!==publication.repository)
+      return {ok:false,blocker:'Review head or target changed. Reconcile the existing review before Unblock.'};
+    return {ok:true};
+  } catch(error) {
+    if(['repository_task_authority_changed','artifacts_task_authority_changed','artifacts_task_authority_missing'].includes(error.message))return {ok:false,blocker:'Repository authority changed. Restore the original enrolled repository and target before Unblock.'};
+    return {ok:false};
+  } finally {
+    if(auth?.token&&config&&githubAppFor(env,config))await fetchImpl('https://api.github.com/installation/token',{method:'DELETE',redirect:'manual',headers:{authorization:'Bearer '+auth.token,'user-agent':'metis','x-github-api-version':'2022-11-28'},signal:AbortSignal.timeout(5000)}).catch(()=>{});
+  }
 }
