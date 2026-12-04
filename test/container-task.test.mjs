@@ -101,7 +101,7 @@ test('a polled run uses the final credential receipt and confirms shutdown',asyn
   const receipt=await executeContainerTask(runner,task,'synthetic',{},{
     grant:{slot:1,leaseId:'synthetic-lease'},broker:{async checkin(...args){calls.push(args);return true;}},
   });
-  assert.deepEqual(calls,['POST','GET','stop',['t',1,'synthetic-lease','synthetic-checkin',2]]);
+  assert.deepEqual(calls,['POST','GET',['t',1,'synthetic-lease','synthetic-checkin',2],'stop']);
   assert.equal(receipt.result.credentialCheckin,'confirmed');
   assert.equal(receipt.result.containerStopped,true);
   assert.equal(receipt.result.containerPoll.exit,'receipt');
@@ -185,9 +185,29 @@ test('a lost check-in reply is reconciled, while an unconfirmed return blocks co
     }),task,'original',undefined,{broker,grant:{slot:1,leaseId:'lease'}});
     assert.equal(receipt.state,status==='returned'?'completed':'blocked');
     assert.equal(receipt.result.credentialCheckin,status==='returned'?'confirmed':'unconfirmed');
-    assert.equal(checkins,status==='returned'?1:3);
+    assert.equal(checkins,status==='returned'?1:6);
     if(status==='active')assert.equal(receipt.reason,'credential_return_unconfirmed');
   }
+});
+
+test('a transient final-file read can recover the rotated credential before stopping the runner',async()=>{
+  let reads=0,returned=false;
+  const receipt=await executeContainerTask(controller({
+    async fetchRunning(request){
+      if(request.url.endsWith('/execute'))return new Response(null,{status:403});
+      assert.equal(new URL(request.url).pathname,'/credential-return');
+      assert.equal(request.headers.get('x-metis-attempt'),'t');
+      return ++reads===1?new Response(null,{status:503}):Response.json({sequence:2,auth:'synthetic-rotated'});
+    },
+    async stop(){assert.equal(returned,true);},
+  }),task,'synthetic-original',{},{
+    grant:{slot:1,leaseId:'lease'},broker:{async checkin(id,slot,lease,auth,sequence){
+      assert.deepEqual([auth,sequence],['synthetic-rotated',2]);returned=true;return true;
+    }},
+  });
+  assert.equal(reads,2);
+  assert.equal(receipt.result.credentialCheckin,'confirmed');
+  assert.equal(receipt.reason,'container_http_403');
 });
 
 test('an accepted launch with no final credential never returns an older snapshot',async()=>{
@@ -227,7 +247,7 @@ test('long repository execution extends the request deadline while standalone pr
   assert.deepEqual(values,[780000,2280000,120000]);
 });
 
-test('broker receives a private in-flight credential event and final check-in after shutdown',async()=>{
+test('broker receives a private in-flight credential event and final check-in before shutdown',async()=>{
   const updated='synthetic-refreshed-file';
   const grant={slot:2,leaseId:'lease'};
   const calls=[];
@@ -247,8 +267,8 @@ test('broker receives a private in-flight credential event and final check-in af
   const receipt=await executeContainerTask(instance,task,'synthetic-initial-file',undefined,{broker,grant});
   assert.deepEqual(calls,[
     ['checkpoint','t',2,'lease',1,updated],
-    ['stop'],
     ['checkin','t',2,'lease',updated,1],
+    ['stop'],
   ]);
   assert.equal(receipt.result.authSource,'credential_broker');
   assert.doesNotMatch(JSON.stringify(receipt),/synthetic|lease/);

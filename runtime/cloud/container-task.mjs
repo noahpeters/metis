@@ -116,6 +116,28 @@ export async function pollRepositoryExecution(fetch,task,headers,timeoutMs,{
 
 const validCredential = value=>typeof value?.auth==='string'&&Number.isSafeInteger(value.sequence)&&value.sequence>=0;
 
+async function readFinalCredential(fetch,attemptId){
+  // Repeating this fenced read cannot launch a task or rotate its credential.
+  for(const delay of [0,250,750,1500]){
+    if(delay)await new Promise(resolve=>setTimeout(resolve,delay));
+    try{
+      const response=await fetch(new Request('http://container/credential-return',{
+        method:'POST',headers:{'x-metis-attempt':attemptId},signal:AbortSignal.timeout(5000),
+      }));
+      if(response.status===200){
+        const credential=await response.json();
+        if(validCredential(credential))return credential;
+        return null;
+      }
+      await response.body?.cancel();
+      if(![202,204,408,429,500,502,503,504].includes(response.status))break;
+    }catch(error){
+      if(error?.message==='container_process_exited')break;
+    }
+  }
+  return null;
+}
+
 export async function confirmCredentialReturn(broker,requestId,grant,credential){
   const {slot,leaseId}=grant;
   for(let attempt=0;attempt<3;attempt++){
@@ -193,17 +215,13 @@ export async function executeContainerTask(container,task,auth,repositoryConfig,
       else {
         // Final credential delivery is independent of the task receipt. The
         // runner can also fence and close a launch that never reached it.
-        try {
-          const response=await fetchActive(new Request('http://container/credential-return',{
-            method:'POST',headers:{'x-metis-attempt':task.taskId},signal:AbortSignal.timeout(5000),
-          }));
-          if(response.status===200){
-            const credential=await response.json();
-            if(validCredential(credential))finalCredential=credential;
-          }else await response.body?.cancel();
-        }catch{}
+        finalCredential=await readFinalCredential(fetchActive,task.taskId);
       }
     }
+    // Once the single-use CLI has finished, commit its immutable final file
+    // before repository cleanup or container shutdown can interrupt delivery.
+    if(broker&&phase!=='startup'&&!credentialReturned&&validCredential(finalCredential))
+      credentialReturned=await confirmCredentialReturn(broker,requestId,grant,finalCredential);
     if(delivery)artifactsRevocation=(await delivery.finish()).kind==='closed'?'confirmed':'pending';
   }
   receipt??={state:'blocked',reason:'container_receipt_missing'};
