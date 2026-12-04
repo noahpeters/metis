@@ -1,12 +1,11 @@
 name: CI
 
 on:
-  pull_request:
   push:
     branches: [main]
 
 concurrency:
-  group: metis-${{ github.event_name == 'push' && github.ref || github.run_id }}
+  group: metis-${{ github.ref }}
   queue: max
 
 permissions:
@@ -19,98 +18,11 @@ env:
   TF_VAR_cloudflare_account_id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
 
 jobs:
-  verify:
-    concurrency:
-      group: metis-verify-${{ github.ref }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-      - run: npm ci
-      - run: npm run verify
-      - name: Build pinned Codex runtime image (no credentials or inference)
-        run: |
-          docker build --platform linux/amd64 -f runtime/container/Dockerfile -t metis-codex-runtime:test .
-          docker run --rm metis-codex-runtime:test codex --version
-          docker run --rm metis-codex-runtime:test pnpm --version
-          docker run --rm metis-codex-runtime:test codex exec --help
-          docker run --rm metis-codex-runtime:test node --input-type=module -e 'await import("./runtime/repositories/run.mjs"); await import("./runtime/repositories/publisher.mjs");'
-          docker run --rm metis-codex-runtime:test node -e 'const {chromium}=require("/usr/local/lib/node_modules/playwright"); (async()=>{const browser=await chromium.launch({headless:true});const page=await browser.newPage();await page.setContent("<h1>Capture smoke test</h1>");const image=await page.screenshot();if(image[0]!==137||image[1]!==80)throw Error("PNG required");await browser.close();})().catch(()=>process.exit(1));'
-      - name: Install browser
-        run: npx playwright install --with-deps chromium
-      - name: Verify npm registry and browser access inside the pinned Linux sandbox
-        run: |
-          codex_package=$(sed -nE 's/.*(@openai\/codex@[0-9.]+).*/\1/p' runtime/container/Dockerfile)
-          pnpm_package=$(sed -nE 's/.* (pnpm@[0-9.]+).*/\1/p' runtime/container/Dockerfile)
-          test -n "$codex_package" && test -n "$pnpm_package"
-          npm install --prefix "$RUNNER_TEMP/metis-cli" --no-audit --no-fund "$codex_package" "$pnpm_package"
-          # Run on the disposable Linux worker instead of nesting bubblewrap
-          # inside Docker. Ubuntu can restrict unprivileged user namespaces.
-          if ! unshare --user --map-root-user true 2>/dev/null; then
-            flag=kernel.apparmor_restrict_unprivileged_userns
-            original=$(sysctl -n "$flag")
-            trap 'sudo sysctl -q -w "$flag=$original"' EXIT
-            sudo sysctl -q -w "$flag=0"
-          fi
-          env -i PATH="$RUNNER_TEMP/metis-cli/node_modules/.bin:$PATH" \
-            PLAYWRIGHT_BROWSERS_PATH="$HOME/.cache/ms-playwright" node test/real-runtime/package-registry.mjs
-      - name: Verify rendered administration UI
-        run: npm run test:ui:visual
-      - name: Verify D1-to-UI round trips
-        run: npm run test:full-stack
-      - name: Upload administration UI screenshot
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: metis-administration-ui
-          path: output/playwright/metis-operations.png
-          if-no-files-found: error
-      - name: Upload full-stack diagnostics
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: metis-full-stack-diagnostics
-          path: output/full-stack/
-          if-no-files-found: warn
-
-  terraform-plan:
-    concurrency:
-      group: metis-plan-${{ github.ref }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    needs: verify
-    runs-on: ubuntu-latest
-    environment: production
-    steps:
-      - uses: actions/checkout@v4
-      - uses: hashicorp/setup-terraform@v3
-        with:
-          terraform_version: 1.16.0
-      - name: Terraform format
-        run: terraform -chdir=infra/production fmt -check
-      - name: Initialize Terraform
-        run: terraform -chdir=infra/production init
-      - name: Discover existing Access applications
-        run: node infra/production/import-existing-access.mjs
-      - name: Validate infrastructure
-        run: terraform -chdir=infra/production validate
-      - name: Read-only production plan
-        run: terraform -chdir=infra/production plan -out=/tmp/production.tfplan
-      - name: Record plan
-        run: |
-          echo "### Terraform production plan" >> "$GITHUB_STEP_SUMMARY"
-          echo "Commit: \`${GITHUB_SHA}\`" >> "$GITHUB_STEP_SUMMARY"
-          terraform -chdir=infra/production show -no-color /tmp/production.tfplan | tail -n 1 >> "$GITHUB_STEP_SUMMARY"
-
   terraform-apply:
     permissions:
       contents: read
       actions: read
     if: github.event_name == 'push'
-    needs: terraform-plan
     runs-on: ubuntu-latest
     environment: production
     outputs:
@@ -121,6 +33,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Verify independent checks for this exact merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/wait-for-merge-checks.mjs
       - &release-order
         name: Verify release order
         env:
@@ -158,7 +74,7 @@ jobs:
       contents: read
       actions: read
     if: github.event_name == 'push'
-    needs: [verify, terraform-apply]
+    needs: terraform-apply
     runs-on: ubuntu-latest
     environment: production
     env:
