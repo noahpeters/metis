@@ -2,8 +2,8 @@ import {createHash,randomUUID} from 'node:crypto';
 import {mkdir,readFile,writeFile,rename,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 export const sha256=bytes=>createHash('sha256').update(bytes).digest('hex');
-export class AdapterError extends Error {constructor(code){super(code);this.code=code;}}
-export const check=(condition,code)=>{if(!condition)throw new AdapterError(code);};
+import {check,AdapterError} from './errors.mjs';
+export {check,AdapterError};
 // Local implementation for tests or an explicitly durable mounted volume.
 // Cloud containers must use a durable content/ledger service, not /tmp.
 export class FileRepositoryStore {

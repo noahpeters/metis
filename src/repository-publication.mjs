@@ -1,7 +1,7 @@
 import {recoveryDelay,recoveryPolicy} from './native-recovery.mjs';
 import {latestAttemptSQL} from './native-task-board.mjs';
 import {uiEvidenceRequired} from './repository-adapters/ui-evidence.mjs';
-import {validatePublication} from './repository-adapters/contract.mjs';
+import {validateObservation,validatePublication} from './repository-adapters/contract.mjs';
 
 async function recoveryRunId(id, generation) {
   if(!generation)return id;
@@ -29,7 +29,7 @@ export async function executeRepositoryPublication(env,id){
   const result=JSON.parse(job.result_json),data=JSON.parse(job.data_json);
   const prior=result.repository.publication;
   const recovering=prior.state==='recovering'||job.mode==='publish'&&prior.reason===uiEvidenceRequired;
-  let returned;
+  let returned,diagnostic=null;
   try{
     // The publisher can commit the receipt before its execution container
     // disappears. A replay of that container may retain only its lost reply.
@@ -43,55 +43,65 @@ export async function executeRepositoryPublication(env,id){
         AND json_extract(e.value,'$.intent.attemptId')=? AND json_extract(e.value,'$.intent.taskId')=?
         AND json_type(p.value,'$.receipt')='object'`).bind('execution:'+job.attempt_id,job.attempt_id,job.task_id).first();
       if(row){
+        diagnostic='recorded_receipt_validation';
         recorded=JSON.parse(row.receipt);
         validatePublication(recorded,JSON.parse(row.intent),['https://github.com']);
       }
     }
-    const observing=job.mode==='observe'||Boolean(recorded);
-    const runId=recorded?await recoveryRunId(id+':observe',job.failures):
-      recovering||observing?await recoveryRunId(id,job.failures):id;
-    const receipt=await env.CODEX_RUNTIME.execute({
-      taskId:runId,repositoryOperation:observing?'observe':job.mode,
-      ...(job.mode==='reconcile'?{reviewNumber:job.review_number}:{}),
-      executionId:job.attempt_id,repositoryBinding:result.repository.binding,
-      repositoryAuthority:JSON.parse(job.repository_authority_json??'null'),logicalTaskId:job.task_id,
-      instructions:job.instructions,reworkReason:job.rework_reason??null,review:{title:job.title,description:data.reviewDescription??job.title},
-    });
-    const intervention={
-      publication_execution_not_found:'Restore the original completed change package from repository storage.',
-      execution_outcome_unknown:'Restore the original completed change package and verified execution record.',
-      repository_binding_not_configured:'Restore the enrolled repository binding and its access, then retry publication.',
-      artifacts_credential_broker_unconfigured:'Configure the Artifacts read credential broker for the enrolled repository.',
-      artifacts_task_authority_missing:'Use an attempt with verified original Artifacts repository authority.',
-      artifacts_task_authority_changed:'Restore the original enrolled Artifacts repository authority.',
-      repository_task_authority_changed:'Restore the original enrolled repository and target ref.',
-    }[receipt.reason];
-    if(receipt.state==='blocked'&&intervention&&!observing) {
-      returned={...result.repository,publication:{state:'blocked',reason:receipt.reason,retryable:true,detail:{
-        message:'The recovery runner could not open the saved change.',
-        evidence:{attemptId:job.attempt_id,code:receipt.reason,previous:prior.detail?.evidence},
-        whyAutomationStopped:'The recovery runner has no verified access to the original completed change package.',
-        requiredAction:intervention,
-      }}};
+    if(recorded){
+      diagnostic='recorded_review_provider_read';
+      const observation=await env.CODEX_RUNTIME.observeRecordedGithubReview(result.repository.binding,{
+        taskId:job.task_id,publication:recorded,repositoryAuthority:JSON.parse(job.repository_authority_json??'null'),
+      });
+      diagnostic='recorded_review_identity_validation';
+      validateObservation(observation,recorded);
+      if(observation.review.state==='unknown')throw Error('Recorded review could not be verified');
+      returned={...result.repository,canRework:observation.review.state==='open',publication:{state:'published',receipt:recorded,observation}};
     }else{
-      if(receipt.state!=='completed'||receipt.result?.taskId!==job.attempt_id||receipt.result.containerStopped!==true)throw Error('Repository publication receipt unavailable');
-      returned=receipt.result.repository;
-      const current=returned?.publication;
-      if(!current)throw Error('Publication status unavailable');
-      if(observing){
-        const expected=recorded??prior.receipt;
-        if(current.state!=='published'||current.receipt?.review?.id!==expected?.review?.id||
-          current.receipt?.review?.revision!==expected?.review?.revision||
-          (recorded&&current.receipt?.idempotencyKey!==recorded.idempotencyKey)||
-          !current.observation||current.observation.review.state==='unknown')throw Error('Review status unavailable');
-        // A later lookup cannot erase an already proven deployment of this revision.
-        const priorDeployment=prior.observation?.deployment;
-        if(priorDeployment?.state==='succeeded'&&priorDeployment.revision===current.observation.integration.revision)
-          current.observation.deployment=priorDeployment;
+      const observing=job.mode==='observe';
+      const runId=recovering||observing?await recoveryRunId(id,job.failures):id;
+      const receipt=await env.CODEX_RUNTIME.execute({
+        taskId:runId,repositoryOperation:observing?'observe':job.mode,
+        ...(job.mode==='reconcile'?{reviewNumber:job.review_number}:{}),
+        executionId:job.attempt_id,repositoryBinding:result.repository.binding,
+        repositoryAuthority:JSON.parse(job.repository_authority_json??'null'),logicalTaskId:job.task_id,
+        instructions:job.instructions,reworkReason:job.rework_reason??null,review:{title:job.title,description:data.reviewDescription??job.title},
+      });
+      const intervention={
+        publication_execution_not_found:'Restore the original completed change package from repository storage.',
+        execution_outcome_unknown:'Restore the original completed change package and verified execution record.',
+        repository_binding_not_configured:'Restore the enrolled repository binding and its access, then retry publication.',
+        artifacts_credential_broker_unconfigured:'Configure the Artifacts read credential broker for the enrolled repository.',
+        artifacts_task_authority_missing:'Use an attempt with verified original Artifacts repository authority.',
+        artifacts_task_authority_changed:'Restore the original enrolled Artifacts repository authority.',
+        repository_task_authority_changed:'Restore the original enrolled repository and target ref.',
+      }[receipt.reason];
+      if(receipt.state==='blocked'&&intervention&&!observing) {
+        returned={...result.repository,publication:{state:'blocked',reason:receipt.reason,retryable:true,detail:{
+          message:'The recovery runner could not open the saved change.',
+          evidence:{attemptId:job.attempt_id,code:receipt.reason,previous:prior.detail?.evidence},
+          whyAutomationStopped:'The recovery runner has no verified access to the original completed change package.',
+          requiredAction:intervention,
+        }}};
+      }else{
+        if(receipt.state!=='completed'||receipt.result?.taskId!==job.attempt_id||receipt.result.containerStopped!==true)throw Error('Repository publication receipt unavailable');
+        returned=receipt.result.repository;
+        const current=returned?.publication;
+        if(!current)throw Error('Publication status unavailable');
+        if(observing){
+          const expected=prior.receipt;
+          if(current.state!=='published'||current.receipt?.review?.id!==expected?.review?.id||
+            current.receipt?.review?.revision!==expected?.review?.revision||
+            !current.observation||current.observation.review.state==='unknown')throw Error('Review status unavailable');
+          // A later lookup cannot erase an already proven deployment of this revision.
+          const priorDeployment=prior.observation?.deployment;
+          if(priorDeployment?.state==='succeeded'&&priorDeployment.revision===current.observation.integration.revision)
+            current.observation.deployment=priorDeployment;
+        }
       }
     }
   }catch{
-    await planPublicationRecovery(env,id,job,{recovering});
+    await planPublicationRecovery(env,id,job,{recovering,diagnostic});
     return;
   }
   result.repository=returned;
@@ -105,7 +115,7 @@ export async function executeRepositoryPublication(env,id){
   ]);
 }
 
-async function planPublicationRecovery(env,id,job,{recovering=false,result}={}){
+async function planPublicationRecovery(env,id,job,{recovering=false,result,diagnostic=null}={}){
   // Evidence capture is repeatable from the pinned manifest. Back off and keep
   // retrying transient faults. Only a specific external prerequisite stops it.
   const exhausted=!recovering&&job.failure_since!=null&&Math.floor(Date.now()/1000)-job.failure_since>=recoveryPolicy(env).budget;
@@ -114,8 +124,8 @@ async function planPublicationRecovery(env,id,job,{recovering=false,result}={}){
       .bind(Number(exhausted),recoveryDelay(env,job.failures),id,job.failures),
     result?env.DB.prepare('UPDATE standalone_tasks SET result_json=?,updated_at=unixepoch() WHERE id=? AND changes()=1').bind(JSON.stringify(result),job.attempt_id)
       :env.DB.prepare(`INSERT INTO native_task_history(task_id,attempt_id,kind,actor,evidence_json)
-        SELECT ?,?,?, 'scheduler',json_object('publication_id',?,'reason','Repository operation delivery or receipt unavailable','required_intervention',?,'budget_seconds',?) WHERE changes()=1`)
-        .bind(job.task_id,job.attempt_id,exhausted?'publication_recovery_exhausted':'publication_retry_scheduled',id,exhausted?'Restore repository/queue service, then retry publication or refresh review status.':null,recoveryPolicy(env).budget),
+        SELECT ?,?,?, 'scheduler',json_object('publication_id',?,'reason','Repository operation delivery or receipt unavailable','diagnostic',?,'required_intervention',?,'budget_seconds',?) WHERE changes()=1`)
+        .bind(job.task_id,job.attempt_id,exhausted?'publication_recovery_exhausted':'publication_retry_scheduled',id,diagnostic,exhausted?'Restore repository/queue service, then retry publication or refresh review status.':null,recoveryPolicy(env).budget),
   ]);
 }
 

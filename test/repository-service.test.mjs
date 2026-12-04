@@ -373,6 +373,35 @@ test('npm registry access is selected by the approved repository and binding, ou
  assert.equal(diagnostic.packageRegistry,undefined);
 });
 
+test('read-only worker confirms the recorded PR, target, checks, and exact deployment without a runner',async t=>{
+  const {observeRecordedGithubReview}=await import('../src/repository-service.mjs');
+  const f=fixture(t),sha='a'.repeat(40),merged='b'.repeat(40);
+  const config={...f.config,requiredChecks:['verify'],requiredDeploymentWorkflows:['CI']};
+  const env={...f.env,REPOSITORY_PROVIDERS_JSON:JSON.stringify({example:config})};
+  const receipt={taskId:'task',changeId:'task',adapter:'github',repository:'example/project',targetRef:'main',
+    review:{id:'173',url:'https://github.com/example/project/pull/173',revision:sha}};
+  const input={taskId:'task',publication:receipt};
+  let row={number:173,state:'closed',merged:true,merge_commit_sha:merged,html_url:receipt.review.url,
+    head:{sha,repo:{full_name:'example/project'}},base:{ref:'main',repo:{full_name:'example/project'}}};
+  let deploymentSha=merged;
+  const read=async(url,init)=>{
+    assert.equal(init.method??'GET','GET');
+    assert.equal(new URL(url).hostname,'api.github.com');
+    if(url.endsWith('/pulls/173'))return Response.json(row);
+    if(url.endsWith('/status'))return Response.json({sha,statuses:[],state:'pending'});
+    if(url.includes('/check-runs?'))return Response.json({total_count:1,check_runs:[{name:'verify',head_sha:sha,status:'completed',conclusion:'success'}]});
+    assert.ok(url.includes('/actions/runs?head_sha='+merged));
+    return Response.json({total_count:1,workflow_runs:[{id:1,name:'CI',head_sha:deploymentSha,event:'push',status:'completed',conclusion:'success'}]});
+  };
+  const result=await observeRecordedGithubReview(env,'example',input,read);
+  assert.equal(result.review.state,'integrated');assert.equal(result.checks.state,'passed');
+  assert.deepEqual(result.deployment,{state:'succeeded',revision:merged});
+  deploymentSha=sha;assert.equal((await observeRecordedGithubReview(env,'example',input,read)).deployment.state,'unknown');
+  row={...row,base:{...row.base,ref:'other'}};
+  await assert.rejects(observeRecordedGithubReview(env,'example',input,read),/provider_review_mismatch/);
+  await assert.rejects(observeRecordedGithubReview(env,'example',{...input,taskId:'other'},read));
+});
+
 test('rework dispatch probe reads the pinned review and rejects terminal reviews and moved heads without writes',async t=>{
   const {repositoryReworkStatus}=await import('../src/repository-service.mjs');
   const f=fixture(t),publication={taskId:'logical-task',adapter:'github',repository:'example/project',targetRef:'main',review:{id:'158',revision:'a'.repeat(40)}};

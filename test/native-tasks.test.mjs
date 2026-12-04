@@ -1135,14 +1135,16 @@ test('lost publication acknowledgement reads the recorded GitHub review without 
   save.run('execution:'+run,JSON.stringify({state:'completed',intent}));
   save.run('publication:'+idempotencyKey,JSON.stringify({receipt:{...receipt,attemptId:'another-attempt'}}));
   let calls=0;
-  f.env.CODEX_RUNTIME.execute=async task=>{
-    calls++;
-    assert.equal(task.repositoryOperation,'observe');assert.notEqual(task.taskId,job);
-    assert.equal(task.executionId,run);
-    return {state:'completed',result:{...result,repository:{binding:'example',publication:{state:'published',receipt,
-      observation:{review:{state:'open'},integration:{revision:null}}}}}};
+  f.env.CODEX_RUNTIME.execute=async()=>assert.fail('a recorded review does not need a runner');
+  f.env.CODEX_RUNTIME.observeRecordedGithubReview=async(binding,input)=>{
+    calls++;assert.equal(binding,'example');assert.equal(input.taskId,id);assert.deepEqual(input.publication,receipt);
+    return {version:1,review:{id:'173',revision:'submitted',state:'integrated',approval:'unknown'},
+      checks:{state:'passed',revision:'submitted'},integration:{state:'integrated',revision:'merged'},
+      deployment:{state:'succeeded',revision:'merged'}};
   };
   due();await executeRepositoryPublication(f.env,job);assert.equal(calls,0);
+  const reason=f.sql.prepare("SELECT json_extract(evidence_json,'$.diagnostic') AS diagnostic FROM native_task_history WHERE attempt_id=? AND kind='publication_retry_scheduled' ORDER BY rowid DESC LIMIT 1").get(run);
+  assert.equal(reason.diagnostic,'recorded_receipt_validation');
   save.run('publication:'+idempotencyKey,JSON.stringify({receipt}));
   due();await executeRepositoryPublication(f.env,job);
   assert.equal(calls,1);
