@@ -242,7 +242,7 @@ export async function runRepositoryTask(task,auth,config,{store:providedStore,ex
             return checkpoint;
           }
           let checkpointEvidence;
-          if(resumable && !task.reworkReason && receipt.reason==='repository_agent_blocked'){
+          if(resumable && !task.reworkReason && ['repository_agent_blocked','repository_outcome_inconsistent'].includes(receipt.reason)){
             // Save partial source for the next attempt without creating a review intent.
             const startedAtMs=Date.now();
             let status;
