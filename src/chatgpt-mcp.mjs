@@ -58,7 +58,7 @@ function summarizeAttempt(row) {
   return {
     id: row.id, state: row.state, queuedAt: row.queued_at, startedAt: row.execution_started_at,
     retryAt: row.retry_at, receiptRetryAt: row.rpc_retry_at, retryCount: row.retry_count,
-    threadId: row.thread_id, url: metisOrigin + row.url, error: row.error,
+    recovery: row.recovery, threadId: row.thread_id, url: metisOrigin + row.url, error: row.error,
     publication: publication && {
       state: publication.state, reason: publication.reason, retryable: publication.retryable, detail: publication.detail,
       reviewUrl: publication.receipt?.review?.url, reviewState: observation?.review?.state,

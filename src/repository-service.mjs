@@ -1,3 +1,4 @@
+import {checkpointSelectionSQL} from './execution-recovery.mjs';
 import {repositoryInstallation, githubTrackingOptions, discoveryPermissions, missingPublishingPermissions, writePermissions, githubAppCredentials, publicGithubTrackingOptions} from './github-installation.mjs';
 import {bindingPattern,loadRegistration,listRegistrations,parseRegistration,parseRepositoryDiscovery} from './repository-registration.mjs';
 import {cabinitronRepository,cabinitronReviewOrigin,cabinitronReviewPurpose,cabinitronReviewRequest} from '../runtime/repositories/cabinitron-review.mjs';
@@ -82,24 +83,7 @@ export function repositoryBinding(env,binding){
 async function priorCheckpointAttempt(db,task) {
   // Do not replay work from before a completion or a confirmed checkpoint
   // conflict. The next retry starts clean and can save a new checkpoint.
-  const row=await db.prepare(`
-    SELECT prior.id FROM native_task_attempts current
-    JOIN native_task_attempts prior ON prior.task_id=current.task_id AND prior.rowid<current.rowid
-    JOIN standalone_tasks run ON run.id=prior.id
-    JOIN repository_records record ON record.key='execution:'||prior.id
-    WHERE current.id=? AND current.task_id=? AND current.rework_reason IS NULL AND prior.rework_reason IS NULL
-      AND run.state IN ('blocked','failed') AND json_extract(run.result_json,'$.containerStopped')=1
-      AND ((json_extract(record.value,'$.state') IN ('blocked','failed','checkpointed') AND json_type(record.value,'$.changeSet')='object')
-        OR (json_extract(record.value,'$.state')='running' AND json_type(record.value,'$.previousCheckpoint')='object'))
-      AND NOT EXISTS (
-        SELECT 1 FROM native_task_attempts intervening JOIN standalone_tasks outcome ON outcome.id=intervening.id
-        WHERE intervening.task_id=current.task_id AND intervening.rowid>prior.rowid AND intervening.rowid<current.rowid
-          AND (outcome.state='completed' OR (
-            outcome.state='blocked' AND outcome.error='Cloud runtime: repository_checkpoint_conflict'
-            AND json_extract(outcome.result_json,'$.containerStopped')=1
-          ))
-      )
-    ORDER BY prior.rowid DESC LIMIT 1`).bind(task.taskId,task.logicalTaskId).first();
+  const row=await db.prepare(`SELECT (${checkpointSelectionSQL()}) AS id FROM native_task_attempts current WHERE current.id=? AND current.task_id=?`).bind(task.taskId,task.logicalTaskId).first();
   return row?.id??null;
 }
 export async function prepareRepositoryExecution(env,binding,task){

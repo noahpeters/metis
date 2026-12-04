@@ -41,9 +41,10 @@ export function AttemptPanel({ attempt, events, latest, busy, archived, post, on
             <Button isDisabled={busy} onPress={onRework}>Rework change</Button>}
         </div>
       </>}
+      <AttemptRecovery recovery={attempt.recovery} />
       <AttemptProgress attempt={attempt} />
       <p {...stylex.props(styles.text)}>{attempt.thread_id ? 'Codex thread: ' + attempt.thread_id : 'No Codex thread observed yet.'}</p>
-      <p {...stylex.props(styles.text)}>This execution record is retained after the runner removes its workspace.</p>
+      <p {...stylex.props(styles.text)}>Retained telemetry is diagnostic history; a thread ID does not preserve the workspace or session.</p>
       {!!events.length && <Section title="Attempt history" collapsible>
         <ol>{events.map(event => <li key={event.sequence}>{event.state} · {dateTime(event.created_at)}</li>)}</ol>
       </Section>}
@@ -75,6 +76,21 @@ function AttemptProgress({ attempt }) {
         </li>)}</ol>
         {!!progress.commandsTruncated && <p>{progress.commandsTruncated} older command observations omitted.</p>}
       </Section>
+    </div>
+  </Section>;
+}
+
+export function AttemptRecovery({ recovery }) {
+  if (!recovery) return null;
+  const mode = {resume_checkpoint:'Retry will restore the selected checkpoint, subject to restore validation.',start_fresh:'Retry will start fresh.',unknown:'Retry recovery is unknown.'};
+  return <Section title="Execution recovery">
+    <div {...stylex.props(layout.stack, gap.sm)}>
+      <p>For a new execution retry after this attempt: {mode[recovery.retryMode]}</p>
+      <p>Durable checkpoint: {recovery.checkpointStatus} · telemetry {recovery.telemetryRetained ? 'retained' : 'not observed'}</p>
+      <p>Durable working tree recovery: {recovery.workingTree.replaceAll('_', ' ')} · session state: {recovery.sessionState.replaceAll('_', ' ')}</p>
+      {recovery.checkpoint && <p>Selected checkpoint ({recovery.checkpointVerification === 'manifest_verified' ? 'manifest verified' : 'unverified'}): attempt {recovery.checkpoint.attemptId} · slice {recovery.checkpoint.executionSlice ?? 'unknown'} · recorded {dateTime(recovery.checkpoint.updatedAt)}</p>}
+      {recovery.latestCheckpointAttempt && <p>Latest checkpoint collection: {recovery.latestCheckpointAttempt.status} · slice {recovery.latestCheckpointAttempt.executionSlice ?? 'unknown'} · started {dateTime(recovery.latestCheckpointAttempt.startedAtMs == null ? null : recovery.latestCheckpointAttempt.startedAtMs / 1000)} · ended {dateTime(recovery.latestCheckpointAttempt.endedAtMs == null ? null : recovery.latestCheckpointAttempt.endedAtMs / 1000)}</p>}
+      <ul>{recovery.limitations.map(text => <li key={text}>{text}</li>)}</ul>
     </div>
   </Section>;
 }
