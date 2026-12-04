@@ -48,6 +48,16 @@ export async function executeStandaloneCodex(env,id,attempts=1,repositoryTask=nu
       const current=await env.DB.prepare('SELECT rpc_execution_slice FROM native_task_attempts WHERE id=?').bind(id).first();
       if(current?.rpc_execution_slice>repositoryTask.executionSlice)return true;
     }
+    if(native&&receipt?.credentialWait){
+      const {startedAtMs,endedAtMs}=receipt.credentialWait;
+      if(Number.isFinite(startedAtMs)&&Number.isFinite(endedAtMs)&&endedAtMs>=startedAtMs){
+        const evidence=JSON.stringify({slice:repositoryTask?.executionSlice??0,startedAtMs,endedAtMs});
+        await env.DB.prepare(`INSERT INTO native_task_history(task_id,attempt_id,kind,actor,evidence_json)
+          SELECT ?,?,'credential_wait','runtime',? WHERE NOT EXISTS (SELECT 1 FROM native_task_history
+          WHERE attempt_id=? AND kind='credential_wait' AND json_extract(evidence_json,'$.slice')=?)`)
+          .bind(native.task_id,id,evidence,id,repositoryTask?.executionSlice??0).run();
+      }
+    }
     if(repositoryTask?.executionSlice!=null&&receipt?.state==='continuing'&&receipt.reason==='execution_timeout'&&receipt.result?.containerStopped===true&&receipt.result?.credentialCheckin==='confirmed') {
       if(native)await env.DB.prepare('UPDATE native_task_attempts SET rpc_failure_since=NULL,rpc_failures=0,rpc_retry_at=NULL WHERE id=? AND rpc_execution_slice=?').bind(id,repositoryTask.executionSlice).run();
       return true;
