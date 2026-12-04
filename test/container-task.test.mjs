@@ -315,3 +315,20 @@ test('repository continuation requires container shutdown and credential checkin
   assert.equal(unknownShutdown.state,'blocked');
   assert.equal(unknownShutdown.result.containerStopped,undefined);
 });
+
+test('only a fenced launch with confirmed cleanup is eligible to retry an unknown launch error',async()=>{
+  const {transientReceipt}=await import('../src/native-recovery.mjs');
+  const broker={checkin:async()=>true};
+  for(const fenced of [true,false]){
+    const receipt=await executeContainerTask(controller({async fetchRunning(request){
+      if(request.url.endsWith('/execute'))throw Error('unclassified launch failure');
+      if(request.url.endsWith('/credential-return'))return Response.json({sequence:0,auth:'original',launchFenced:fenced});
+      return new Response(null,{status:404});
+    }}),task,'original',{}, {broker,grant:{slot:1,leaseId:'lease',requestId:'slice-id'}});
+    assert.equal(receipt.reason,'container_launch_unknown');
+    assert.equal(transientReceipt(receipt),fenced);
+    assert.doesNotMatch(JSON.stringify(receipt),/original/);
+    assert.equal(transientReceipt({...receipt,result:{...receipt.result,credentialCheckin:'unconfirmed'}}),false);
+    assert.equal(transientReceipt({...receipt,result:{...receipt.result,artifactsCredentialRevocation:'pending'}}),false);
+  }
+});
