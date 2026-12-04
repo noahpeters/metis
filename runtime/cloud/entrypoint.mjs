@@ -1,3 +1,4 @@
+import {timedCredentialWait} from './credential-timing.mjs';
 import {WorkerEntrypoint} from 'cloudflare:workers';
 import {Container} from '@cloudflare/containers';
 import {executeOnce, retireStoppedRunner, runnerRetirement} from './execution-ledger.mjs';
@@ -77,21 +78,16 @@ export class CodexContainer extends Container {
       }:undefined;
       if(task.executionId)return this.#runContainer(task,'',repositoryConfig,{artifacts});
       const requestId=await credentialRequestId(task);
-      const checkoutStartedAt = Date.now();
-      let grant;
-      // Replay an interrupted grant reply with the original request identity.
-      for(let transportAttempt=0;transportAttempt<3;transportAttempt++){
-        try {grant=await broker.waitForCredential(requestId, 30_000);break;}catch{}
-      }
-      if(!grant)return {state:'blocked',reason:'credential_broker_unavailable',result:{containerStopped:true}};
-      const waitMs = Date.now() - checkoutStartedAt;
+      const {grant,timing}=await timedCredentialWait(broker,requestId);
+      const waitMs=timing.endedAtMs-timing.startedAtMs;
+      if(!grant)return {state:'blocked',reason:'credential_broker_unavailable',credentialWait:timing,result:{containerStopped:true}};
       if (grant.kind !== 'granted') {
         const reasons = {busy:'credential_pool_busy', validation_failed:'credential_validation_failed', reauthorize:'credential_reauthorization_required'};
         const reason = Object.hasOwn(reasons,grant.kind) ? reasons[grant.kind] : 'credential_broker_unexpected_response';
-        return {state:'blocked',reason,result:{containerStopped:true,credentialWait:{outcome:reason,waitMs}}};
+        return {state:'blocked',reason,credentialWait:timing,result:{containerStopped:true,credentialWait:{outcome:reason,waitMs}}};
       }
       const receipt = await this.#runContainer(task,grant.auth,repositoryConfig,{broker,grant:{...grant,requestId},artifacts});
-      return {...receipt,result:{...receipt.result,credentialWait:{outcome:'granted',waitMs}}};
+      return {...receipt,credentialWait:timing,result:{...receipt.result,credentialWait:{outcome:'granted',waitMs}}};
     },fn=>this.ctx.blockConcurrencyWhile(fn));
   }
 }
@@ -106,6 +102,7 @@ export default class CodexRuntime extends WorkerEntrypoint {
     if(typeof id!=='string'||!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id))return false;
     return this.env.CODEX_CONTAINER.getByName(id).reconcileStoppedRunner(id,reason);
   }
+  repositoryReworkStatus(binding,input){return this.env.REPOSITORY_SERVICE.reworkStatus(binding,input);}
   async repositoryCapabilities(binding) {
     try{
       const available=await this.env.REPOSITORY_SERVICE?.capabilities(binding);

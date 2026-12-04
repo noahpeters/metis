@@ -44,11 +44,23 @@ export async function taskNotes(identity,method,taskId,body,env) {
 
 // Runtime diagnostics contain fixed reason codes, never raw exception/model output.
 // Recording evidence does not participate in scheduler or Unblock transitions.
-export async function recordRuntimeNote(env,native,receipt,slice=null,transient=false) {
+export async function recordRuntimeNote(env,native,receipt,slice=null,transient=false,{timeoutMs=1500}={}) {
   const reason=String(receipt.reason??'execution_incomplete').replace(/[^a-z0-9_]/gi,'').slice(0,100);
   const body=`Attempt ${native.id}: ${reason}.\nEvidence: runtime returned ${receipt.state}; runner stopped: ${receipt.result?.containerStopped===true}.\nRecovery evidence: inspect execution/receipt delivery and credential cleanup in this attempt; no additional recovery is claimed.\n${transient?'Recovery remains governed by the automatic dispatch policy; inspect retry history.':'Intervention needed: inspect this attempt and its evidence, resolve the reported condition, confirm runner retirement, then explicitly Unblock. Comments alone do not unblock.'}`;
-  await env.DB.prepare("INSERT OR IGNORE INTO native_task_notes(task_id,attempt_id,author_id,author_type,request_id,body) VALUES (?,?,'runtime','automation',?,?)")
-    .bind(native.task_id,native.id,`runtime:${native.id}:${slice??0}:${reason}`,body).run();
+  const requestId=`runtime:${native.id}:${slice??0}:${reason}`;
+  for(let attempt=0;attempt<2;attempt++) {
+    let timer;
+    try {
+      await Promise.race([
+        env.DB.prepare("INSERT OR IGNORE INTO native_task_notes(task_id,attempt_id,author_id,author_type,request_id,body) VALUES (?,?,'runtime','automation',?,?)")
+          .bind(native.task_id,native.id,requestId,body).run(),
+        new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('note_write_timeout')),timeoutMs);})
+      ]);
+      return {posted:true};
+    }catch{}finally{clearTimeout(timer);}
+  }
+  // Persist alongside the original receipt; failed diagnostics cannot redirect recovery.
+  return {posted:false,failure:'task_note_write_unavailable',requestId,intendedNote:body};
 }
 
 // Include escalation in the existing scheduler transaction. This adds evidence

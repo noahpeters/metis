@@ -12,21 +12,23 @@ export const deployedSQL = `(${observation('review.state')}='integrated'
   AND ${observation('deployment.revision')}=${observation('integration.revision')})`;
 
 // A dependency uses only its latest attempt and the repository lifecycle.
-export const completedTaskSQL = `(s.state='completed' AND
+export const completedTaskSQL = `(s.state='completed' AND NOT EXISTS (SELECT 1 FROM native_rework_requests q WHERE q.task_id=t.id AND q.state='queued') AND
   ((${repositoryBindingSQL} IS NULL AND json_extract(s.result_json,'$.repository') IS NULL)
     OR (${hasReviewSQL} AND ${deployedSQL})))`;
 export const dependenciesCompleteSQL = `NOT EXISTS (SELECT 1 FROM native_task_dependencies d
   WHERE d.task_id=t.id AND NOT EXISTS (SELECT 1 FROM native_tasks t
     JOIN standalone_tasks s ON s.id=${latestAttemptSQL}
     WHERE t.id=d.dependency_id AND ${completedTaskSQL}))`;
+export const pendingReworkSQL="EXISTS (SELECT 1 FROM native_rework_requests q WHERE q.task_id=t.id AND q.state='queued')";
 export const taskStateSQL = `CASE
   WHEN t.scheduling_blocker_json IS NOT NULL THEN 'blocked'
+  WHEN ${pendingReworkSQL} THEN 'queued_rework'
   WHEN s.id=t.manual_unblocked_attempt_id AND s.state IN ('blocked','failed') THEN 'ready'
   WHEN s.state IN ('blocked','failed') AND EXISTS (SELECT 1 FROM native_task_attempts a WHERE a.id=s.id AND a.retry_at IS NOT NULL) THEN 'retry_wait'
   ELSE COALESCE(s.state,t.phase)
 END`;
 export const eligibilitySQL = `CASE
-  WHEN (${taskStateSQL})='ready' THEN CASE WHEN NOT (${dependenciesCompleteSQL}) THEN 'dependencies'
+  WHEN (${taskStateSQL}) IN ('ready','queued_rework') THEN CASE WHEN NOT (${dependenciesCompleteSQL}) THEN 'dependencies'
     WHEN s.id=t.manual_unblocked_attempt_id AND s.state IN ('blocked','failed') AND COALESCE(json_extract(s.result_json,'$.containerStopped'),0)<>1 AND COALESCE(json_extract(s.result_json,'$.runnerRetired'),0)<>1 THEN 'runner_retirement'
     ELSE COALESCE(t.scheduling_wait,'scheduler') END
   WHEN (${taskStateSQL})='retry_wait' THEN 'transient_retry'
@@ -76,8 +78,8 @@ const publicationRecoverySQL = `(${publication('state')}='recovering' OR
   OR (${publication('reason')}='${uiEvidenceRequired}' AND ${publication('detail')} IS NULL AND EXISTS
     (SELECT 1 FROM repository_records r WHERE r.key='execution:'||s.id AND json_extract(r.value,'$.intent.snapshot.source.adapter')='artifacts')))`;
 const laneSQL = `CASE
+  WHEN (${taskStateSQL}) IN ('ready','retry_wait','queued_rework') THEN 'ready'
   WHEN s.state='completed' AND ${hasReviewSQL} THEN 'completed'
-  WHEN (${taskStateSQL}) IN ('ready','retry_wait') THEN 'ready'
   WHEN t.scheduling_blocker_json IS NOT NULL THEN 'attention'
   WHEN s.state IN ('queued','running') THEN 'in_progress'
   WHEN s.state IN ('blocked','failed') THEN 'attention'
@@ -90,7 +92,7 @@ END`;
 
 export async function taskBoard(db, limit) {
   const { results } = await db.prepare(`WITH cards AS (
-    SELECT t.id,t.number,t.title,t.version,${taskStateSQL} AS state,${eligibilitySQL} AS waiting_reason,
+    SELECT t.id,t.number,t.title,t.version,${pendingReworkSQL} AS queued_rework,${taskStateSQL} AS state,${eligibilitySQL} AS waiting_reason,
       COALESCE(t.scheduling_blocker_json,CASE WHEN (${taskStateSQL}) IN ('blocked','failed') THEN json_object('reason',s.error,'attempt_id',s.id,'required_intervention','Resolve the condition, then Unblock; runner retirement is required before dispatch.') END) AS blocker_json,${repositoryBindingSQL} AS repositoryBinding,${laneSQL} AS lane,
       CASE WHEN ${publication('state')} IS NOT NULL THEN
         json_object('state',${publication('state')},'reason',${publication('reason')},
@@ -99,12 +101,12 @@ export async function taskBoard(db, limit) {
     FROM native_tasks t LEFT JOIN standalone_tasks s ON s.id=${latestAttemptSQL}
     WHERE t.archived_at IS NULL
   ), ranked AS (
-    SELECT id,number,title,version,state,waiting_reason,blocker_json,repositoryBinding,publication_json,lane,
+    SELECT id,number,title,version,queued_rework,state,waiting_reason,blocker_json,repositoryBinding,publication_json,lane,
       COUNT(*) OVER (PARTITION BY lane) AS lane_total,
       ROW_NUMBER() OVER (PARTITION BY lane ORDER BY updated_at DESC,ordinal DESC) AS position
     FROM cards WHERE lane IS NOT NULL
   )
-  SELECT id,number,title,version,state,waiting_reason,blocker_json,repositoryBinding,publication_json,lane,lane_total FROM ranked WHERE position<=? ORDER BY lane,position`).bind(limit).all();
+  SELECT id,number,title,version,queued_rework,state,waiting_reason,blocker_json,repositoryBinding,publication_json,lane,lane_total FROM ranked WHERE position<=? ORDER BY lane,position`).bind(limit).all();
   return { counts:Object.fromEntries(['ready','in_progress','attention','completed'].map(lane=>[lane,results.find(row=>row.lane===lane)?.lane_total??0])), cards: results.map(({blocker_json,publication_json,lane_total,...card})=>{
     const publication=publication_json?JSON.parse(publication_json):null;
     if(publication){

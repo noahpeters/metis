@@ -1,3 +1,6 @@
+import {mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
@@ -9,15 +12,15 @@ import {proxyApi} from '../src/ui/api.mjs';
 import {executeRepositoryPublication,flushRepositoryPublications} from '../src/repository-publication.mjs';
 import {scheduleBoardObservations} from '../src/native-task-board.mjs';
 import {planNativeRpcRecovery} from '../src/native-recovery.mjs';
-function fixture(t,{beforeSchedulingMigration,beforeDeploymentMigration,databasePath}={}){
+function fixture(t,{beforeSchedulingMigration,beforeDeploymentMigration,databasePath,restored=false}={}){
   const sql=new DatabaseSync(databasePath??':memory:');t.after(()=>{if(sql.isOpen)sql.close();});
-  for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_notes.sql','0034_task_archival.sql','0035_task_priority.sql','0036_deployment_archival.sql']) {
+  if(!restored)for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_notes.sql','0034_task_archival.sql','0035_task_priority.sql','0036_queued_rework.sql','0038_deployment_archival.sql']) {
     if(file==='0031_native_scheduling.sql')beforeSchedulingMigration?.(sql);
-    if(file==='0036_deployment_archival.sql')beforeDeploymentMigration?.(sql);
+    if(file==='0038_deployment_archival.sql')beforeDeploymentMigration?.(sql);
     sql.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
   }
-  const DB={prepare(query){let args=[];return {bind(...v){args=v;return this;},async first(){return sql.prepare(query).get(...args)??null;},async all(){return {results:sql.prepare(query).all(...args)};},async run(){return {meta:{changes:Number(sql.prepare(query).run(...args).changes)}};},async batchResult(){return query.startsWith('SELECT') ? this.all() : this.run();}};},async batch(statements){sql.exec('BEGIN');try{const out=[];for(const s of statements)out.push(await s.batchResult());sql.exec('COMMIT');return out;}catch(e){sql.exec('ROLLBACK');throw e;}}};
-  const env={DB,PUBLIC_BASE_URL:'http://localhost',STANDALONE_CODEX_ENABLED:'true',CODEX_RUNTIME:{async execute(task){return {state:'completed',result:{operation:'codex_exec',taskId:task.taskId,billingMode:'included_subscription',exitCode:0,turnCompleted:true,threadId:'real-thread-test',commandCount:2,containerStopped:true}};}},DISPATCH_QUEUE:{sent:[],async send(body){this.sent.push(body);}}};
+  const DB={prepare(query){let args=[];return {bind(...v){args=v;return this;},async first(){return sql.prepare(query).get(...args)??null;},async all(){return {results:sql.prepare(query).all(...args)};},async run(){return {meta:{changes:Number(sql.prepare(query).run(...args).changes)}};},batchResult(){return query.startsWith('SELECT') ? {results:sql.prepare(query).all(...args)} : {meta:{changes:Number(sql.prepare(query).run(...args).changes)}};}};},async batch(statements){sql.exec('BEGIN');try{const out=[];for(const s of statements)out.push(s.batchResult());sql.exec('COMMIT');return out;}catch(e){sql.exec('ROLLBACK');throw e;}}};
+  const env={DB,PUBLIC_BASE_URL:'http://localhost',STANDALONE_CODEX_ENABLED:'true',CODEX_RUNTIME:{async repositoryReworkStatus(){return {ok:true};},async execute(task){return {state:'completed',result:{operation:'codex_exec',taskId:task.taskId,billingMode:'included_subscription',exitCode:0,turnCompleted:true,threadId:'real-thread-test',commandCount:2,containerStopped:true}};}},DISPATCH_QUEUE:{sent:[],async send(body){this.sent.push(body);}}};
   const request=(method,path='',body,email='tester@from-trees.com')=>nativeTasksForIdentity(email,method,'/api/tasks'+path,body,env);
   async function create(title='Task'){const id=crypto.randomUUID();assert.equal((await request('POST','',{id,title,instructions:'Write and execute code',data:{project:'example'}})).status,201);return id;}
   const get=async id=>(await (await request('GET','/'+id)).json());
@@ -238,6 +241,124 @@ test('safe explicit retry retains separate attempts; stale starts cannot create 
   assert.equal((await f.action(id,'start',{attempt_id:crypto.randomUUID()})).status,202);
   assert.equal((await f.get(id)).attempts.length,2);
 });
+async function submittedReworkTask(f) {
+  const id=await f.create('Submitted review'),attempt_id=crypto.randomUUID();
+  await f.action(id,'ready');await f.action(id,'start',{attempt_id});
+  const target={taskId:id,attemptId:attempt_id,adapter:'github',repository:'example/project',targetRef:'main',review:{id:'158',revision:'a'.repeat(40),url:'https://github.com/example/project/pull/158'}};
+  f.sql.prepare('UPDATE native_tasks SET data_json=? WHERE id=?').run(JSON.stringify({repositoryBinding:'example'}),id);
+  f.sql.prepare("UPDATE standalone_tasks SET state='completed',result_json=? WHERE id=?").run(JSON.stringify({containerStopped:true,repository:{binding:'example',canRework:true,publication:{state:'published',receipt:target}}}),attempt_id);
+  f.env.CODEX_RUNTIME.repositoryCapabilities=async()=>({configured:true,canRework:true});
+  return {id,attempt_id,target,request:{attempt_id:crypto.randomUUID(),reason:'resolve_conflicts',instructions:'Resolve conflicts and run the checks.'}};
+}
+test('saturated rework persists without consuming capacity, replays exactly and dispatches automatically on the same review',async t=>{
+  const f=fixture(t),q=await submittedReworkTask(f),busy=await f.create('Occupant');await f.action(busy,'ready');await f.action(busy,'start',{attempt_id:crypto.randomUUID()});
+  const version=(await f.get(q.id)).task.version;
+  assert.equal((await f.action(q.id,'rework',q.request)).status,202);
+  let detail=await f.get(q.id);assert.equal(detail.task.state,'queued_rework');assert.equal(detail.task.waiting_reason,'capacity');assert.equal(detail.attempts.length,1);
+  assert.equal(detail.rework_requests[0].target_attempt_id,q.attempt_id);assert.deepEqual(JSON.parse(detail.rework_requests[0].target_json),q.target);
+  assert.equal((await f.request('POST',`/${q.id}/rework`,{version,...q.request})).status,202);
+  assert.equal((await f.action(q.id,'rework',{...q.request,instructions:'Different'})).status,409);
+  assert.match((await (await f.action(q.id,'rework',{...q.request,attempt_id:crypto.randomUUID()})).json()).error.message,/already queued/);
+  const board=await (await f.request('GET','/board')).json();assert.equal(board.cards.find(c=>c.id===q.id).waiting_reason,'capacity');assert.equal(board.cards.find(c=>c.id===q.id).lane,'ready');
+  assert.equal((await archive(f,q.id)).status,409);
+  const occupant=(await f.get(busy)).attempts[0].id;f.sql.prepare("UPDATE standalone_tasks SET state='completed',result_json='{}' WHERE id=?").run(occupant);
+  let target;f.env.CODEX_RUNTIME.repositoryReworkStatus=async(binding,input)=>{target=input.publication;return {ok:true};};
+  await reconcileNativeTasks(f.env);await reconcileNativeTasks(f.env);detail=await f.get(q.id);
+  assert.deepEqual(target,q.target);assert.equal(detail.attempts.length,2);assert.equal(detail.attempts[0].id,q.request.attempt_id);assert.equal(detail.attempts[0].rework_reason,'resolve_conflicts');
+  assert.equal(detail.rework_requests[0].state,'dispatched');assert.equal(detail.history.filter(h=>h.kind==='rework_queued').length,1);assert.equal(detail.history.filter(h=>h.kind==='rework_dispatched').length,1);
+  assert.deepEqual(detail.attempts[1].result.repository.publication.receipt,q.target);
+  assert.equal(f.env.DISPATCH_QUEUE.sent.filter(m=>m.taskId===q.request.attempt_id).length,1);
+});
+test('durable queued rework survives reopening the database and competing scheduler claims',async t=>{
+  const root=mkdtempSync(join(tmpdir(),'metis-rework-'));t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const databasePath=join(root,'tasks.db'),f=fixture(t,{databasePath}),q=await submittedReworkTask(f);
+  f.env.NATIVE_CODEX_CAPACITY=1;const busy=await f.create();await f.action(busy,'ready');await f.action(busy,'start',{attempt_id:crypto.randomUUID()});
+  await f.action(q.id,'rework',q.request);f.sql.close();
+  const a=fixture(t,{databasePath,restored:true}),b=fixture(t,{databasePath,restored:true});
+  a.sql.prepare("UPDATE standalone_tasks SET state='completed' WHERE id IN (SELECT id FROM native_task_attempts WHERE task_id=?)").run(busy);
+  // Both schedulers read the pending request and probe it before either claims.
+  let probes=0,release;const barrier=new Promise(resolve=>{release=resolve;});
+  for(const f of [a,b]) {f.env.CODEX_RUNTIME.repositoryCapabilities=async()=>({configured:true,canRework:true});f.env.CODEX_RUNTIME.repositoryReworkStatus=async()=>{if(++probes===2)release();await barrier;return {ok:true};};}
+  await Promise.all([reconcileNativeTasks(a.env),reconcileNativeTasks(b.env)]);
+  const detail=await a.get(q.id);assert.equal(probes,2);assert.equal(detail.attempts.length,2);assert.equal(detail.rework_requests[0].state,'dispatched');
+  assert.equal(a.env.DISPATCH_QUEUE.sent.length+b.env.DISPATCH_QUEUE.sent.length,1);
+});
+test('queued rework respects ordinary Ready priority, dependencies, runner retirement and UUID reservation',async t=>{
+  const f=fixture(t),first=await f.create('Higher priority'),q=await submittedReworkTask(f),dep=await f.create('Dependency');
+  await f.action(first,'ready');
+  f.sql.prepare('INSERT INTO native_task_dependencies(task_id,dependency_id) VALUES (?,?)').run(q.id,dep);
+  await f.action(q.id,'rework',q.request);assert.equal((await f.get(first)).task.state,'queued');assert.equal((await f.get(q.id)).task.waiting_reason,'dependencies');
+  // A queued UUID cannot be stolen by manual or forced execution on another task.
+  f.env.NATIVE_CODEX_CAPACITY=2;
+  await f.action(dep,'ready');assert.equal((await f.action(dep,'start',{attempt_id:q.request.attempt_id})).status,409);assert.equal((await f.action(dep,'start',{attempt_id:crypto.randomUUID()})).status,202);
+  const dependency=(await f.get(dep)).attempts[0].id;
+  f.sql.prepare("UPDATE standalone_tasks SET state='completed',result_json='{}' WHERE id IN (?,?)").run(dependency,(await f.get(first)).attempts[0].id);
+  f.sql.prepare("UPDATE standalone_tasks SET result_json=json_remove(result_json,'$.containerStopped') WHERE id=?").run(q.attempt_id);
+  await reconcileNativeTasks(f.env);assert.equal((await f.get(q.id)).task.waiting_reason,'runner_retirement');
+  f.sql.prepare("UPDATE standalone_tasks SET result_json=json_set(result_json,'$.runnerRetired',json('true')) WHERE id=?").run(q.attempt_id);
+  await reconcileNativeTasks(f.env);assert.equal((await f.get(q.id)).attempts.length,2);
+});
+test('rework rejects archived, stale, incompatible and terminal requests with specific recovery messages',async t=>{
+  const f=fixture(t),q=await submittedReworkTask(f),version=(await f.get(q.id)).task.version;
+  assert.match((await (await f.request('POST',`/${q.id}/rework`,{version:version-1,...q.request})).json()).error.message,/refresh/);
+  assert.equal((await f.action(q.id,'rework',{...q.request,reason:'invalid'})).status,400);
+  await archive(f,q.id);assert.match((await (await f.action(q.id,'rework',q.request)).json()).error.message,/archived/);await restore(f,q.id);
+  for(const state of ['closed','integrated']) {
+    f.sql.prepare("UPDATE standalone_tasks SET result_json=json_set(result_json,'$.repository.publication.observation.review.state',?) WHERE id=?").run(state,q.attempt_id);
+    assert.match((await (await f.action(q.id,'rework',q.request)).json()).error.message,/closed or merged/);
+  }
+});
+test('dispatch revalidates provider review and keeps a distinct actionable blocker without executing',async t=>{
+  for(const blocker of ['Review is closed. Ask the owner to reopen it, then Unblock.','Review is merged and cannot be reworked.','Review head or target changed. Reconcile before Unblock.']) {
+    const f=fixture(t),q=await submittedReworkTask(f);
+    f.env.CODEX_RUNTIME.repositoryReworkStatus=async()=>({ok:false,blocker});
+    assert.equal((await f.action(q.id,'rework',q.request)).status,202);
+    const detail=await f.get(q.id);assert.equal(detail.task.state,'blocked');assert.equal(detail.task.blocker.reason,blocker);assert.equal(detail.attempts.length,1);
+    assert.equal(detail.rework_requests[0].state,'queued');
+  }
+});
+test('authorized MCP queues under saturation and UI API reads the same durable request',async t=>{
+  const f=fixture(t),q=await submittedReworkTask(f),busy=await f.create();await f.action(busy,'ready');await f.action(busy,'start',{attempt_id:crypto.randomUUID()});
+  const args={task_id:q.id,version:(await f.get(q.id)).task.version,request_id:q.request.attempt_id,reason:q.request.reason,instructions:q.request.instructions};
+  const call=email=>chatgptMcp(email,{jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'rework_submitted_change',arguments:args}},f.env);
+  assert.equal((await call('outsider@example.com')).status,401);
+  const result=await (await call('tester@from-trees.com')).json();assert.equal(result.result.structuredContent.attempt_id,q.request.attempt_id);
+  assert.equal((await f.get(q.id)).task.waiting_reason,'capacity');
+  const replay=await (await call('tester@from-trees.com')).json();assert.equal(replay.result.structuredContent.attempt_id,q.request.attempt_id);
+});
+
+test('concurrent duplicate requests admit one durable intent and conflicting requests cannot replace it',async t=>{
+  const f=fixture(t),q=await submittedReworkTask(f),busy=await f.create();await f.action(busy,'ready');await f.action(busy,'start',{attempt_id:crypto.randomUUID()});
+  const body={version:(await f.get(q.id)).task.version,...q.request};
+  const send=payload=>f.request('POST',`/${q.id}/rework`,payload);
+  const duplicates=await Promise.all([send(body),send(body)]);assert.deepEqual(duplicates.map(r=>r.status),[202,202]);
+  assert.equal((await f.get(q.id)).rework_requests.length,1);
+  assert.equal((await send({...body,attempt_id:crypto.randomUUID()})).status,409);
+  const detail=await (await chatgptMcp('tester@from-trees.com',{jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'get_task',arguments:{task_id:q.id}}},f.env)).json();
+  assert.equal(detail.result.structuredContent.rework_requests[0].instructions,q.request.instructions);
+  assert.equal(detail.result.structuredContent.task.waitingReason,'capacity');
+});
+test('dispatch rechecks archive and target state after the provider probe and cannot claim stale eligibility',async t=>{
+  for(const mutation of ["UPDATE native_tasks SET archived_at=unixepoch() WHERE id=?", "UPDATE standalone_tasks SET state='blocked' WHERE id=(SELECT target_attempt_id FROM native_rework_requests WHERE task_id=?)"]) {
+    const f=fixture(t),q=await submittedReworkTask(f);
+    f.env.CODEX_RUNTIME.repositoryReworkStatus=async()=>{f.sql.prepare(mutation).run(q.id);return {ok:true};};
+    assert.equal((await f.action(q.id,'rework',q.request)).status,202);
+    assert.equal((await f.get(q.id)).attempts.length,1);assert.equal((await f.get(q.id)).rework_requests[0].state,'queued');
+    assert.equal(f.env.DISPATCH_QUEUE.sent.filter(m=>m.taskId===q.request.attempt_id).length,0);
+  }
+});
+test('queued rework retains request idempotency while explicit Unblock revises its execution brief',async t=>{
+  const f=fixture(t),q=await submittedReworkTask(f);
+  f.env.CODEX_RUNTIME.repositoryReworkStatus=async()=>({ok:false,blocker:'Review is closed. Reopen it, then Unblock.'});
+  await f.action(q.id,'rework',q.request);assert.equal((await f.get(q.id)).task.state,'blocked');
+  assert.equal((await f.action(q.id,'unblock',{request_id:crypto.randomUUID(),instructions:'Use this revised execution brief.'})).status,200);
+  assert.equal((await f.action(q.id,'rework',q.request)).status,202);
+  f.env.CODEX_RUNTIME.repositoryReworkStatus=async()=>({ok:true});await reconcileNativeTasks(f.env);
+  const detail=await f.get(q.id);assert.equal(detail.rework_requests[0].instructions,q.request.instructions);
+  assert.equal(f.sql.prepare('SELECT instructions FROM standalone_tasks WHERE id=?').get(q.request.attempt_id).instructions,'Use this revised execution brief.');
+  assert.deepEqual(JSON.parse(detail.attempts[0].rework_target_json),q.target);
+});
+
 test('a completed execution awaiting credential return cannot be run again',async t=>{
   const f=fixture(t),id=await f.create();await f.action(id,'ready');
   f.env.CODEX_RUNTIME.execute=async()=>({state:'blocked',reason:'credential_return_unconfirmed',
@@ -454,9 +575,10 @@ test('ChatGPT MCP exposes the operator workflows and keeps Ready separate from e
   setPublication({state:'blocked',retryable:true});
   assert.equal((await call('retry_review_publication',run)).result.structuredContent.publication_id,run.request_id);
   f.sql.prepare("UPDATE repository_publication_jobs SET state='completed' WHERE id=?").run(run.request_id);
-  setPublication({state:'published',receipt:{review:{url:'https://example.test/review/1'}}});
+  setPublication({state:'published',receipt:{review:{id:'1',url:'https://example.test/review/1'}}});
   const refresh={...run,request_id:crypto.randomUUID()};
   assert.equal((await call('refresh_review_status',refresh)).result.structuredContent.publication_id,refresh.request_id);
+  f.sql.prepare("UPDATE repository_publication_jobs SET state='completed' WHERE id=?").run(refresh.request_id);
   const rework={task_id:id,version:version+1,request_id:crypto.randomUUID(),reason:'fix_issues',instructions:'Revise the change.'};
   assert.equal((await call('rework_submitted_change',rework)).result.structuredContent.attempt_id,rework.request_id);
 
@@ -594,6 +716,17 @@ test('safe transient receipt backs off durably and recovers with a new attempt; 
   await worker.scheduled(null,{...f.env});
   assert.equal((await f.get(id)).history.filter(event=>event.kind==='retry_budget_exhausted').length,0);
 });
+test('credential wait receipt telemetry is retained once without credential contents',async t=>{
+  const f=fixture(t),id=await f.create();await f.action(id,'ready');
+  const run=crypto.randomUUID();await f.action(id,'start',{attempt_id:run});
+  const original=f.env.CODEX_RUNTIME.execute;
+  f.env.CODEX_RUNTIME.execute=async task=>({...await original(task),credentialWait:{startedAtMs:1000,endedAtMs:9000,auth:'must-not-persist'}});
+  await executeNativeAttempt(f.env,run);
+  await executeNativeAttempt(f.env,run);
+  const rows=f.sql.prepare("SELECT evidence_json FROM native_task_history WHERE kind='credential_wait' AND attempt_id=?").all(run);
+  assert.equal(rows.length,1);assert.deepEqual(JSON.parse(rows[0].evidence_json),{slice:0,startedAtMs:1000,endedAtMs:9000});
+});
+
 test('pre-grant credential waits retry after backoff and keep uncertainty blocked', async t=>{
   const {transientReceipt}=await import('../src/native-recovery.mjs');
   const f=fixture(t),id=await f.create();await f.action(id,'ready');await reconcileNativeTasks(f.env);
@@ -904,6 +1037,42 @@ test('publication receipt outages recover running jobs after restart with durabl
   assert.equal(f.sql.prepare('SELECT count(*) AS n FROM repository_publication_jobs WHERE attempt_id=?').get(run).n,2);
   assert.equal((await (await f.request('GET','/board')).json()).cards.find(card=>card.id===id).lane,'completed');
   assert.equal((await f.action(id,'observe',{attempt_id:run,publication_id:crypto.randomUUID()})).status,202);
+});
+
+test('lost publication acknowledgement reads the recorded GitHub review without republishing',async t=>{
+  const f=fixture(t),id=await f.create();
+  await f.action(id,'ready');
+  const run=crypto.randomUUID(),job=crypto.randomUUID();
+  await f.action(id,'start',{attempt_id:run});
+  const result={taskId:run,containerStopped:true,repository:{binding:'example',publication:{state:'blocked',retryable:true}}};
+  f.sql.prepare("UPDATE standalone_tasks SET state='completed',result_json=? WHERE id=?").run(JSON.stringify(result),run);
+  await f.action(id,'publish',{attempt_id:run,publication_id:job});
+  f.env.CODEX_RUNTIME.execute=async()=>{throw Error('lost reply');};
+  await executeRepositoryPublication(f.env,job);
+  const idempotencyKey='metis-review-'+'a'.repeat(64),changeSetDigest='b'.repeat(64);
+  const snapshot={revision:'base',source:{adapter:'github',repository:'example/project',ref:'main'}};
+  const intent={taskId:id,changeId:id,attemptId:run,operation:'create',idempotencyKey,changeSetDigest,snapshot};
+  const receipt={version:1,taskId:id,changeId:id,attemptId:run,operation:'create',parentIdempotencyKey:null,
+    idempotencyKey,changeSetDigest,adapter:'github',repository:'example/project',targetRef:'main',baseRevision:'base',
+    review:{id:'173',url:'https://github.com/example/project/pull/173',revision:'submitted'}};
+  const save=f.sql.prepare('INSERT OR REPLACE INTO repository_records(key,value) VALUES (?,?)');
+  const due=()=>f.sql.prepare('UPDATE repository_publication_jobs SET retry_at=0 WHERE id=?').run(job);
+  save.run('execution:'+run,JSON.stringify({state:'completed',intent}));
+  save.run('publication:'+idempotencyKey,JSON.stringify({receipt:{...receipt,attemptId:'another-attempt'}}));
+  let calls=0;
+  f.env.CODEX_RUNTIME.execute=async task=>{
+    calls++;
+    assert.equal(task.repositoryOperation,'observe');assert.notEqual(task.taskId,job);
+    assert.equal(task.executionId,run);
+    return {state:'completed',result:{...result,repository:{binding:'example',publication:{state:'published',receipt,
+      observation:{review:{state:'open'},integration:{revision:null}}}}}};
+  };
+  due();await executeRepositoryPublication(f.env,job);assert.equal(calls,0);
+  save.run('publication:'+idempotencyKey,JSON.stringify({receipt}));
+  due();await executeRepositoryPublication(f.env,job);
+  assert.equal(calls,1);
+  assert.equal(f.sql.prepare('SELECT state FROM repository_publication_jobs WHERE id=?').get(job).state,'completed');
+  assert.deepEqual((await f.get(id)).attempts[0].result.repository.publication.receipt,receipt);
 });
 
 test('priority migration preserves former newest-first order and capture appends distinctly',t=>{
@@ -1524,11 +1693,18 @@ test('notes handoff: real worker MCP identity reads before work, reports blocker
           assert.equal(deniedRest.status,403);
 
             const catalog=await rpc(task.notes,'tools/list');assert.deepEqual(catalog.tools.map(t=>t.name),['list_task_notes','append_task_note']);
+            assert.match(catalog.tools.find(tool=>tool.name==='append_task_note').description,/Best-effort writes/);
+            assert.match(prompt,/Before reporting completion/);
+            const lifecycle=async body=>rpc(task.notes,'tools/call',{name:'append_task_note',arguments:{task_id:id,request_id:crypto.randomUUID(),body}});
+            await lifecycle(round?'Plan: apply fixture v2 and verify checksum.':'Plan: inspect fixture and alternate mirror.');
+            await lifecycle('Decision: reuse existing fixture loader; preserve checksum verification.');
             const progressArgs={task_id:id,body:round?'Verified resolution: fixture v2 checksum matches.':'Discovery: fixture lookup returned 404; retry also returned 404.',request_id:crypto.randomUUID()};
             const progress=await rpc(task.notes,'tools/call',{name:'append_task_note',arguments:progressArgs});
             const replay=await rpc(task.notes,'tools/call',{name:'append_task_note',arguments:progressArgs});
             assert.equal(replay.structuredContent.note.sequence,progress.structuredContent.note.sequence);
             assert.equal(progress.structuredContent.note.author_id,'worker:'+task.notes.attemptId);
+            await lifecycle('Handoff: fixture investigation recorded; next verify supplied checksum or request fixture.');
+            if(round)await lifecycle('Final: applied fixture v2; fixture checksum verification passed in this deterministic fixture.');
             const outcome=round?{status:'completed',summary:'Applied and verified fixture v2.',blockers:[]}:{status:'blocked',summary:'Evidence: fixture lookup returned 404. Recovery: retried alternate mirror; also 404. Intervention: supply fixture v2 and checksum.',blockers:['Operator must provide fixture v2 checksum.']};
             for(const event of [{type:'thread.started',thread_id:'notes-test-thread'},...(round?[{type:'item.completed',item:{type:'command_execution',status:'completed',exit_code:0}}]:[]),{type:'item.completed',item:{type:'agent_message',text:JSON.stringify(outcome)}},{type:'turn.completed'}])child.stdout.write(JSON.stringify(event)+'\n');
             child.emit('close',0);
@@ -1552,6 +1728,7 @@ test('notes handoff: real worker MCP identity reads before work, reports blocker
   notes=(await (await f.request('GET',`/${id}/notes`)).json()).notes;
   assert.ok(notes.some(n=>n.attempt_id===second&&/Verified resolution/.test(n.body)));
   assert.ok(notes.some(n=>n.attempt_id===first&&/Intervention: supply/.test(n.body)));
+  for(const prefix of ['Plan:', 'Decision:', 'Handoff:', 'Final:'])assert.ok(notes.some(n=>n.attempt_id===second&&n.body.startsWith(prefix)),prefix);
   assert.equal(version,1);
 });
 
@@ -1586,6 +1763,71 @@ test('worker bootstrap fails closed on unavailable notes before spawning any mod
   const result=await runCodex({taskId:'test',instructions:'work',notes:{url:'http://127.0.0.1:1/mcp',token:'private',taskId:crypto.randomUUID()}},auth,{notesFetch:async()=>{throw Error('unavailable');},onCredentialSnapshot:async(raw,final)=>{returned={raw,final};},spawnProcess(){started=true;throw Error('must not spawn');}});
   assert.equal(started,false);assert.equal(result.reason,'task_notes_unavailable');assert.equal(result.state,'failed');
   assert.deepEqual(returned,{raw:auth,final:true});
+});
+
+test('recovery evidence distinguishes saved source, telemetry, unknown and fresh retries with MCP parity',async t=>{
+  const f=fixture(t),id=await f.create();await f.action(id,'ready');
+  const attempt=crypto.randomUUID();await f.action(id,'start',{attempt_id:attempt});
+  const receipt={containerStopped:true,threadId:'telemetry-only',executionProgress:{elapsedMs:5000,commands:[]}};
+  const update=(result,error=null)=>f.sql.prepare("UPDATE standalone_tasks SET state='blocked',result_json=?,error=? WHERE id=?").run(JSON.stringify(result),error,attempt);
+  const save=(key,value)=>f.sql.prepare('INSERT OR REPLACE INTO repository_records(key,value,updated_at) VALUES(?,?,123)').run(key,JSON.stringify(value));
+  const call=async(name,args)=>(await (await chatgptMcp('tester@from-trees.com',{jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}},f.env)).json()).result.structuredContent;
+  async function check(mode,status){
+    const row=(await f.get(id)).attempts[0];
+    assert.equal(row.recovery.retryMode,mode);assert.equal(row.recovery.checkpointStatus,status);
+    assert.equal(row.recovery.sessionState,'not_preserved');
+    assert.deepEqual((await call('get_execution_attempt',{task_id:id,attempt_id:attempt})).recovery,row.recovery);
+    assert.deepEqual((await call('get_task',{task_id:id})).attempts[0].recovery,row.recovery);
+    assert.ok(!JSON.stringify(row.recovery).includes('private payload'));
+    return row.recovery;
+  }
+  update(receipt);
+  let recovery=await check('start_fresh','missing');assert.equal(recovery.telemetryRetained,true);assert.equal(recovery.workingTree,'not_preserved');
+  update({...receipt,containerStopped:false});await check('unknown','missing');
+  update(receipt);save('checkpoint:'+attempt+':2',{executionSlice:2,status:'started',startedAtMs:100000});
+  await check('unknown','unknown'); // An incomplete collection is not a saved checkpoint.
+  save('checkpoint:'+attempt+':2',{executionSlice:2,status:'saved',startedAtMs:100000,endedAtMs:101000});
+  await check('unknown','unknown'); // A marker alone does not prove the source record exists.
+  const repositorySource={adapter:'github',repository:'example/project',ref:'main'};
+  const snapshot={version:1,source:repositorySource,adapterVersion:'1',revision:'base',content:{ref:'base-object',sha256:'a'.repeat(64)},instructions:[]};
+  const changeSet={version:1,source:repositorySource,baseRevision:'base',changes:[{path:'saved.txt',before:null,after:{sha256:'b'.repeat(64),mode:'100644',contentRef:'file-object'}}]};
+  const source={state:'checkpointed',slice:2,snapshot,changeSet,result:{finalMessage:'private payload'}};
+  save('execution:'+attempt,source);
+  recovery=await check('resume_checkpoint','available');
+  assert.deepEqual(recovery.checkpoint,{attemptId:attempt,executionSlice:2,updatedAt:123});
+  assert.equal(recovery.latestCheckpointAttempt.endedAtMs,101000);
+  assert.equal(recovery.workingTree,'checkpointed_source_only');
+  assert.equal(recovery.checkpointVerification,'manifest_verified');
+  update(receipt,'Cloud runtime: repository_checkpoint_conflict');
+  // A confirmed conflict fences the older checkpoint, even while its records remain.
+  // The conflicting attempt itself has no newly saved source record in production.
+  f.sql.prepare('DELETE FROM repository_records WHERE key=?').run('execution:'+attempt);
+  await check('start_fresh','missing');
+  update(receipt);f.sql.prepare('DELETE FROM repository_records WHERE key=?').run('checkpoint:'+attempt+':2');
+  save('execution:'+attempt,{state:'running',slice:3,previousCheckpoint:source.changeSet,snapshot:source.snapshot});
+  recovery=await check('resume_checkpoint','available');
+  assert.deepEqual(recovery.checkpoint,{attemptId:attempt,executionSlice:2,updatedAt:null});
+  save('checkpoint:'+attempt+':2',{executionSlice:2,status:'saved',startedAtMs:100000,endedAtMs:101000});
+  recovery=await check('resume_checkpoint','available');
+  assert.equal(recovery.checkpoint.updatedAt,123);
+  f.sql.prepare('DELETE FROM repository_records WHERE key=?').run('checkpoint:'+attempt+':2');
+  save('execution:'+attempt,{state:'blocked',slice:3,changeSet:source.changeSet});
+  await check('unknown','unknown'); // Retry selection exists but its required snapshot is missing.
+  f.sql.prepare('UPDATE repository_records SET value=? WHERE key=?').run('invalid','execution:'+attempt);
+  await check('unknown','unknown');
+  // A newer telemetry-only attempt still uses the eligible predecessor selected by the runner.
+  save('execution:'+attempt,source);
+  const next=crypto.randomUUID();
+  f.sql.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor,result_json) VALUES (?,'retry','failed','codex',?)").run(next,JSON.stringify(receipt));
+  f.sql.prepare("INSERT INTO native_task_attempts(id,task_id,requested_by) VALUES (?,?,'tester@from-trees.com')").run(next,id);
+  let newest=(await f.get(id)).attempts[0];
+  assert.equal(newest.recovery.retryMode,'resume_checkpoint');
+  assert.equal(newest.recovery.checkpoint.attemptId,attempt);
+  assert.deepEqual((await call('get_execution_attempt',{task_id:id,attempt_id:next})).recovery,newest.recovery);
+  f.sql.prepare("UPDATE standalone_tasks SET state='blocked',error='Cloud runtime: repository_checkpoint_conflict' WHERE id=?").run(next);
+  newest=(await f.get(id)).attempts[0];assert.equal(newest.recovery.retryMode,'start_fresh');
+  assert.equal(newest.recovery.checkpoint,null);
+
 });
 
 test('checkpoint continuation refreshes notes with the same worker identity before each model launch',async t=>{
@@ -1761,4 +2003,25 @@ test('deployment evidence, archive audit and ordering roll back together and ret
   f.sql.exec('DROP TRIGGER audit_fault');
   await executeRepositoryPublication(f.env,job);assert.equal((await f.get(id)).task.archived,true);
   await executeRepositoryPublication(f.env,job);assert.equal((await f.get(id)).history.filter(h=>h.kind==='archived').length,1);
+});
+
+test('failed runtime diagnostic append cannot prevent durable genuine blocker receipt',async t=>{
+  const f=fixture(t),id=await f.create(),attempt=crypto.randomUUID();
+  await f.action(id,'ready');await f.action(id,'start',{attempt_id:attempt});
+  f.env.CODEX_RUNTIME.execute=async()=>({state:'blocked',reason:'task_agent_blocked',result:{containerStopped:true,blockers:['Supply fixture checksum.']}});
+  const prepare=f.env.DB.prepare.bind(f.env.DB);let writes=0;
+  f.env.DB.prepare=query=>{
+    if(query.includes("VALUES (?,?,'runtime','automation',?,?)")){
+      writes++;throw Error('permission denied: private database diagnostics');
+    }
+    return prepare(query);
+  };
+  await executeNativeAttempt(f.env,attempt);
+  const detail=await f.get(id);
+  assert.equal(detail.task.state,'blocked');assert.equal(detail.attempts[0].state,'blocked');
+  assert.equal(writes,2);
+  assert.deepEqual(detail.attempts[0].result.blockers,['Supply fixture checksum.']);
+  assert.equal(detail.attempts[0].result.runtimeNoteWriteFallback.posted,false);
+  assert.match(detail.attempts[0].result.runtimeNoteWriteFallback.intendedNote,/task_agent_blocked/);
+  assert.doesNotMatch(JSON.stringify(detail),/private database diagnostics/);
 });

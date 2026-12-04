@@ -141,7 +141,7 @@ export async function runRepositoryTask(task,auth,config,{store:providedStore,ex
       retainedRoot=await mkdtemp(join(tmpdir(),'metis-source-'));
     }
     adapter=providedAdapter??createExecutionAdapter(config,store,{artifactsInbox,retainedRoot,fetchImpl});
-    const identity=sha256(JSON.stringify({executionId,taskId:task.logicalTaskId,instructions:task.instructions,binding:task.repositoryBinding,reworkReason:task.reworkReason??null}));
+    const identity=sha256(JSON.stringify({executionId,taskId:task.logicalTaskId,instructions:task.instructions,binding:task.repositoryBinding,reworkReason:task.reworkReason??null,...(task.reworkTarget?{reworkTarget:task.reworkTarget}:{})}));
     const reviewOrigins=[config.source.adapter==='github'?'https://github.com':new URL(config.reviewOrigin??config.origin).origin];
     const execution=await store.lock('execution:'+executionId,async()=>{
       const key='execution:'+executionId,existing=await store.read(key);
@@ -177,6 +177,7 @@ export async function runRepositoryTask(task,auth,config,{store:providedStore,ex
         }else if(task.reworkReason){
           const previousPublication=await store.read('change:'+task.logicalTaskId);
           check(previousPublication,'previous_publication_not_recorded');
+          check(!task.reworkTarget||JSON.stringify(previousPublication)===JSON.stringify(task.reworkTarget),'rework_target_changed');
           const submittedChange=await adapter.readChange({publication:previousPublication});
           const prepared=await adapter.prepareRework({snapshot,submittedChange,reason:task.reworkReason,workspaceHandle:workspace});
           conflictPaths=prepared.conflicts;
@@ -238,10 +239,26 @@ export async function runRepositoryTask(task,auth,config,{store:providedStore,ex
             await recordCheckpoint(state==='checkpointed'?'saved':'no_progress');
             return checkpoint;
           }
+          let checkpointEvidence;
+          if(resumable && !task.reworkReason && receipt.reason==='repository_agent_blocked'){
+            // Save partial source for the next attempt without creating a review intent.
+            const startedAtMs=Date.now();
+            let status;
+            try {
+              const collected=await adapter.collect({snapshot,workspaceHandle:workspace,excludePaths,checkpoint:true});
+              restoredChangeSet=collected.changeSet;
+              if(restoredChangeSet)status='saved';
+            } catch {
+              // Keep the previous verified manifest and the original blocker.
+              status='collection_failed';
+            }
+            if(status)checkpointEvidence={executionSlice:slice,status,startedAtMs,endedAtMs:Date.now()};
+          }
           const state=receipt.state==='failed'?'failed':'blocked';
           const record={identity,state,slice,receipt,result:receipt.result??null,reason:receipt.reason,
             ...(restoredChangeSet?{snapshot,changeSet:restoredChangeSet}:{})};
           await store.save(key,record);
+          if(checkpointEvidence)await store.save('checkpoint:'+executionId+':'+slice,checkpointEvidence,2000).catch(()=>{});
           return record;
         }
         completedExecution={identity,result:receipt.result};

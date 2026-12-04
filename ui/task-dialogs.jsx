@@ -62,7 +62,7 @@ export function TaskDialog({ task, onClose, onSave }) {
 export function ReworkDialog({ onClose, onSave }) {
   const [reason, setReason] = useState('fix_issues');
   const [instructions, setInstructions] = useState('');
-  return <TaskForm title="Rework submitted change" submitLabel="Start new attempt" onClose={onClose}
+  return <TaskForm title="Rework submitted change" submitLabel="Queue rework" onClose={onClose}
     onSubmit={() => onSave({ reason, instructions })}>
     {() => <>
       <Select label="Reason" value={reason} onChange={event => setReason(event.target.value)}>

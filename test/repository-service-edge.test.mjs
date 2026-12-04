@@ -20,6 +20,8 @@ test('Worker Git proxy uses a supported redirect mode and refuses upstream redir
     }});
    }};`},
   {type:'ESModule',path:root+'src/repository-service.mjs'},
+   {type:'ESModule',path:root+'src/execution-recovery.mjs'},
+   {type:'ESModule',path:root+'src/repository-adapters/contract.mjs'},
    {type:'ESModule',path:root+'src/repository-registration.mjs'},
    {type:'ESModule',path:root+'src/ui/auth.mjs'},
   {type:'ESModule',path:root+'src/github.mjs'},
@@ -45,6 +47,8 @@ test('Worker broker locks, saves and reads D1 through a private authenticated se
      return repositoryServiceFetch(new Request('https://broker.example/v1/repositories/example/store',{method:'POST',headers:{authorization:'Bearer '+token},body:await request.text()}),env,{fetchImpl:()=>{throw Error('Public store transport is forbidden');}});
     }};`},
    {type:'ESModule',path:root+'src/repository-service.mjs'},
+   {type:'ESModule',path:root+'src/execution-recovery.mjs'},
+   {type:'ESModule',path:root+'src/repository-adapters/contract.mjs'},
    {type:'ESModule',path:root+'src/repository-registration.mjs'},
    {type:'ESModule',path:root+'src/ui/auth.mjs'},
    {type:'ESModule',path:root+'src/github.mjs'},

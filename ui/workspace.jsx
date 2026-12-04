@@ -6,6 +6,7 @@ import { color, metrics, space } from '@from-trees/ui/tokens.stylex';
 const navigation = [{
   id: 'workspace', label: 'Workspace', href: '/',
   items: [
+    { id: 'dashboard', label: 'Dashboard', href: '/dashboard' },
     { id: 'operations', label: 'Operations', href: '/' },
     { id: 'tasks', label: 'Tasks', href: '/tasks' },
     { id: 'repositories', label: 'Repositories', href: '/repositories' },

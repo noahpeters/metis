@@ -119,6 +119,12 @@ export function Tasks({ page = 'tasks' }) {
         {detail && <>
         <TaskOverview detail={detail} busy={busy} archiveAction={archiveAction(task)} onEdit={() => setDialog({ kind: 'edit', task })}
           onRevise={() => setDialog({ kind: 'revise-blocked', task, requestId: crypto.randomUUID() })} onForceRun={() => setDialog({kind:'force-run',task,attemptId:crypto.randomUUID()})} act={act} />
+        {detail.rework_requests?.filter(q=>q.state==='queued').map(q=><Panel key={q.id} title="Queued rework">
+          <p>{q.reason.replaceAll('_',' ')} · Request {q.id}</p>
+          <p>{waitingReasonLabel(task.waiting_reason || 'scheduler', 'Waiting: ')}</p>
+          <p>{q.instructions}</p>
+          <p>Updates the existing review from attempt {q.target_attempt_id}.</p>
+        </Panel>)}
         <TaskNotes key={task.id} taskId={task.id} />
         <Dependencies key={task.id + ':' + task.version} detail={detail} tasks={snapshot.tasks} busy={busy} act={act} />
         <Panel title="Execution attempts">
@@ -137,7 +143,7 @@ export function Tasks({ page = 'tasks' }) {
         {attemptId && !selectedAttempt && <Status tone="warning">This execution attempt is unavailable.</Status>}
         {selectedAttempt && <AttemptPanel key={selectedAttempt.id} attempt={selectedAttempt}
           events={detail.events.filter(event => event.task_id === selectedAttempt.id)} latest={selectedAttempt === detail.attempts[0]}
-          busy={busy} archived={!!task.archived_at} post={act} onRework={() => setDialog({ kind: 'rework', task })} />}
+          busy={busy || detail.rework_requests?.some(q=>q.state==='queued')} archived={!!task.archived_at} post={act} onRework={() => setDialog({ kind: 'rework', task, requestId: crypto.randomUUID() })} />}
         </>}
       </div>
     </SidePanel>}
@@ -146,7 +152,7 @@ export function Tasks({ page = 'tasks' }) {
       setDialog(null);
     })} />}
     {dialog?.kind === 'rework' && <ReworkDialog onClose={() => setDialog(null)} onSave={fields => mutate(async () => {
-      await request('/' + dialog.task.id + '/rework', { body: { ...fields, attempt_id: crypto.randomUUID(), version: dialog.task.version } });
+      await request('/' + dialog.task.id + '/rework', { body: { ...fields, attempt_id: dialog.requestId, version: dialog.task.version } });
       setDialog(null);
       navigate('/tasks/' + dialog.task.id);
     })} />}

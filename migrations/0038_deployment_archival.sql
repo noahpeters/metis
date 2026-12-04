@@ -39,6 +39,7 @@ BEGIN
         AND h.kind='archived' AND h.actor='repository-tracking')
       AND NOT EXISTS (SELECT 1 FROM native_task_attempts a JOIN standalone_tasks s ON s.id=a.id
         WHERE a.task_id=t.id AND s.state IN ('queued','running'))
+      AND NOT EXISTS (SELECT 1 FROM native_rework_requests q WHERE q.task_id=t.id AND q.state='queued')
       AND NOT EXISTS (SELECT 1 FROM repository_publication_jobs j JOIN native_task_attempts a ON a.id=j.attempt_id
         WHERE a.task_id=t.id AND j.state IN ('queued','running'));
   UPDATE native_tasks SET archived_at=unixepoch(),archived_by='repository-tracking',
