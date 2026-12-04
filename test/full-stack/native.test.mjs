@@ -128,7 +128,7 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   await page.getByRole("heading", { name: "Operations", exact: true }).waitFor();
   assert.equal(await page.locator("#workspace [data-theme]").getAttribute("data-theme"),"dark");
   assert.deepEqual(await page.getByRole("region",{name:"Task board"}).getByRole("heading").allTextContents(),
-    ["Ready","In progress","Needs human attention","Completed"]);
+    ["Ready","Running","Needs Human","Completed"]);
   assert.equal(await page.getByRole("link", { name: "Operations",exact:true }).getAttribute("aria-current"), "page");
   assert.equal((await unauthorizedUi.fetch("https://localhost/")).status, 401);
   const binding = (await mf.getBindings("ui")).CONTROL_PLANE;
@@ -386,7 +386,7 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
 
   await page.getByRole("heading", { name: "Operations", exact: true }).waitFor();
   assert.deepEqual(await page.getByRole("region",{name:"Task board"}).getByRole("heading").allTextContents(),
-    ["Ready","In progress","Needs human attention","Completed"]);
+    ["Ready","Running","Needs Human","Completed"]);
   const completed = page.getByRole("region",{name:"Completed",exact:true});
   const card = completed.getByRole("link",{name:/^#[0-9]+ Prepare task context example/});
   await card.waitFor();
@@ -411,15 +411,22 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   const setPublication = value => db.prepare(`UPDATE standalone_tasks
     SET result_json=json_set(result_json,'$.repository.publication',json(?)) WHERE id=?`)
     .bind(JSON.stringify(value),attemptId).run();
+  const archivedParent = await db.prepare('SELECT version,archived_at,priority_rank FROM native_tasks WHERE id=?').bind(parentId).first();
+  assert.ok(archivedParent.archived_at);
+  assert.equal(archivedParent.priority_rank,0);
+  const restored = await mcp.nativeTasks("tester@from-trees.com","POST",`/api/tasks/${parentId}/restore`,{
+    version:archivedParent.version,request_id:crypto.randomUUID(),
+  });
+  assert.equal(restored.status,200);
   await setPublication(missingEvidence);
-  const recoveringCard = page.getByRole('region',{name:'In progress',exact:true}).getByRole('link',{name:/Prepare task context/});
+  const recoveringCard = page.getByRole('region',{name:'Running',exact:true}).getByRole('link',{name:/Prepare task context/});
   await recoveringCard.getByText('Automatic review publication recovery',{exact:true}).waitFor();
   await setPublication({...missingEvidence,state:'blocked',detail:{
     ...missingEvidence.detail,
     whyAutomationStopped:'The repository has no usable trusted capture command.',
     requiredAction:'Configure the trusted review capture command, then request evidence recovery.',
   }});
-  const attentionCard = page.getByRole('region',{name:'Needs human attention',exact:true}).getByRole('link',{name:/Prepare task context/});
+  const attentionCard = page.getByRole('region',{name:'Needs Human',exact:true}).getByRole('link',{name:/Prepare task context/});
   await attentionCard.getByText(/Configure the trusted review capture command/).waitFor();
   await page.goto(`https://localhost/tasks/${parentId}/attempts/${attemptId}`);
   await page.getByText('The repository has no usable trusted capture command.',{exact:true}).waitFor();

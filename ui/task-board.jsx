@@ -6,8 +6,8 @@ import { waitingReasonLabel } from './waiting-label.mjs';
 
 const lanes = [
   ['ready', 'Ready'],
-  ['in_progress', 'In progress'],
-  ['attention', 'Needs human attention'],
+  ['in_progress', 'Running'],
+  ['attention', 'Needs Human'],
   ['completed', 'Completed'],
 ];
 

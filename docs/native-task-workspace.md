@@ -57,20 +57,26 @@ Tasks without that field retain the standalone execution behavior.
 ## Operations board
 
 - **Ready** shows approved tasks awaiting eligibility and transient retry waits. Cards show the waiting reason.
-- **In progress** shows queued and running attempts.
-- **Needs human attention** shows blocked or failed attempts and unresolved
-  review, publication, check, or deployment problems. Recoverable evidence
-  collection stays **In progress** while the execution receipt remains
-  completed. The attempt detail includes the last evidence stage and the
-  operator action when a prerequisite needs intervention.
-- **Completed** shows published PRs and diffs awaiting review or deployment. Drafts, cancelled tasks, and completed runs with no submitted change stay in Tasks history.
+- **Running** shows queued and running attempts, including recoverable publication work.
+- **Needs Human** shows blocked or failed attempts and publication prerequisites requiring intervention.
+- **Completed** shows implementations with a successfully published PR or diff review. Review requests, failed checks, human merge, and pending, failed, unknown or unconfigured deployment keep the task here. Review problems and their required actions remain available in task details. Métis never merges reviews automatically.
 
-Cards and task rows open the same task drawer. Métis refreshes published reviews
-through the existing repository adapter, at most once per review every ten minutes. Verified
-deployment of the exact integrated revision removes the card. For GitHub
-repositories, configure required deployment workflows and grant the installed
-GitHub App Actions read access so Métis can verify the deployment. A missing
-deployment signal keeps the review visible.
+Cards and task rows open the same task drawer. Métis continues refreshing review,
+checks, integration and deployment through configured repository tracking, at most
+once per review every ten minutes. A new receipt positively confirming successful
+required deployment of the exact nonempty integration revision automatically
+archives the task. Merge alone cannot archive it. For GitHub repositories, configure
+required deployment workflows and grant the installed GitHub App Actions read
+access. Unknown or missing deployment evidence keeps the task in Completed.
+
+Automatic archival retains task, attempt, review, deployment and audit history,
+records the confirming publication evidence, and removes the task from active
+lists and board counts. Repeated events archive each attempt at most once, including
+after explicit restoration. Existing deployed tasks are not bulk archived by this
+migration. Non-repository tasks retain their existing behavior: completed runs
+without submitted changes remain in Tasks history and can be archived manually;
+they do not enter Completed on Operations or automatically archive. Drafts,
+cancelled tasks and repository runs with no submitted change also stay in Tasks history.
 
 ## Records and execution
 
@@ -209,8 +215,9 @@ Publication and review observation jobs also recover queued or interrupted runni
 operations using their original operation identity and this backoff/budget policy.
 They never rerun the completed execution. Exhausted operation recovery is audited;
 restore the repository service and use Retry publication or Refresh review status.
-An exhausted job remains in Needs human attention and suppresses automatic new
-observation jobs until an operator explicitly requests a fresh operation.
+An exhausted publication job remains in Needs Human; an exhausted observation job
+keeps its published implementation in Completed with intervention details. Both
+suppress automatic new observation jobs until an operator requests a fresh operation.
 Review observation cannot release a dependency until exact integration/deployment
 evidence is received. Task details expose the full actor/time/attempt history.
 
@@ -260,8 +267,8 @@ bottom. UUIDs, task versions, and task numbers are independent of priority.
 title), `archival`, `status`, `limit`
 (1–200), and `offset`. Filtering runs before pagination. The response includes
 `total`, `offset`, `limit`, `order_version`, and each task’s `priority_rank`,
-`previous_id`, and `next_id`. Neighbors refer to the complete matching queue,
-including tasks on adjacent pages. The Tasks list always uses priority sort.
+`previous_id`, and `next_id`. Active neighbors refer to the complete matching active queue, including tasks on
+adjacent pages; archived rows have no priority neighbors. The Tasks list always uses priority sort.
 
 `POST /api/tasks/:id/move` takes `direction` (`up` or `down`), `neighbor_id`,
 `order_version`, and `filters` with the same list filters. In a move, use `query`
@@ -308,6 +315,16 @@ unblocked, started, retried, reworked, published or automatically recovered.
 Passive review observations, history access and append-only task notes remain available.
 Archived tasks retain their priority and can be reordered in **Archived** or **All**.
 They become eligible for execution only after restoration and normal admission checks.
+
+Manual and automatic archival clear `priority_rank` to the inactive sentinel `0`.
+Archived rows have no priority neighbors and cannot be moved, even in an All or
+Archived view. Active priority calculations exclude them. Remaining active tasks
+keep their relative order. Restoration appends at a fresh active rank after the
+current active tail and invalidates ordering snapshots. Migration
+`0036_deployment_archival.sql` clears legacy archived ordering metadata without
+changing any task's archival status. Automatic archival runs transactionally when
+new execution/publication observation evidence is saved, using the same archival
+fields and ordering triggers as manual archival.
 
 Migration `0034_task_archival.sql` adds nullable `archived_at` and `archived_by`
 fields; all existing rows default to unarchived. No records are deleted.
