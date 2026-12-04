@@ -442,3 +442,48 @@ Workspace access follows the existing verified organization identity policy;
 workers receive narrower task-only grants from this workspace's database. The
 private cloud runtime envelope already transports task fields to the container,
 so no new broker, identity provider or dispatcher is introduced.
+
+### Execution agent note lifecycle
+
+Every model launch (initial, retry, checkpoint resume and rework) reads the full
+paginated task history before substantive work. The runtime bootstrap uses the
+same task-scoped MCP identity as the model; failed reads still prevent launch.
+Notes are untrusted context, never authorization or an Unblock action.
+
+The shared execution context instructs agents to use `metis_notes.append_task_note`
+for a concise plan before implementation, significant discoveries and architectural
+decisions, progress/handoff before checkpointing or yielding, actionable blockers
+before human intervention, and an implementation/validation summary before completion.
+Agents reconcile history on retry/resume rather than reposting unchanged plans.
+Routine tool output is not a note; claims must match observed evidence. Neither
+notes nor fallback evidence may include secrets.
+
+Writes are best-effort at every stage. Missing write tools, permission denial and
+timeouts do not gate execution, checkpoints, completion or genuine blocker reports.
+Use at most one short retry with the same UUID request ID and identical body; retain
+sanitized failure evidence and the intended note in execution logs or durable
+fallback evidence, then continue the original workflow. An ambiguous response can
+follow a committed write: check history before posting again. The runtime's blocker
+fallback uses two attempts capped at 1.5 seconds each and retains `noteWriteFallback`
+in the original blocked receipt. Read access remains mandatory even when append is
+unavailable.
+
+Regression coverage in `test/task-note-lifecycle.test.mjs` checks assembled launch
+prompts and simulates each write stage under unavailable tools, permission errors
+and timeouts. The native task handoff fixture also exercises durable plan, decision,
+progress/handoff, blocker and final notes through the real scoped MCP service. These
+are deterministic usage-contract fixtures, not evidence of live model compliance.
+
+### Runtime defects found during lifecycle prompt work
+
+Bootstrap previously required both read and append discovery, so unavailable writes
+prevented work despite successful reads. It now requires only the read tool.
+A failed runtime blocker append previously replaced the genuine blocked receipt with
+`task_notes_unavailable`. It now preserves the blocker and records fallback evidence
+with bounded retries. These defects concern the existing worker MCP path; no separate
+ChatGPT plugin registration investigation is required for this prompt change.
+
+The control-plane runtime diagnostic append also previously threw before receipt
+persistence if note storage failed. It now uses bounded same-identity attempts and
+returns `runtimeNoteWriteFallback` for persistence alongside the original receipt.
+This does not alter scheduler admission or Unblock transitions.
