@@ -208,8 +208,10 @@ export async function executeContainerTask(container,task,auth,repositoryConfig,
   }
   receipt??={state:'blocked',reason:'container_receipt_missing'};
   if(pollEvidence?.exit)receipt.result={...receipt.result,containerPoll:pollEvidence};
+  let confirmedStop=false;
   try {
     const cleanup=await stopContainerAndConfirm(container);
+    confirmedStop=true;
     if(receipt.state==='completed'||repositoryConfig||task.notes){receipt.result??={};receipt.result.containerStopped=true;receipt.result.containerStopForced=cleanup.forced;}
   } catch(error) {
     if(receipt.state==='completed')receipt={...receipt,state:'blocked',reason:`container_shutdown_${category(error)}`};
@@ -220,6 +222,13 @@ export async function executeContainerTask(container,task,auth,repositoryConfig,
     if(receipt.result||!credentialReturned){
       receipt.result??={};
       receipt.result.credentialCheckin=credentialReturned?'confirmed':'unconfirmed';
+      delete receipt.result.credentialRecovery;
+      const capabilityExpiresAtMs=repositoryConfig?.capabilityExpiresAtMs;
+      if(!credentialReturned&&confirmedStop&&task.executionSlice!=null&&pollEvidence?.exit==='process_exited'&&
+        (!artifacts||artifactsRevocation==='confirmed')&&Number.isSafeInteger(grant.expiresAt)&&grant.expiresAt>0&&
+        Number.isSafeInteger(capabilityExpiresAtMs)&&capabilityExpiresAtMs>0){
+        receipt.result.credentialRecovery={leaseExpiresAtMs:grant.expiresAt,capabilityExpiresAtMs,artifactsGrant:artifacts?'closed':'none'};
+      }
     }
     if(receipt.state==='completed'&&!credentialReturned){
       receipt={...receipt,state:'blocked',reason:'credential_return_unconfirmed'};

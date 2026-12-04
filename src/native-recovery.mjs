@@ -25,11 +25,28 @@ export function transientReceipt(receipt) {
   return (transientReasons.has(receipt.reason)||checkoutWait)&&receipt.result?.containerStopped===true
     && receipt.result?.credentialCheckin!=='unconfirmed'&&receipt.result?.artifactsCredentialRevocation!=='pending';
 }
+// An unconfirmed credential stays unconfirmed. Only the private runner can
+// attest to the stopped process, broker-issued expiry and repository cleanup.
+export function leaseRetryBoundary(receipt){
+  const r=receipt.result, evidence=r?.credentialRecovery;
+  if(receipt.state!=='blocked'||receipt.reason!=='container_process_exited'||r?.containerStopped!==true||
+    r.credentialCheckin!=='unconfirmed'||r.containerPoll?.exit!=='process_exited'||
+    !Number.isSafeInteger(evidence?.leaseExpiresAtMs)||evidence.leaseExpiresAtMs<=0)return null;
+  if(!Number.isSafeInteger(evidence.capabilityExpiresAtMs)||evidence.capabilityExpiresAtMs<=0)return null;
+  const closed=evidence.artifactsGrant==='closed'&&r.artifactsCredentialRevocation==='confirmed';
+  const unused=evidence.artifactsGrant==='none'&&r.artifactsCredentialRevocation==null;
+  return closed||unused?Math.floor(Math.max(evidence.leaseExpiresAtMs,evidence.capabilityExpiresAtMs)/1000)+1:null;
+}
 // Commit terminal evidence and retry intent together. A crash must never turn
 // a recoverable receipt into a persistent blocker between two database writes.
 export async function persistNativeReceipt(env,native,receipt,encoded,error,executionSlice=null) {
   const p=recoveryPolicy(env);
-  const retry=['blocked','failed'].includes(receipt.state)&&transientReceipt(receipt);
+  const leaseBoundary=executionSlice==null?null:leaseRetryBoundary(receipt);
+  const previousLeaseRetry=leaseBoundary&&native.recovery_started_at&&await env.DB.prepare(`
+    SELECT 1 FROM native_task_history WHERE task_id=? AND kind='retry_scheduled' AND attempt_id<>?
+      AND created_at>=? AND json_extract(evidence_json,'$.lease_not_before') IS NOT NULL LIMIT 1`)
+    .bind(native.task_id,native.id,native.recovery_started_at).first();
+  const retry=['blocked','failed'].includes(receipt.state)&&(transientReceipt(receipt)||Boolean(leaseBoundary&&!previousLeaseRetry));
   await env.DB.batch([
     env.DB.prepare(`UPDATE standalone_tasks SET state=?,result_json=?,error=?,updated_at=unixepoch() WHERE id=? AND state='running'
       AND (? IS NULL OR EXISTS (SELECT 1 FROM native_task_attempts a WHERE a.id=standalone_tasks.id AND a.rpc_execution_slice=?))`)
@@ -37,15 +54,15 @@ export async function persistNativeReceipt(env,native,receipt,encoded,error,exec
     env.DB.prepare(`UPDATE native_task_attempts SET
       rpc_retry_at=NULL,rpc_execution_slice=NULL,rpc_failure_since=NULL,rpc_failures=0,
       recovery_started_at=CASE WHEN ? THEN COALESCE(recovery_started_at,unixepoch()) ELSE recovery_started_at END,
-      retry_at=CASE WHEN ? AND COALESCE(recovery_started_at,unixepoch())+?>unixepoch()
+      retry_at=CASE WHEN ? AND COALESCE(recovery_started_at,unixepoch())+?>MAX(unixepoch(),?)
         AND EXISTS (SELECT 1 FROM native_tasks t WHERE t.id=task_id AND t.archived_at IS NULL AND t.manual_unblocked_attempt_id IS NOT native_task_attempts.id)
-        THEN unixepoch()+? ELSE NULL END
+        THEN MAX(unixepoch()+?,?) ELSE NULL END
       WHERE id=? AND changes()=1`)
-      .bind(Number(retry),Number(retry),p.budget,recoveryDelay(env,native.retry_count),native.id),
+      .bind(Number(retry),Number(retry),p.budget,leaseBoundary??0,recoveryDelay(env,native.retry_count),leaseBoundary??0,native.id),
     env.DB.prepare(`INSERT INTO native_task_history(task_id,attempt_id,kind,actor,evidence_json)
-      SELECT task_id,id,'retry_scheduled','scheduler',json_object('reason',?,'retry_at',retry_at,'retry_count',retry_count,'budget_seconds',?)
+      SELECT task_id,id,'retry_scheduled','scheduler',json_object('reason',?,'retry_at',retry_at,'retry_count',retry_count,'budget_seconds',?,'lease_not_before',?)
       FROM native_task_attempts WHERE id=? AND retry_at IS NOT NULL AND changes()=1`)
-      .bind(receipt.reason??null,p.budget,native.id),
+      .bind(receipt.reason??null,p.budget,leaseBoundary,native.id),
     env.DB.prepare(`UPDATE native_tasks AS t SET scheduling_blocker_json=json_object(
         'reason','Automatic execution recovery budget exhausted','attempt_id',?,
         'evidence',json_object('last_error',?,'failure_since',?,'retry_count',?,'budget_seconds',?),
