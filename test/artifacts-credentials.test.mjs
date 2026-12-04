@@ -10,6 +10,27 @@ import {createArtifactsInbox} from '../runtime/repositories/artifacts-auth.mjs';
 import {runRepositoryTask} from '../runtime/repositories/run.mjs';
 import {sha256} from '../runtime/repositories/store.mjs';
 
+import {executionCredentialRequests} from '../runtime/cloud/credential-checkout.mjs';
+
+test('closing the first repository grant permits a new grant only for a distinct continuation',async()=>{
+  const base={taskId:crypto.randomUUID()},config={artifactsCredential:true,source:{repository:'default/synthetic'}};
+  const closed=new Set();
+  const issue=request=>closed.has(request.taskId)?'closed':'granted';
+  const first=await executionCredentialRequests({...base,executionSlice:0},config);
+  assert.equal(first.artifactsRequest.taskId,base.taskId);
+  assert.equal(issue(first.artifactsRequest),'granted');
+  closed.add(first.artifactsRequest.taskId);
+  assert.equal(issue((await executionCredentialRequests(base,config)).artifactsRequest),'closed');
+  const next=await executionCredentialRequests({...base,executionSlice:1},config);
+  assert.notEqual(next.artifactsRequest.taskId,first.artifactsRequest.taskId);
+  assert.equal(next.artifactsRequest.taskId,next.requestId);
+  assert.equal(next.artifactsRequest.repository,config.source.repository);
+  assert.equal(issue(next.artifactsRequest),'granted');
+  closed.add(next.artifactsRequest.taskId);
+  assert.equal(issue((await executionCredentialRequests({...base,executionSlice:1},config)).artifactsRequest),'closed');
+  assert.equal((await executionCredentialRequests({...base,repositoryOperation:'observe'},config)).artifactsRequest,undefined);
+});
+
 const remote='https://'+'f'.repeat(32)+'.artifacts.cloudflare.net/git/default/synthetic.git';
 const request=()=>({taskId:crypto.randomUUID(),repository:'default/synthetic',deadline:Date.now()+120_000});
 const grant=(index,ttl=60_000)=>({kind:'granted',remote,scope:'read',token:'opaque.synthetic'+index+'.version_2~proof',expiresAt:Date.now()+ttl});

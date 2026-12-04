@@ -1,21 +1,10 @@
-import {checkoutCredential,credentialObservationKey} from './credential-checkout.mjs';
+import {checkoutCredential,credentialObservationKey,executionCredentialRequests} from './credential-checkout.mjs';
 import {safeCredentialObservation} from '../../src/credential-observation.mjs';
 import {WorkerEntrypoint} from 'cloudflare:workers';
 import {Container} from '@cloudflare/containers';
 import {executeOnce, retireStoppedRunner, runnerRetirement} from './execution-ledger.mjs';
 import {confirmCredentialReturn,executeContainerTask} from './container-task.mjs';
-import {repositoryRequestTimeoutMs,repositorySleepAfter} from '../repositories/deadline.mjs';
-
-async function credentialRequestId(task) {
-  if(!task.executionSlice)return task.taskId;
-  const hash=new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(
-    JSON.stringify(['metis-credential-lease',task.taskId,task.executionSlice]),
-  )));
-  hash[6]=(hash[6]&15)|128;
-  hash[8]=(hash[8]&63)|128;
-  const id=Array.from(hash.subarray(0,16),byte=>byte.toString(16).padStart(2,'0')).join('');
-  return [id.slice(0,8),id.slice(8,12),id.slice(12,16),id.slice(16,20),id.slice(20)].join('-');
-}
+import {repositorySleepAfter} from '../repositories/deadline.mjs';
 
 export class CodexContainer extends Container {
   defaultPort=8080;
@@ -73,15 +62,10 @@ export class CodexContainer extends Container {
     this.sleepAfter=repositoryConfig?repositorySleepAfter(repositoryConfig,task.executionSlice!=null):'3m';
     return executeOnce(this.ctx.storage,task,async()=>{
       const artifactsBroker=this.env.ARTIFACTS_BROKER;
-      const needsArtifacts=repositoryConfig?.artifactsCredential&&task.repositoryOperation!=='observe';
-      if(needsArtifacts&&!artifactsBroker)return {state:'blocked',reason:'artifacts_credential_broker_unconfigured',result:{containerStopped:true}};
-      const artifacts=needsArtifacts?{
-        broker:artifactsBroker,
-        request:{taskId:task.taskId,repository:repositoryConfig.source.repository,
-          deadline:Date.now()+repositoryRequestTimeoutMs(repositoryConfig,task.executionSlice!=null)+180_000},
-      }:undefined;
+      const {requestId,artifactsRequest}=await executionCredentialRequests(task,repositoryConfig);
+      if(artifactsRequest&&!artifactsBroker)return {state:'blocked',reason:'artifacts_credential_broker_unconfigured',result:{containerStopped:true}};
+      const artifacts=artifactsRequest?{broker:artifactsBroker,request:artifactsRequest}:undefined;
       if(task.executionId)return this.#runContainer(task,'',repositoryConfig,{artifacts});
-      const requestId=await credentialRequestId(task);
       const {grant,reason,waitMs,timing}=await checkoutCredential(broker,requestId,this.ctx.storage);
       if(reason)return {state:'blocked',reason,credentialWait:timing,result:{containerStopped:true,credentialWait:{outcome:reason,waitMs}}};
       const receipt = await this.#runContainer(task,grant.auth,repositoryConfig,{broker,grant:{...grant,requestId},artifacts});
