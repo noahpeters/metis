@@ -141,7 +141,7 @@ export async function runRepositoryTask(task,auth,config,{store:providedStore,ex
       retainedRoot=await mkdtemp(join(tmpdir(),'metis-source-'));
     }
     adapter=providedAdapter??createExecutionAdapter(config,store,{artifactsInbox,retainedRoot,fetchImpl});
-    const identity=sha256(JSON.stringify({executionId,taskId:task.logicalTaskId,instructions:task.instructions,binding:task.repositoryBinding,reworkReason:task.reworkReason??null}));
+    const identity=sha256(JSON.stringify({executionId,taskId:task.logicalTaskId,instructions:task.instructions,binding:task.repositoryBinding,reworkReason:task.reworkReason??null,...(task.reworkTarget?{reworkTarget:task.reworkTarget}:{})}));
     const reviewOrigins=[config.source.adapter==='github'?'https://github.com':new URL(config.reviewOrigin??config.origin).origin];
     const execution=await store.lock('execution:'+executionId,async()=>{
       const key='execution:'+executionId,existing=await store.read(key);
@@ -177,6 +177,7 @@ export async function runRepositoryTask(task,auth,config,{store:providedStore,ex
         }else if(task.reworkReason){
           const previousPublication=await store.read('change:'+task.logicalTaskId);
           check(previousPublication,'previous_publication_not_recorded');
+          check(!task.reworkTarget||JSON.stringify(previousPublication)===JSON.stringify(task.reworkTarget),'rework_target_changed');
           const submittedChange=await adapter.readChange({publication:previousPublication});
           const prepared=await adapter.prepareRework({snapshot,submittedChange,reason:task.reworkReason,workspaceHandle:workspace});
           conflictPaths=prepared.conflicts;

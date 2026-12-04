@@ -1,3 +1,4 @@
+import {pendingReworkSQL,reworkReplay,enqueueRework,dispatchRework} from './native-rework.mjs';
 import {priorityFilter,matchingQueueSQL,movePriority} from './native-task-priority.mjs';
 
 import {taskNotes,recoveryBudgetNote} from './task-notes.mjs';
@@ -86,7 +87,8 @@ export async function nativeTasksForIdentity(email,method,path,body,env,reposito
     const attempts=await env.DB.prepare(attemptsSQL+' WHERE a.task_id=? ORDER BY a.created_at DESC,a.rowid DESC').bind(id).all();
     const history=await env.DB.prepare('SELECT * FROM native_task_history WHERE task_id=? ORDER BY sequence').bind(id).all();
     const events=await env.DB.prepare('SELECT e.* FROM standalone_task_events e JOIN native_task_attempts a ON a.id=e.task_id WHERE a.task_id=? ORDER BY e.sequence').bind(id).all();
-    return json({task:taskView(row),dependencies:dependencies.results,attempts:attempts.results.map(attemptView),events:events.results,history:history.results,notes:{url:'/api/tasks/'+id+'/notes'}});
+    const rework=await env.DB.prepare('SELECT * FROM native_rework_requests WHERE task_id=? ORDER BY created_at DESC,rowid DESC').bind(id).all();
+    return json({rework_requests:rework.results,task:taskView(row),dependencies:dependencies.results,attempts:attempts.results.map(attemptView),events:events.results,history:history.results,notes:{url:'/api/tasks/'+id+'/notes'}});
   }
   if(method!=='POST'||!body||typeof body!=='object'||Array.isArray(body))return fail('Invalid request');
   if(action==='move'&&id) {
@@ -126,6 +128,7 @@ export async function nativeTasksForIdentity(email,method,path,body,env,reposito
         WHERE t.id=? AND t.version=? AND t.archived_at IS ${action==='restore'?'NOT ':''}NULL
         ${action==='archive'?`AND NOT EXISTS (SELECT 1 FROM native_task_attempts a JOIN standalone_tasks s ON s.id=a.id WHERE a.task_id=t.id AND
           (s.state IN ('queued','running') OR (s.state IN ('blocked','failed') AND COALESCE(json_extract(s.result_json,'$.containerStopped'),0)<>1 AND COALESCE(json_extract(s.result_json,'$.runnerRetired'),0)<>1)))
+        AND NOT ${pendingReworkSQL}
         AND NOT EXISTS (SELECT 1 FROM repository_publication_jobs j JOIN native_task_attempts a ON a.id=j.attempt_id WHERE a.task_id=t.id AND j.state IN ('queued','running'))`:''}`)
         .bind(...(action==='archive'?[email]:[]),body.request_id,id,body.version),
       env.DB.prepare(`INSERT INTO native_task_history(task_id,kind,actor,evidence_json)
@@ -156,16 +159,21 @@ export async function nativeTasksForIdentity(email,method,path,body,env,reposito
         .bind(instructions??null,token,email,id,version),
       env.DB.prepare(`INSERT INTO native_task_history(task_id,attempt_id,kind,actor,evidence_json)
         SELECT id,manual_unblocked_attempt_id,'unblocked',?,json_object('request_id',?,'previous_version',?,'instructions_revised',?)
-        FROM native_tasks WHERE id=? AND mutation_token=? AND changes()=1`).bind(email,token,version,Number(instructions!==undefined),id,token)
+        FROM native_tasks WHERE id=? AND mutation_token=? AND changes()=1`).bind(email,token,version,Number(instructions!==undefined),id,token),
+      env.DB.prepare(`UPDATE native_rework_requests SET execution_instructions=? WHERE task_id=? AND state='queued' AND ? IS NOT NULL AND changes()=1`).bind(instructions??null,id,instructions??null)
     ]);
     if(result[0].meta.changes)return json({id,state:'ready'});
     const replay=await env.DB.prepare("SELECT actor FROM native_task_history WHERE task_id=? AND kind='unblocked' AND json_extract(evidence_json,'$.request_id')=?").bind(id,token).first();
     return replay?.actor===email?json({id,state:'ready'}):fail('Task changed or is not blocked',409);
   }
 
+  if(action==='rework') {
+    const replay=await reworkReplay(env,id,body,email);
+    if(replay)return replay;
+  }
   const force=action==='force-run';
   if(force&&body.confirmed!==true)return fail('Confirm Force Immediate Run before starting execution.');
-  if(['start','rework','force-run'].includes(action)&&uuid.test(body.attempt_id??'')) {
+  if(['start','force-run'].includes(action)&&uuid.test(body.attempt_id??'')) {
     const existing=await env.DB.prepare('SELECT task_id FROM native_task_attempts WHERE id=?').bind(body.attempt_id).first();
     if(existing)return existing.task_id===id?json({id,attempt_id:body.attempt_id},202):fail('Attempt ID conflict',409);
   }
@@ -233,14 +241,14 @@ export async function nativeTasksForIdentity(email,method,path,body,env,reposito
     return json({id,publication_id:publicationId},202);
   }
   if(action==='rework') {
-    const last=await env.DB.prepare("SELECT s.result_json FROM native_task_attempts a JOIN standalone_tasks s ON s.id=a.id WHERE a.task_id=? ORDER BY a.created_at DESC,a.rowid DESC LIMIT 1").bind(id).first();
-    const repository=last?JSON.parse(last.result_json??'null')?.repository:null;
-    if(!repository?.canRework||repository.publication.state!=='published'||!['fix_issues','resolve_conflicts','refresh_base'].includes(body.reason)||typeof body.instructions!=='string'||!body.instructions.trim()||body.instructions.length>10000)return fail('A published, updateable repository change and rework instructions are required',409);
+    const accepted=await enqueueRework(env,task,body,email);
+    if(!accepted.ok)return accepted;
+    await reconcileNativeTasks(env).catch(()=>{});
+    return await reworkReplay(env,id,body,email)??accepted;
   }
-  if(action==='rework'){body.instructions=task.instructions+'\n\nRework ('+body.reason+'): '+body.instructions;if(body.instructions.length>10000)return fail('Combined original and rework instructions exceed 10000 characters');}
-  if(action==='start'||action==='rework'||force) {
+  if(action==='start'||force) {
     if(force&&!env.REPOSITORY_EXECUTION)return fail('Direct execution is unavailable',503);
-    const prior=action!=='rework'?await env.DB.prepare('SELECT a.id,a.retry_at,a.recovery_started_at,a.retry_count,a.rework_reason,s.instructions FROM native_task_attempts a JOIN standalone_tasks s ON s.id=a.id WHERE a.task_id=? ORDER BY a.created_at DESC,a.rowid DESC LIMIT 1').bind(id).first():null;
+    const prior=await env.DB.prepare('SELECT a.id,a.retry_at,a.recovery_started_at,a.retry_count,a.rework_reason,a.rework_target_json,s.instructions FROM native_task_attempts a JOIN standalone_tasks s ON s.id=a.id WHERE a.task_id=? ORDER BY a.created_at DESC,a.rowid DESC LIMIT 1').bind(id).first();
     if(prior?.rework_reason){
       const revised=task.manual_unblocked_attempt_id===prior.id&&await env.DB.prepare(`SELECT 1 FROM native_task_history
         WHERE task_id=? AND attempt_id=? AND kind='unblocked' AND json_extract(evidence_json,'$.request_id')=?
@@ -251,7 +259,7 @@ export async function nativeTasksForIdentity(email,method,path,body,env,reposito
     let repositoryAuthority=null;
     if(data.repositoryBinding){
       if(typeof data.repositoryBinding!=='string'||!/^[a-z][a-z0-9_-]{0,63}$/.test(data.repositoryBinding))return fail('Invalid repository binding');
-      try{const capability=await env.CODEX_RUNTIME?.repositoryCapabilities(data.repositoryBinding);if(!capability?.configured)return fail('Repository binding is not configured',503);if(action==='rework'&&!capability.canRework)return fail('This provider cannot safely update the existing review',409);repositoryAuthority=capability.repositoryAuthority??null;}catch{return fail('Repository runtime capabilities unavailable',503);}
+      try{const capability=await env.CODEX_RUNTIME?.repositoryCapabilities(data.repositoryBinding);if(!capability?.configured)return fail('Repository binding is not configured',503);repositoryAuthority=capability.repositoryAuthority??null;}catch{return fail('Repository runtime capabilities unavailable',503);}
     }
     if(env.STANDALONE_CODEX_ENABLED!=='true'||!env.CODEX_RUNTIME)return fail('Cloud Codex runtime is unavailable',503);
     if(!uuid.test(body.attempt_id??''))return fail('An attempt UUID is required');
@@ -263,8 +271,8 @@ export async function nativeTasksForIdentity(email,method,path,body,env,reposito
       : `(prior.id=t.manual_unblocked_attempt_id OR EXISTS (SELECT 1 FROM native_task_attempts a WHERE a.id=prior.id AND a.retry_at<=unixepoch())) AND (json_extract(prior.result_json,'$.containerStopped')=1 OR json_extract(prior.result_json,'$.runnerRetired')=1)`;
     const state=force?'running':'queued';
     const result=await env.DB.batch([
-      env.DB.prepare(`INSERT OR IGNORE INTO standalone_tasks(id,instructions,state,executor) SELECT ?,${action==='rework'||prior?.rework_reason?'?':'instructions'},'${state}','codex' FROM native_tasks t WHERE t.id=? AND t.version=? AND t.phase='ready' AND t.archived_at IS NULL AND (? IS NULL OR (SELECT version FROM native_task_order WHERE id=1)=?) AND t.scheduling_blocker_json IS NULL AND (NOT EXISTS (SELECT 1 FROM native_task_attempts WHERE task_id=t.id) OR ${action==='rework'?"EXISTS (SELECT 1 FROM standalone_tasks prior WHERE prior.id="+latestSQL+" AND prior.state='completed')":'0'} OR EXISTS (SELECT 1 FROM standalone_tasks prior WHERE prior.id=${latestSQL} AND prior.state IN ('blocked','failed') AND prior.error IS NOT 'Cloud runtime: credential_return_unconfirmed' AND ${eligiblePrior})) AND ${capacity} AND ${dependenciesCompleteSQL}`).bind(body.attempt_id,...(action==='rework'||prior?.rework_reason?[body.instructions]:[]),id,body.version,body.order_version??null,body.order_version??null,force?FORCE_RUNNER_LIMIT:codexCapacity(env)),
-      env.DB.prepare('INSERT OR IGNORE INTO native_task_attempts(id,task_id,requested_by,rework_reason,repository_authority_json,force_immediate) SELECT id,?,?,?,?,? FROM standalone_tasks WHERE id=? AND changes()=1').bind(id,email,action==='rework'?body.reason:prior?.rework_reason??null,repositoryAuthority?JSON.stringify(repositoryAuthority):null,Number(force),body.attempt_id),
+      env.DB.prepare(`INSERT OR IGNORE INTO standalone_tasks(id,instructions,state,executor) SELECT ?,${prior?.rework_reason?'?':'instructions'},'${state}','codex' FROM native_tasks t WHERE t.id=? AND t.version=? AND t.phase='ready' AND t.archived_at IS NULL AND (? IS NULL OR (SELECT version FROM native_task_order WHERE id=1)=?) AND t.scheduling_blocker_json IS NULL AND NOT ${pendingReworkSQL} AND NOT EXISTS (SELECT 1 FROM native_rework_requests WHERE id=?) AND (NOT EXISTS (SELECT 1 FROM native_task_attempts WHERE task_id=t.id) OR EXISTS (SELECT 1 FROM standalone_tasks prior WHERE prior.id=${latestSQL} AND prior.state IN ('blocked','failed') AND prior.error IS NOT 'Cloud runtime: credential_return_unconfirmed' AND ${eligiblePrior})) AND ${capacity} AND ${dependenciesCompleteSQL}`).bind(body.attempt_id,...(prior?.rework_reason?[body.instructions]:[]),id,body.version,body.order_version??null,body.order_version??null,body.attempt_id,force?FORCE_RUNNER_LIMIT:codexCapacity(env)),
+      env.DB.prepare('INSERT OR IGNORE INTO native_task_attempts(id,task_id,requested_by,rework_reason,rework_target_json,repository_authority_json,force_immediate) SELECT id,?,?,?,?,?,? FROM standalone_tasks WHERE id=? AND changes()=1').bind(id,email,prior?.rework_reason??null,prior?.rework_target_json??null,repositoryAuthority?JSON.stringify(repositoryAuthority):null,Number(force),body.attempt_id),
       env.DB.prepare(`UPDATE native_task_attempts SET retry_count=COALESCE((SELECT retry_count+1 FROM native_task_attempts WHERE id=?),0),recovery_started_at=(SELECT recovery_started_at FROM native_task_attempts WHERE id=?) WHERE id=?`).bind((prior?.retry_at&&task.manual_unblocked_attempt_id!==prior.id?prior.id:null),(prior?.retry_at&&task.manual_unblocked_attempt_id!==prior.id?prior.id:null),body.attempt_id),
       // Consume the old retry intent only after admission and lineage copy.
       // Its deadline remains in history; it must not later expire a recovered task.
@@ -357,10 +365,10 @@ async function startExecutionWorkflow(env,id) {
 }
 
 export async function executeNativeAttempt(env,id,attempts,executionSlice) {
-  const row=await env.DB.prepare('SELECT a.id,a.task_id,a.rework_reason,a.repository_authority_json,t.title,t.data_json FROM native_task_attempts a JOIN native_tasks t ON t.id=a.task_id WHERE a.id=? AND t.archived_at IS NULL').bind(id).first();
+  const row=await env.DB.prepare('SELECT a.id,a.task_id,a.rework_reason,a.rework_target_json,a.repository_authority_json,t.title,t.data_json FROM native_task_attempts a JOIN native_tasks t ON t.id=a.task_id WHERE a.id=? AND t.archived_at IS NULL').bind(id).first();
   if(row) {
     const data=JSON.parse(row.data_json);
-    const repositoryTask=data.repositoryBinding?{repositoryBinding:data.repositoryBinding,logicalTaskId:row.task_id,reworkReason:row.rework_reason??null,repositoryAuthority:JSON.parse(row.repository_authority_json??'null'),review:{title:row.title,description:typeof data.reviewDescription==='string'?data.reviewDescription:row.title}}:null;
+    const repositoryTask=data.repositoryBinding?{repositoryBinding:data.repositoryBinding,logicalTaskId:row.task_id,reworkReason:row.rework_reason??null,reworkTarget:JSON.parse(row.rework_target_json??'null'),repositoryAuthority:JSON.parse(row.repository_authority_json??'null'),review:{title:row.title,description:typeof data.reviewDescription==='string'?data.reviewDescription:row.title}}:null;
     const recovery=await env.DB.prepare('SELECT rpc_execution_slice,rpc_retry_at FROM native_task_attempts WHERE id=?').bind(id).first();
     // A delayed Workflow step must not conflict with a newer slice already
     // recovered by the outbox. Returning true lets the Workflow catch up.
@@ -407,7 +415,7 @@ export async function reconcileNativeTasks(env) {
     FROM native_tasks t LEFT JOIN standalone_tasks s ON s.id=${latestSQL}
     WHERE t.phase='ready' AND t.archived_at IS NULL AND t.scheduling_blocker_json IS NULL
       AND (t.scheduling_retry_at IS NULL OR t.scheduling_retry_at<=unixepoch())
-      AND (s.id IS NULL OR (s.state IN ('blocked','failed') AND
+      AND (${pendingReworkSQL} OR s.id IS NULL OR (s.state IN ('blocked','failed') AND
         (json_extract(s.result_json,'$.containerStopped')=1 OR json_extract(s.result_json,'$.runnerRetired')=1) AND
         (s.id=t.manual_unblocked_attempt_id OR EXISTS (SELECT 1 FROM native_task_attempts a WHERE a.id=s.id AND a.retry_at<=unixepoch()))))
     ORDER BY (${dependenciesCompleteSQL}) DESC,t.priority_rank`).all();
@@ -415,6 +423,22 @@ export async function reconcileNativeTasks(env) {
     if(!task.dependencies_complete){await schedulingWait(env,task,'dependencies');continue;}
     const {available}=await env.DB.prepare(`SELECT ${codexCapacityAvailableSQL} AS available`).bind(codexCapacity(env)).first();
     if(!available){await schedulingWait(env,task,'capacity');continue;}
+    if(await env.DB.prepare(`SELECT ${pendingReworkSQL} AS pending FROM native_tasks t WHERE t.id=?`).bind(task.id).first().then(row=>row?.pending)) {
+      try {
+        const dispatched=await dispatchRework(env,task);
+        if(dispatched?.attempt_id)await sendNativeAttempt(env,dispatched.attempt_id).catch(()=>{});
+        else if(dispatched?.blocker) {
+          const evidence=JSON.stringify({reason:dispatched.blocker,required_intervention:'Resolve the review condition, then Unblock the task.'});
+          await env.DB.batch([
+            env.DB.prepare('UPDATE native_tasks SET scheduling_blocker_json=?,version=version+1 WHERE id=? AND version=?').bind(evidence,task.id,task.version),
+            env.DB.prepare("INSERT INTO native_task_history(task_id,kind,actor,evidence_json) SELECT ?,'rework_blocked','scheduler',? WHERE changes()=1").bind(task.id,evidence)
+          ]);
+        } else await schedulingWait(env,task,dispatched?.wait??'runner_or_concurrent_admission');
+      } catch {
+        await env.DB.prepare("UPDATE native_tasks SET scheduling_wait='service_retry',scheduling_retry_at=unixepoch()+? WHERE id=? AND version=?").bind(recoveryDelay(env,task.scheduling_failures),task.id,task.version).run();
+      }
+      continue;
+    }
     const response=await nativeTasksForIdentity('scheduler@from-trees.com','POST',`/api/tasks/${task.id}/start`,
       {version:task.version,order_version:task.order_version,attempt_id:crypto.randomUUID()},env);
     if(response.ok)continue;

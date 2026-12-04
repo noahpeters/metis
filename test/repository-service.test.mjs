@@ -5,7 +5,7 @@ import {repositoryAdministration} from '../src/repository-admin.mjs';
 import {repositoryCatalog,validateRepositoryRegistration,discoverRepositoryTrackingOptions,repositoryRegistrationEnv,repositoryServiceFetch,issueRepositoryCapability,verifyRepositoryCapability,prepareRepositoryExecution,providerAuthorization,providerObservationAuthorization,repositoryCapabilities} from '../src/repository-service.mjs';
 import {repositoryStore} from '../src/repository-store.mjs';import {HttpRepositoryStore} from '../runtime/repositories/store.mjs';
 const claims={source:{adapter:'github',repository:'example/project',ref:'main'},binding:'example',taskId:'1'.repeat(36),logicalTaskId:'2'.repeat(36),executionId:'1'.repeat(36)};
-function fixture(t){const sql=new DatabaseSync(':memory:');t.after(()=>sql.close());for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0025_repository_object_grants.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_notes.sql','0034_task_archival.sql','0035_task_priority.sql'])sql.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
+function fixture(t){const sql=new DatabaseSync(':memory:');t.after(()=>sql.close());for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0025_repository_object_grants.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_notes.sql','0034_task_archival.sql','0035_task_priority.sql','0036_queued_rework.sql'])sql.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
  const DB={prepare(query){let values=[];return {bind(...args){values=args;return this;},async first(){return sql.prepare(query).get(...values)??null;},async run(){return {meta:{changes:Number(sql.prepare(query).run(...values).changes)}};},async all(){return {results:sql.prepare(query).all(...values)};}};},async batch(items){return Promise.all(items.map(s=>s.run()));}};
  const config={source:{adapter:'github',repository:'example/project',ref:'main'},remote:'https://github.com/example/project.git',token:'publisher-secret',readToken:'reader-secret',session:'operator-cookie',authorization:'provider-write-auth',store:{origin:'https://control.example/store',token:'private-store-secret'},capture:{output:'capture.png'},artifactsMedia:{apiToken:'media-secret'}};
  const env={DB,PUBLIC_BASE_URL:'http://localhost',REPOSITORY_CAPABILITY_KEY:'x'.repeat(32),REPOSITORY_PUBLIC_ORIGIN:'https://broker.example',REPOSITORY_PROVIDERS_JSON:JSON.stringify({example:config})};
@@ -369,4 +369,18 @@ test('npm registry access is selected by the approved repository and binding, ou
  f.env.REPOSITORY_PROVIDERS_JSON=JSON.stringify({metis:{...enrolled,readOnlyDiagnostic:true}});
  const diagnostic=await prepareRepositoryExecution(f.env,'metis',{...task,readOnlyDiagnostic:true});
  assert.equal(diagnostic.packageRegistry,undefined);
+});
+
+test('rework dispatch probe reads the pinned review and rejects terminal reviews and moved heads without writes',async t=>{
+  const {repositoryReworkStatus}=await import('../src/repository-service.mjs');
+  const f=fixture(t),publication={taskId:'logical-task',adapter:'github',repository:'example/project',targetRef:'main',review:{id:'158',revision:'a'.repeat(40)}};
+  let row={number:158,html_url:'https://github.com/example/project/pull/158',state:'open',merged:false,head:{sha:'a'.repeat(40),ref:'metis/task',repo:{full_name:'example/project'}},base:{ref:'main',repo:{full_name:'example/project'}}};
+  const calls=[],fetchImpl=async(url,options)=>{calls.push({url,method:options?.method??'GET'});return Response.json(row);};
+  const input={taskId:'logical-task',publication};
+  assert.deepEqual(await repositoryReworkStatus(f.env,'example',input,fetchImpl),{ok:true});
+  row={...row,state:'closed'};assert.match((await repositoryReworkStatus(f.env,'example',input,fetchImpl)).blocker,/closed/);
+  row={...row,merged:true};assert.match((await repositoryReworkStatus(f.env,'example',input,fetchImpl)).blocker,/merged/);
+  row={...row,state:'open',merged:false,head:{...row.head,sha:'b'.repeat(40)}};assert.match((await repositoryReworkStatus(f.env,'example',input,fetchImpl)).blocker,/head or target changed/);
+  assert.ok(calls.every(call=>call.method==='GET'&&call.url==='https://api.github.com/repos/example/project/pulls/158'));
+  assert.deepEqual(await repositoryReworkStatus(f.env,'example',input,async()=>{throw Error('offline');}),{ok:false});
 });

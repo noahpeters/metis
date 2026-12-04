@@ -1,4 +1,4 @@
-import {repositoryInstallation, githubTrackingOptions, discoveryPermissions, missingPublishingPermissions, writePermissions, githubAppCredentials, publicGithubTrackingOptions} from './github-installation.mjs';
+import {githubHeaders, repositoryInstallation, githubTrackingOptions, discoveryPermissions, missingPublishingPermissions, writePermissions, githubAppCredentials, publicGithubTrackingOptions} from './github-installation.mjs';
 import {bindingPattern,loadRegistration,listRegistrations,parseRegistration,parseRepositoryDiscovery} from './repository-registration.mjs';
 import {cabinitronRepository,cabinitronReviewOrigin,cabinitronReviewPurpose,cabinitronReviewRequest} from '../runtime/repositories/cabinitron-review.mjs';
 import {createGithubAppJwt} from './github.mjs';
@@ -312,4 +312,34 @@ export async function repositoryServiceFetch(request,env,{fetchImpl=fetch,publis
     if(['publish','update','reconcile'].includes(body.operation))await requireGrantedContent(env,objectScope(claims),body.intent);
     const value=await publish({claims,operation:body.operation,intent:body.intent,publication:body.publication});if(value.ok)await grantReturnedContent(env,objectScope(claims),value.value);return json(value);
   }catch{return json({error:'repository_service_rejected'},403);}
+}
+
+// Read-only provider probe; no execution runner or subscription credential is needed.
+export async function repositoryReworkStatus(env,binding,{taskId,publication,repositoryAuthority},fetchImpl=fetch) {
+  let auth,config;
+  try {
+    config=repositoryBinding(env,binding);
+    requireAuthority(repositoryAuthority,config);
+    if(publication?.taskId!==taskId||publication.repository!==config.source.repository||publication.adapter!==config.source.adapter||publication.targetRef!==config.source.ref)return {ok:false,blocker:'Queued review repository or target differs from the enrolled binding. Restore the original binding before Unblock.'};
+    if(config.source.adapter!=='github')return {ok:false,blocker:'Provider does not support atomic same-review updates.'};
+    const reviewId=String(publication.review?.id);
+    if(!/^[1-9]\d*$/.test(reviewId))return {ok:false,blocker:'The submitted review has no valid GitHub pull request number.'};
+    auth=await providerObservationAuthorization(env,config,fetchImpl);
+    const response=await fetchImpl('https://api.github.com/repos/'+config.source.repository+'/pulls/'+reviewId,{
+      headers:githubHeaders('Bearer '+auth.token),redirect:'error',signal:AbortSignal.timeout(5000),
+    });
+    if(!response.ok)return {ok:false};
+    const row=await response.json();
+    if(String(row.number)!==reviewId||!['open','closed'].includes(row.state)||typeof row.merged!=='boolean')return {ok:false};
+    if(row.merged)return {ok:false,blocker:'Review is merged. Create a new task for follow-up work.'};
+    if(row.state==='closed')return {ok:false,blocker:'Review is closed. Ask the owner to reopen it, then Unblock.'};
+    if(row.head?.sha!==publication.review.revision||row.base?.ref!==publication.targetRef||row.head?.repo?.full_name!==publication.repository||row.base?.repo?.full_name!==publication.repository)
+      return {ok:false,blocker:'Review head or target changed. Reconcile the existing review before Unblock.'};
+    return {ok:true};
+  } catch(error) {
+    if(['repository_task_authority_changed','artifacts_task_authority_changed','artifacts_task_authority_missing'].includes(error.message))return {ok:false,blocker:'Repository authority changed. Restore the original enrolled repository and target before Unblock.'};
+    return {ok:false};
+  } finally {
+    if(auth?.token&&config&&githubAppFor(env,config))await fetchImpl('https://api.github.com/installation/token',{method:'DELETE',redirect:'manual',headers:{authorization:'Bearer '+auth.token,'user-agent':'metis','x-github-api-version':'2022-11-28'},signal:AbortSignal.timeout(5000)}).catch(()=>{});
+  }
 }
