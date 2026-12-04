@@ -8,10 +8,14 @@ import { executeStandaloneCodex } from './standalone-codex.mjs';
 import {recoveryDelay,recoveryPolicy,planNativeRpcRecovery} from './native-recovery.mjs';
 import {uiEvidenceRequired} from './repository-adapters/ui-evidence.mjs';
 import {safeExecutionProgress} from './repository-adapters/progress.mjs';
+import {recoveryCandidateSQL,executionRecovery} from './execution-recovery.mjs';
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const json = (body,status=200)=>new Response(JSON.stringify(body),{status,headers:{'content-type':'application/json','cache-control':'no-store'}});
 const fail = (message,status=400)=>json({error:{message}},status);
-const attemptsSQL = `SELECT a.*,s.state,s.error,CASE WHEN a.force_immediate=0 THEN s.created_at END AS queued_at,s.execution_started_at,s.updated_at,s.result_json,p.value AS progress_json,CASE WHEN json_extract(s.result_json,'$.repository.publication.reason')='${uiEvidenceRequired}'
+const attemptsSQL = `SELECT a.*,(${recoveryCandidateSQL}) AS recovery_candidate_json,
+  json_object('invalidRecord',r.value IS NOT NULL AND NOT json_valid(r.value),
+    'sourcePresent',CASE WHEN json_valid(r.value) THEN json_type(r.value,'$.changeSet')='object' OR json_type(r.value,'$.previousCheckpoint')='object' ELSE 0 END,
+    'checkpointConflict',s.error='Cloud runtime: repository_checkpoint_conflict') AS recovery_evidence_json,s.state,s.error,CASE WHEN a.force_immediate=0 THEN s.created_at END AS queued_at,s.execution_started_at,s.updated_at,s.result_json,p.value AS progress_json,CASE WHEN json_extract(s.result_json,'$.repository.publication.reason')='${uiEvidenceRequired}'
   AND json_extract(s.result_json,'$.repository.publication.detail') IS NULL THEN
     ${legacyUiEvidenceSQL}
   END AS evidence_record_json,p.updated_at AS progress_updated_at,
@@ -34,16 +38,18 @@ function taskView(row) {
   return {...task,archived:task.archived_at!==null,data:JSON.parse(data_json),state:effective_state,blocker:task.scheduling_blocker_json?JSON.parse(task.scheduling_blocker_json):['blocked','failed'].includes(effective_state)?{reason:task.error,attempt_id:task.attempt_id,evidence:JSON.parse(blocker_evidence_json),required_intervention:'Inspect evidence, resolve the condition, then Unblock. Runner retirement is required before dispatch.'}:null};
 }
 function attemptView(row) {
-  const {result_json,progress_json,progress_updated_at,evidence_record_json,repository_authority_json,execution_record_json,checkpoint_json,...attempt}=row;
+  const {result_json,progress_json,progress_updated_at,evidence_record_json,repository_authority_json,execution_record_json,checkpoint_json,recovery_candidate_json,recovery_evidence_json,...attempt}=row;
   const result=result_json?JSON.parse(result_json):null;
   const publication=result?.repository?.publication;
   if(publication?.reason===uiEvidenceRequired&&!publication.detail)publication.detail=legacyUiEvidenceDetail(row.id,evidence_record_json?JSON.parse(evidence_record_json):null);
   if(publication?.observation&&!publication.detail)publication.detail=reviewAttentionDetail(publication.observation,row.id);
   let progress=null;try{progress=safeExecutionProgress(JSON.parse(progress_json));}catch{}
   const observed_progress=progress?{...progress,updated_at:progress_updated_at,running:row.state==='running'}:null;
-  return {...attempt,result,observed_progress,
-    execution_record:execution_record_json?JSON.parse(execution_record_json):null,
-    checkpoint:checkpoint_json?JSON.parse(checkpoint_json):null,
+  const execution_record=execution_record_json?JSON.parse(execution_record_json):null;
+  const checkpoint=checkpoint_json?JSON.parse(checkpoint_json):null;
+  const recovery=executionRecovery({state:row.state,result,observed_progress,execution_record,checkpoint,
+    evidence:JSON.parse(recovery_evidence_json),candidate:recovery_candidate_json?JSON.parse(recovery_candidate_json):null});
+  return {...attempt,result,observed_progress,recovery,execution_record,checkpoint,
     thread_id:result?.threadId??observed_progress?.threadId??null,url:`/tasks/${row.task_id}/attempts/${row.id}`};
 }
 export async function nativeTasksForIdentity(email,method,path,body,env,repositoryBinding=null,{initialPhase='draft',includeCreationState=false,query=null,archival='unarchived',search='',status='',limit=taskLimit,offset=0}={}) {

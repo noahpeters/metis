@@ -214,6 +214,37 @@ observation jobs until an operator explicitly requests a fresh operation.
 Review observation cannot release a dependency until exact integration/deployment
 evidence is received. Task details expose the full actor/time/attempt history.
 
+### Execution recovery evidence
+
+Attempt details and both MCP `get_task` attempt summaries and
+`get_execution_attempt` expose the same `recovery` object. This describes a new
+execution retry after the displayed attempt, not a retry schedule or permission
+to dispatch. Existing retry and Unblock policies still apply.
+
+- `telemetryRetained` records diagnostic progress/thread history only.
+- `checkpointStatus` is `available`, `missing`, or `unknown`. Available requires
+  an eligible durable repository record with a validated snapshot/change-set
+  manifest, using the runner's retry checkpoint selector and contract validator.
+  Missing means no eligible checkpoint evidence exists; unknown means evidence
+  is incomplete, malformed, or cannot establish a usable checkpoint.
+- `checkpointVerification` is `manifest_verified` or `not_verified`. Stored file
+  content and compatibility with the current target are still checked on restore.
+- `retryMode` is `resume_checkpoint`, `start_fresh`, or `unknown`. Unknown also
+  applies when runner shutdown is unconfirmed or the attempt is not blocked/failed.
+- `workingTree` describes durable recovery (`checkpointed_source_only`,
+  `not_preserved`, or `unknown`); `sessionState` is `not_preserved`.
+- `checkpoint` identifies the selected attempt, slice and record time (Unix
+  seconds). `latestCheckpointAttempt` reports collection status and start/end
+  times (Unix milliseconds), which may describe an unsuccessful newer collection.
+- `limitations` explains source-only recovery, later unsaved edits, new model
+  sessions/workspaces, dependency reinstallation and restore validation.
+
+Elapsed time, commands and a Codex thread ID never prove that code or session
+state can be recovered. A saved collection marker alone is also insufficient.
+An eligible older checkpoint can remain usable after a newer telemetry-only
+attempt; completion and confirmed checkpoint conflicts fence older recovery as
+specified by the existing runner logic.
+
 ### Supported unblock API for automation
 
 Use the existing authenticated JSON endpoint:

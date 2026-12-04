@@ -309,6 +309,33 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   await page.getByText('Saved execution result',{exact:true}).click();
   await page.getByText(/"finalMessage": "Context verified"/).waitFor();
   await page.screenshot({path:join(artifacts,"native-task-attempt.png"),fullPage:true});
+  // Render the same structured recovery states that MCP receives from task reads.
+  for (const scenario of [
+    {mode:'start_fresh',status:'missing',stopped:true,text:'Retry will start fresh.'},
+    {mode:'unknown',status:'missing',stopped:false,text:'Retry recovery is unknown.'},
+    {mode:'unknown',status:'unknown',stopped:true,text:'Retry recovery is unknown.',marker:true},
+    {mode:'resume_checkpoint',status:'available',stopped:true,text:'Retry will restore the selected checkpoint, subject to restore validation.',saved:true},
+    {mode:'start_fresh',status:'missing',stopped:true,text:'Retry will start fresh.',conflict:true},
+  ]) {
+    await db.prepare("UPDATE standalone_tasks SET state='blocked',error=?,result_json=? WHERE id=?")
+      .bind(scenario.conflict?'Cloud runtime: repository_checkpoint_conflict':null,JSON.stringify({threadId:'fixture-codex-thread',containerStopped:scenario.stopped,executionProgress:{elapsedMs:5000,commands:[]}}),attemptId).run();
+    await db.prepare("DELETE FROM repository_records WHERE key=?").bind('execution:'+attemptId).run();
+    await db.prepare("DELETE FROM repository_records WHERE key=?").bind('checkpoint:'+attemptId+':2').run();
+    if(scenario.marker)await db.prepare("INSERT INTO repository_records(key,value) VALUES(?,?)")
+      .bind('checkpoint:'+attemptId+':2',JSON.stringify({executionSlice:2,status:'started',startedAtMs:100000})).run();
+    if(scenario.saved)await db.prepare("INSERT INTO repository_records(key,value,updated_at) VALUES(?,?,123)")
+      .bind('execution:'+attemptId,JSON.stringify({state:'checkpointed',slice:2,
+        snapshot:{version:1,source:{adapter:'github',repository:'example/project',ref:'main'},adapterVersion:'1',revision:'base',content:{ref:'base-object',sha256:'a'.repeat(64)},instructions:[]},
+        changeSet:{version:1,source:{adapter:'github',repository:'example/project',ref:'main'},baseRevision:'base',changes:[{path:'saved.txt',before:null,after:{sha256:'b'.repeat(64),mode:'100644',contentRef:'file-object'}}]}})).run();
+    await page.reload();
+    await page.getByText('For a new execution retry after this attempt: '+scenario.text,{exact:true}).waitFor();
+    await page.getByText('Durable checkpoint: '+scenario.status+' · telemetry retained',{exact:true}).waitFor();
+    await page.getByText('Retained telemetry is diagnostic history; a thread ID does not preserve the workspace or session.',{exact:true}).waitFor();
+    if(scenario.saved)await page.getByText(new RegExp('Selected checkpoint \\(manifest verified\\): attempt '+attemptId+' · slice 2')).waitFor();
+  }
+  await db.prepare("UPDATE standalone_tasks SET state='completed',error=NULL,result_json=? WHERE id=?")
+    .bind(JSON.stringify({containerStopped:true,repository:{binding:'example',canRework:true,publication:{state:'published',receipt:{review:{id:'1',url:'https://github.com/example/project/pull/1'}}}}}),attemptId).run();
+  await page.reload();
   await db.prepare("UPDATE native_tasks SET data_json=? WHERE id=?").bind(JSON.stringify({repositoryBinding:'example'}),parentId).run();
   await page.getByRole('button',{name:'Rework change',exact:true}).click();
   await page.getByLabel('Reason',{exact:true}).selectOption('resolve_conflicts');

@@ -1586,6 +1586,71 @@ test('worker bootstrap fails closed on unavailable notes before spawning any mod
   assert.deepEqual(returned,{raw:auth,final:true});
 });
 
+test('recovery evidence distinguishes saved source, telemetry, unknown and fresh retries with MCP parity',async t=>{
+  const f=fixture(t),id=await f.create();await f.action(id,'ready');
+  const attempt=crypto.randomUUID();await f.action(id,'start',{attempt_id:attempt});
+  const receipt={containerStopped:true,threadId:'telemetry-only',executionProgress:{elapsedMs:5000,commands:[]}};
+  const update=(result,error=null)=>f.sql.prepare("UPDATE standalone_tasks SET state='blocked',result_json=?,error=? WHERE id=?").run(JSON.stringify(result),error,attempt);
+  const save=(key,value)=>f.sql.prepare('INSERT OR REPLACE INTO repository_records(key,value,updated_at) VALUES(?,?,123)').run(key,JSON.stringify(value));
+  const call=async(name,args)=>(await (await chatgptMcp('tester@from-trees.com',{jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}},f.env)).json()).result.structuredContent;
+  async function check(mode,status){
+    const row=(await f.get(id)).attempts[0];
+    assert.equal(row.recovery.retryMode,mode);assert.equal(row.recovery.checkpointStatus,status);
+    assert.equal(row.recovery.sessionState,'not_preserved');
+    assert.deepEqual((await call('get_execution_attempt',{task_id:id,attempt_id:attempt})).recovery,row.recovery);
+    assert.deepEqual((await call('get_task',{task_id:id})).attempts[0].recovery,row.recovery);
+    assert.ok(!JSON.stringify(row.recovery).includes('private payload'));
+    return row.recovery;
+  }
+  update(receipt);
+  let recovery=await check('start_fresh','missing');assert.equal(recovery.telemetryRetained,true);assert.equal(recovery.workingTree,'not_preserved');
+  update({...receipt,containerStopped:false});await check('unknown','missing');
+  update(receipt);save('checkpoint:'+attempt+':2',{executionSlice:2,status:'started',startedAtMs:100000});
+  await check('unknown','unknown'); // An incomplete collection is not a saved checkpoint.
+  save('checkpoint:'+attempt+':2',{executionSlice:2,status:'saved',startedAtMs:100000,endedAtMs:101000});
+  await check('unknown','unknown'); // A marker alone does not prove the source record exists.
+  const repositorySource={adapter:'github',repository:'example/project',ref:'main'};
+  const snapshot={version:1,source:repositorySource,adapterVersion:'1',revision:'base',content:{ref:'base-object',sha256:'a'.repeat(64)},instructions:[]};
+  const changeSet={version:1,source:repositorySource,baseRevision:'base',changes:[{path:'saved.txt',before:null,after:{sha256:'b'.repeat(64),mode:'100644',contentRef:'file-object'}}]};
+  const source={state:'checkpointed',slice:2,snapshot,changeSet,result:{finalMessage:'private payload'}};
+  save('execution:'+attempt,source);
+  recovery=await check('resume_checkpoint','available');
+  assert.deepEqual(recovery.checkpoint,{attemptId:attempt,executionSlice:2,updatedAt:123});
+  assert.equal(recovery.latestCheckpointAttempt.endedAtMs,101000);
+  assert.equal(recovery.workingTree,'checkpointed_source_only');
+  assert.equal(recovery.checkpointVerification,'manifest_verified');
+  update(receipt,'Cloud runtime: repository_checkpoint_conflict');
+  // A confirmed conflict fences the older checkpoint, even while its records remain.
+  // The conflicting attempt itself has no newly saved source record in production.
+  f.sql.prepare('DELETE FROM repository_records WHERE key=?').run('execution:'+attempt);
+  await check('start_fresh','missing');
+  update(receipt);f.sql.prepare('DELETE FROM repository_records WHERE key=?').run('checkpoint:'+attempt+':2');
+  save('execution:'+attempt,{state:'running',slice:3,previousCheckpoint:source.changeSet,snapshot:source.snapshot});
+  recovery=await check('resume_checkpoint','available');
+  assert.deepEqual(recovery.checkpoint,{attemptId:attempt,executionSlice:2,updatedAt:null});
+  save('checkpoint:'+attempt+':2',{executionSlice:2,status:'saved',startedAtMs:100000,endedAtMs:101000});
+  recovery=await check('resume_checkpoint','available');
+  assert.equal(recovery.checkpoint.updatedAt,123);
+  f.sql.prepare('DELETE FROM repository_records WHERE key=?').run('checkpoint:'+attempt+':2');
+  save('execution:'+attempt,{state:'blocked',slice:3,changeSet:source.changeSet});
+  await check('unknown','unknown'); // Retry selection exists but its required snapshot is missing.
+  f.sql.prepare('UPDATE repository_records SET value=? WHERE key=?').run('invalid','execution:'+attempt);
+  await check('unknown','unknown');
+  // A newer telemetry-only attempt still uses the eligible predecessor selected by the runner.
+  save('execution:'+attempt,source);
+  const next=crypto.randomUUID();
+  f.sql.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor,result_json) VALUES (?,'retry','failed','codex',?)").run(next,JSON.stringify(receipt));
+  f.sql.prepare("INSERT INTO native_task_attempts(id,task_id,requested_by) VALUES (?,?,'tester@from-trees.com')").run(next,id);
+  let newest=(await f.get(id)).attempts[0];
+  assert.equal(newest.recovery.retryMode,'resume_checkpoint');
+  assert.equal(newest.recovery.checkpoint.attemptId,attempt);
+  assert.deepEqual((await call('get_execution_attempt',{task_id:id,attempt_id:next})).recovery,newest.recovery);
+  f.sql.prepare("UPDATE standalone_tasks SET state='blocked',error='Cloud runtime: repository_checkpoint_conflict' WHERE id=?").run(next);
+  newest=(await f.get(id)).attempts[0];assert.equal(newest.recovery.retryMode,'start_fresh');
+  assert.equal(newest.recovery.checkpoint,null);
+
+});
+
 test('checkpoint continuation refreshes notes with the same worker identity before each model launch',async t=>{
   const {runCodex}=await import('../runtime/container/execute.mjs');
   const {provisionTaskNotes}=await import('../src/task-notes.mjs');
