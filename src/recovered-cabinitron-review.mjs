@@ -64,22 +64,33 @@ async function checkpoint(db,taskId,attemptId){
   const manifest=JSON.parse(row.changes);
   if(manifest?.baseRevision!==row.base||manifest.source?.repository!==row.repository||manifest.source.adapter!=='artifacts'||manifest.source.ref!=='main')return null;
   const paths=manifest.changes?.map(change=>change.path);
-  return boundedPaths(paths)?{base:row.base,pathsHash:await pathDigest(paths)}:null;
+  return boundedPaths(paths)?{base:row.base,paths}:null;
 }
 
 export async function attachRecoveredReview(env,task,input,actor){
   const {review_id:id,review_head:head,attempt_id:attemptId}=input;
   if(typeof id!=='string'||!reviewId.test(id)||typeof head!=='string'||!revision.test(head)||typeof attemptId!=='string')return fail('Enter the native review ID and its full revision.',400);
+  const extra=input.confirmed_extra_paths===undefined?[]:input.confirmed_extra_paths;
+  if(!Array.isArray(extra)||extra.length>0&&!boundedPaths(extra))return fail('Enter a list of additional file paths.',400);
+  const invalidPath=path=>path.split('/').some(part=>part===''||part==='.'||part==='..')||/[\\\x00-\x1f]/.test(path);
+  if(extra.some(invalidPath)||new Set(extra).size!==extra.length)return fail('Enter each additional repository-relative file path exactly once.',400);
+  const confirmedExtraPaths=[...extra].sort();
   const existing=JSON.parse(task.recovered_review_json??'null');
-  if(existing?.id===id&&existing.head===head&&existing.attemptId===attemptId)return Response.json({id:task.id});
+  if(existing?.id===id&&existing.head===head&&existing.attemptId===attemptId){
+    return JSON.stringify(existing.confirmedExtraPaths??[])===JSON.stringify(confirmedExtraPaths)
+      ? Response.json({id:task.id}):fail('This revision is already attached with a different confirmed file list.',409);
+  }
   if(existing?.state==='deployed'||task.version!==input.version)return fail('Refresh this task before attaching a review.',409);
   const source=await checkpoint(env.DB,task.id,attemptId);
   if(!source)return fail('Recovery requires the latest stopped Cabinitron attempt and its saved change manifest.',409);
+  const paths=[...source.paths,...confirmedExtraPaths];
+  if(!boundedPaths(paths)||new Set(paths).size!==paths.length)return fail('Additional paths must be distinct from the saved checkpoint paths.',400);
+  const expected={base:source.base,pathsHash:await pathDigest(paths)};
   let observation;
-  try{observation=await env.CODEX_RUNTIME.inspectRecoveredReview({taskId:task.id,id,head,...source});}
+  try{observation=await env.CODEX_RUNTIME.inspectRecoveredReview({taskId:task.id,id,head,...expected});}
   catch{return fail('Cabinitron could not verify this review. Try again when the review service is available.',503);}
   if(!['in_review','awaiting_deployment','deployed'].includes(observation.state))return fail('The native review must match the task link, base, changed paths and submitted revision, with no failed or closed review.',409);
-  const receipt={id,head,...source,attemptId,actor,url:origin+'/reviews?diff='+id,...observation};
+  const receipt={id,head,...expected,...(confirmedExtraPaths.length&&{confirmedExtraPaths}),attemptId,actor,url:origin+'/reviews?diff='+id,...observation};
   const result=await env.DB.batch([
     env.DB.prepare(`UPDATE OR IGNORE native_tasks SET recovered_review_json=?,review_checked_at=unixepoch(),version=version+1,updated_at=unixepoch()
       WHERE id IN (SELECT t.id FROM native_tasks t JOIN standalone_tasks s ON s.id=${latest}

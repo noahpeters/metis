@@ -607,10 +607,13 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   if(!await reviewInput.isVisible())await page.getByText('Attach recovered Cabinitron review',{exact:true}).click();
   await reviewInput.fill('c'.repeat(32));
   await page.getByLabel('Reviewed commit',{exact:true}).fill('b'.repeat(40));
+  await page.getByLabel('Additional reviewed files',{exact:false}).fill('help/article.md\nsrc/shared.ts');
   await page.getByRole('button',{name:'Verify and attach review'}).click();
   await page.getByRole('link',{name:'Open Cabinitron review'}).waitFor();
   await page.reload();
   assert.equal(await page.getByRole('link',{name:'Open Cabinitron review'}).getAttribute('href'),'https://cabinitron.com/reviews?diff='+'c'.repeat(32));
+  await page.getByText('help/article.md',{exact:true}).waitFor();
+  await page.getByText('src/shared.ts',{exact:true}).waitFor();
   assert.equal((await db.prepare('SELECT state FROM standalone_tasks WHERE id=?').bind(recoveredAttempt).first()).state,'blocked');
 
   const heldTask=crypto.randomUUID(),heldAttempt=crypto.randomUUID();

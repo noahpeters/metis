@@ -2,7 +2,7 @@ import {TaskAttachments} from './task-attachments.jsx';
 import {TaskPriorityQueue} from './task-priority.jsx';
 import { useEffect, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { Badge, Button, TextInput, MenuButton, Panel, Section, Select, SidePanel, Status, WorkspaceHeader, gap, layout } from '@from-trees/ui';
+import { Badge, Button, TextArea, TextInput, MenuButton, Panel, Section, Select, SidePanel, Status, WorkspaceHeader, gap, layout } from '@from-trees/ui';
 import { dateTime, InventoryTable, styles, Workspace } from './workspace.jsx';
 import { TaskDialog, ReworkDialog, ForceRunDialog, ArchivalDialog, UnblockWithInstructionsDialog } from './task-dialogs.jsx';
 import { AttemptPanel } from './task-attempt.jsx';
@@ -186,7 +186,8 @@ export function Tasks({ page = 'tasks' }) {
 
 function TaskOverview({ detail, busy, archiveAction, onEdit, onRevise, onForceRun, act }) {
   const [reviewId,setReviewId]=useState(''),[head,setHead]=useState('');
-  useEffect(()=>{setReviewId('');setHead('');},[detail.task.id]);
+  const [extraPaths,setExtraPaths]=useState('');
+  useEffect(()=>{setReviewId('');setHead('');setExtraPaths('');},[detail.task.id,detail.attempts[0]?.id]);
   const { task, attempts, dependencies } = detail;
   const latest = attempts[0];
   const canRetry = ['blocked', 'failed'].includes(latest?.state) && latest?.result?.containerStopped === true;
@@ -218,6 +219,7 @@ function TaskOverview({ detail, busy, archiveAction, onEdit, onRevise, onForceRu
       {task.recovered_review && <Section title="Recovered review">
         <a href={task.recovered_review.url}>Open Cabinitron review</a>
         <p>Attached by {task.recovered_review.actor} · {task.recovered_review.state.replaceAll('_',' ')} · {task.recovered_review.head}</p>
+        {!!task.recovered_review.confirmedExtraPaths?.length && <div>Additional paths confirmed by {task.recovered_review.actor}<ul>{task.recovered_review.confirmedExtraPaths.map(path=><li key={path}><code>{path}</code></li>)}</ul></div>}
         {task.recovered_review.deployedRevision && <p>Deployed commit {task.recovered_review.deployedRevision}</p>}
       </Section>}
       {!task.archived_at && task.data.repositoryBinding==='cabinitron' &&
@@ -225,10 +227,12 @@ function TaskOverview({ detail, busy, archiveAction, onEdit, onRevise, onForceRu
         ['blocked','failed'].includes(latest?.state) && (latest?.result?.containerStopped||latest?.result?.runnerRetired) &&
         <Section title="Attach recovered Cabinitron review" collapsible>
           <p>Use the native review that links to this task and contains its saved changes. Métis checks the revision and tracks deployment.</p>
-          <TextInput label="Native review ID" value={reviewId} onChange={e=>setReviewId(e.target.value.trim())} maxLength={32}/>
-          <TextInput label="Reviewed commit" value={head} onChange={e=>setHead(e.target.value.trim())} maxLength={40}/>
+          <TextInput label="Native review ID" value={reviewId} onChange={e=>{setReviewId(e.target.value.trim());setExtraPaths('');}} maxLength={32}/>
+          <TextInput label="Reviewed commit" value={head} onChange={e=>{setHead(e.target.value.trim());setExtraPaths('');}} maxLength={40}/>
+          <TextArea label="Additional reviewed files, if any (one repository-relative path per line)"
+            value={extraPaths} onChange={e=>setExtraPaths(e.target.value)} />
           <Button isDisabled={busy||!/^[a-f0-9]{32}$/.test(reviewId)||!/^[a-f0-9]{40}$/.test(head)}
-            onPress={()=>act('attach-review',{attempt_id:latest.id,review_id:reviewId,review_head:head})}>Verify and attach review</Button>
+            onPress={()=>act('attach-review',{attempt_id:latest.id,review_id:reviewId,review_head:head,confirmed_extra_paths:extraPaths.split('\n').filter(Boolean)})}>Verify and attach review</Button>
         </Section>}
       {latest?.result?.runnerRetired === true && !canRetry && <p {...stylex.props(styles.text)}>
         The runner stopped and its execution slot is free. The attempt outcome is still unknown. Review the attempt before running this work again.

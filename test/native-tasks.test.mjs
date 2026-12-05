@@ -2313,7 +2313,7 @@ test('only a completed prior release can hand its unexpired hold to another GitH
   assert.equal(query('SELECT owner FROM runtime_release_hold')[0].owner,'124-1');
 });
 
-test('a recovered Cabinitron review preserves the failed runner and releases dependencies only on exact deployment',async t=>{
+for(const extra of [[],['help/article.md','src/shared.ts']])test('a recovered Cabinitron review with '+extra.length+' confirmed extra paths preserves the failed runner and releases dependencies only on exact deployment',async t=>{
   const f=fixture(t),taskId=await f.create('Recover the plugin catalog'),dependent=await f.create('Follow-up');
   await f.action(dependent,'dependencies',{dependencies:[taskId]});
   const attemptId=crypto.randomUUID(),base='a'.repeat(40),head='b'.repeat(40),id='c'.repeat(32),batch='d'.repeat(40);
@@ -2337,7 +2337,16 @@ test('a recovered Cabinitron review preserves the failed runner and releases dep
   f.env.CODEX_RUNTIME.inspectRecoveredReview=input=>inspectRecoveredReview(service,input);
   const body={attempt_id:attemptId,review_id:id,review_head:head};
   assert.equal((await f.action(taskId,'attach-review',body)).status,409);
-  review.files=['server/mcp.ts'];
+  if(extra.length){
+    body.confirmed_extra_paths=extra;
+    review.files=[...extra];
+    assert.equal((await f.action(taskId,'attach-review',body)).status,409);
+    review.files=['server/mcp.ts',...extra];
+    assert.equal((await f.action(taskId,'attach-review',{...body,confirmed_extra_paths:[]})).status,409);
+    assert.equal((await f.action(taskId,'attach-review',{...body,confirmed_extra_paths:[...extra,'server/mcp.ts']})).status,400);
+    assert.equal((await f.action(taskId,'attach-review',{...body,confirmed_extra_paths:[...extra,extra[0]]})).status,400);
+    assert.equal((await f.action(taskId,'attach-review',{...body,confirmed_extra_paths:['../other']})).status,400);
+  }else review.files=['server/mcp.ts'];
   assert.equal((await f.action(taskId,'attach-review',{...body,review_head:'f'.repeat(40)})).status,409);
   assert.equal((await f.action(taskId,'attach-review',body)).status,200);
   assert.equal((await f.action(taskId,'attach-review',body)).status,200);
@@ -2357,6 +2366,7 @@ test('a recovered Cabinitron review preserves the failed runner and releases dep
   state.workers[0].versions[0].percentage=100;await poll();
   const detail=await f.get(taskId);
   assert.equal(detail.task.state,'completed');
+  assert.deepEqual(detail.task.recovered_review.confirmedExtraPaths??[],extra);
   assert.equal(detail.task.recovered_review.deployedRevision,batch);
   assert.equal(detail.attempts[0].state,'blocked');
   assert.equal(detail.attempts[0].result.credentialCheckin,'unconfirmed');
