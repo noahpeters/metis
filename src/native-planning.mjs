@@ -1,6 +1,7 @@
 import {githubSourceLinks} from './planning-source-links.mjs';
 import {latestAttemptSQL,pendingReworkSQL,dependenciesCompleteSQL} from './native-task-board.mjs';
 import {executeStandaloneCodex} from './standalone-codex.mjs';
+import {checkpointSelectionSQL} from './execution-recovery.mjs';
 import {readIntakePlan} from './intake-plan.mjs';
 import {transientReceipt,recoveryDelay,recoveryPolicy} from './native-recovery.mjs';
 
@@ -27,9 +28,18 @@ async function claimPlanner(env,taskId=null){
   const comments=await db.prepare("SELECT body FROM native_task_notes WHERE task_id=? AND author_type='human' ORDER BY sequence DESC LIMIT 12").bind(row.id).all();
   const dependencies=await db.prepare('SELECT p.id,p.number,p.title,substr(p.instructions,1,1500) AS brief FROM native_task_dependencies d JOIN native_tasks p ON p.id=d.dependency_id WHERE d.task_id=? ORDER BY p.number').bind(row.id).all();
   const previous=await db.prepare("SELECT body FROM native_task_notes WHERE task_id=? AND author_id='intake-planner' AND body LIKE 'Execution plan'||char(10)||'%' ORDER BY sequence DESC LIMIT 1").bind(row.id).first();
-  const prior=await db.prepare(`SELECT s.error,json_extract(s.result_json,'$.blockers') AS blockers FROM native_task_attempts a JOIN standalone_tasks s ON s.id=a.id WHERE a.task_id=? ORDER BY a.created_at DESC,a.rowid DESC LIMIT 1`).bind(row.id).first();
+  const savedCheckpoint=checkpointSelectionSQL({current:'a',inclusive:true,projection:`json_object(
+    'attemptId',prior.id,'repository',json_extract(record.value,'$.snapshot.source.repository'),
+    'ref',json_extract(record.value,'$.snapshot.source.ref'),'baseRevision',json_extract(record.value,'$.snapshot.revision'),
+    'files',COALESCE(json_array_length(record.value,'$.changeSet.changes'),json_array_length(record.value,'$.previousCheckpoint.changes')))`});
+  const prior=await db.prepare(`SELECT s.error,json_extract(s.result_json,'$.blockers') AS blockers,
+    (${savedCheckpoint}) AS checkpoint FROM native_task_attempts a JOIN standalone_tasks s ON s.id=a.id
+    WHERE a.task_id=? ORDER BY a.created_at DESC,a.rowid DESC LIMIT 1`).bind(row.id).first();
+  if(prior)prior.checkpoint=JSON.parse(prior.checkpoint??'null');
+  const agentNotes=await db.prepare("SELECT substr(body,1,1600) AS body FROM native_task_notes WHERE task_id=? AND author_type='agent' ORDER BY sequence DESC LIMIT 5").bind(row.id).all();
   const planningBlocker=await db.prepare("SELECT body FROM native_task_notes WHERE task_id=? AND author_id='intake-planner' ORDER BY sequence DESC LIMIT 1").bind(row.id).first();
   const context={previousPlan:previous?.body??null,previousPlanningDecision:planningBlocker?.body??null,previousImplementation:prior,title:row.title,data:JSON.parse(row.data_json),dependencies:dependencies.results,
+    recentImplementationNotes:agentNotes.results.reverse().map(n=>n.body),
     recentHumanComments:comments.results.reverse().map(n=>n.body.slice(0,2000))};
   const id=crypto.randomUUID();
   await db.batch([

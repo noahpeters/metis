@@ -2458,10 +2458,16 @@ test('intake posts one plan, permits concurrent implementation and planning, and
   const f=fixture(t);f.env.NATIVE_TASK_PLANNING='required';f.env.REPOSITORY_EXECUTION={create:async()=>{}};
   const [a,b]=await Promise.all(['Update storefront heading','Update ambiguous copy'].map(f.create));
   for(const id of [a,b])await f.action(id,'ready');
+  await f.env.DB.prepare("INSERT INTO native_task_notes(task_id,author_id,author_type,request_id,body) VALUES (?,'runner','agent',?,'72 targeted checks passed on the saved edits')").bind(a,crypto.randomUUID()).run();
   const decision={decision:'ready',outcome:'Storefront displays the specified heading.',steps:['Replace the homepage heading with the requested copy.'],checks:['Check the heading text in the rendered storefront.'],questions:[]};
   const unclear={decision:'blocked',outcome:'Two headings match the request.',steps:[],checks:[],questions:['Which heading should change?']};
   let answer=decision,implementationPlan;
   f.env.CODEX_RUNTIME.execute=async task=>{
+    if(task.verification==='intake_plan_v1'){
+      // Match the owning task separately since fixture briefs may share text.
+      const owner=f.sql.prepare('SELECT task_id FROM native_planning_runs WHERE id=?').get(task.taskId);
+      assert.deepEqual(task.planningContext.recentImplementationNotes,owner.task_id===a?['72 targeted checks passed on the saved edits']:[]);
+    }
     if(task.verification!=='intake_plan_v1')implementationPlan=task.executionPlan;
     return {state:'completed',result:{operation:'codex_exec',taskId:task.taskId,billingMode:'included_subscription',exitCode:0,threadId:'fixture',turnCompleted:true,
       commandCount:task.verification==='intake_plan_v1'?0:1,intake:answer,containerStopped:true,credentialCheckin:'confirmed'}};
