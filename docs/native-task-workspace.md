@@ -26,7 +26,13 @@ Apply the migration before deploying code that reads numbers.
 3. Mark Ready to send the brief to intake. The production scheduler runs one
    planning worker and one implementation worker. The read-only planner receives
    the brief, task data, direct dependency titles, recent human comments and prior
-   planning or implementation feedback. It can plan while implementation is busy.
+   planning or implementation feedback. It can search the live public web, open pages
+   across domains, and include source URLs and findings in the plan. For GitHub source
+   links, Métis reads public repositories or uses its GitHub App's repository-scoped
+   contents-read permission. Link a specific file or folder for a large repository.
+   Intake pins the commit and retains the linked text files. Implementation receives
+   local copies of the same files on every slice. Missing required sources are reported
+   during planning. It can plan while implementation is busy.
 4. A successful planning pass posts the ordered execution plan and observable
    acceptance checks in Comments. The task is **Plan Ready** until dependencies,
    capacity and runner retirement allow implementation. Implementation receives

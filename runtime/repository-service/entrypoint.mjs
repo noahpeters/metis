@@ -1,3 +1,4 @@
+import {planningReferencesForService} from '../../src/planning-references.mjs';
 import {bindingPattern} from '../../src/repository-registration.mjs';
 import {reviewBranchFor} from '../../src/repository-adapters/branch.mjs';
 import {cabinitronReviewPurpose} from '../repositories/cabinitron-review.mjs';
@@ -55,6 +56,7 @@ export class RepositoryPublisher extends Container {
   }
 }
 export default class RepositoryService extends WorkerEntrypoint {
+  readPlanningReferences(urls){return planningReferencesForService(this.env,urls);}
   async fetch(request){
     const binding=new URL(request.url).pathname.split('/')[3];
     if(!bindingPattern.test(binding??''))return repositoryServiceFetch(request,this.env);

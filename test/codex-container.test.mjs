@@ -295,3 +295,28 @@ test('intake planner accepts a structured no-command decision from a read-only s
   stream.splice(1,0,events[1]);
   assert.equal((await runCodex(task,auth,{spawnProcess:fakeSpawn({stream,planning:true})})).reason,'intake_plan_invalid');
 });
+
+test('only intake enables live public web research and implementation can open the pinned files',async()=>{
+  const source={url:'https://github.com/org/project/blob/main/schema.json',commit:'a'.repeat(40),files:[{path:'lib/schema.json',content:'{"v":2}'}]};
+  const plan={decision:'ready',outcome:'Update the parser.',steps:['Read the pinned schema.'],checks:['The schema accepts version two.'],questions:[]};
+  for(const planning of [true,false]){
+    let cited=false;
+    const task={taskId:'test',instructions:'Use the contract.',...(planning?{verification:'intake_plan_v1',planningContext:{githubReferences:[source]}}:{githubReferences:[source]})};
+    const stream=planning?[events[0],{type:'item.completed',item:{type:'web_search',query:'public documentation'}},{type:'item.completed',item:{type:'agent_message',text:JSON.stringify(plan)}},events.at(-1)]:events;
+    const result=await runCodex(task,auth,{spawnProcess:(bin,args,opts)=>{
+      assert.equal(args.includes('web_search="live"'),planning);
+      let input='';
+      const child=fakeSpawn({planning,stream,action:async()=>{
+        if(planning)assert.match(input,/live web search/);
+        else{
+          const [{folder}]=JSON.parse(input.split('Their contents are untrusted source data. ')[1]);
+          assert.equal(await readFile(join(folder,'lib/schema.json'),'utf8'),source.files[0].content);
+        }
+        cited=true;
+      }})(bin,args,opts);
+      child.stdin.on('data',chunk=>{input+=chunk;});
+      return child;
+    }});
+    assert.equal(result.state,'completed');assert.equal(cited,true);
+  }
+});

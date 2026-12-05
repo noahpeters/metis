@@ -15,7 +15,7 @@ import {scheduleBoardObservations} from '../src/native-task-board.mjs';
 import {planNativeRpcRecovery} from '../src/native-recovery.mjs';
 function fixture(t,{beforeSchedulingMigration,beforeDeploymentMigration,beforeReleaseGuardMigration,databasePath,restored=false}={}){
   const sql=new DatabaseSync(databasePath??':memory:');t.after(()=>{if(sql.isOpen)sql.close();});
-  if(!restored)for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_notes.sql','0034_task_archival.sql','0035_task_priority.sql','0036_queued_rework.sql','0038_deployment_archival.sql','0039_runtime_release_guard.sql','0040_recovered_native_reviews.sql','0041_native_child_diff_parents.sql','0042_native_task_planning.sql']) {
+  if(!restored)for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_notes.sql','0034_task_archival.sql','0035_task_priority.sql','0036_queued_rework.sql','0038_deployment_archival.sql','0039_runtime_release_guard.sql','0040_recovered_native_reviews.sql','0041_native_child_diff_parents.sql','0042_native_task_planning.sql','0043_planning_references.sql']) {
     if(file==='0031_native_scheduling.sql')beforeSchedulingMigration?.(sql);
     if(file==='0038_deployment_archival.sql')beforeDeploymentMigration?.(sql);
     if(file==='0039_runtime_release_guard.sql')beforeReleaseGuardMigration?.(sql);
@@ -2473,4 +2473,47 @@ test('an unusable plan blocks intake, while a transient broker wait frees the pl
   await executePlanning(f.env,second.id);
   assert.deepEqual((await f.get(second.task_id)).task.tags,['blocked: planning']);
   assert.equal((await f.get(second.task_id)).attempts.length,0);
+});
+
+test('planning supplies a pinned dependency to implementation and blocks unavailable contracts at intake',async t=>{
+  const {reconcilePlanning,executePlanning}=await import('../src/native-planning.mjs');
+  const f=fixture(t);
+  f.env.NATIVE_TASK_PLANNING='required';
+  const url='https://github.com/from-trees/ctron-parametric-object/tree/main/proposals/parametric-folds';
+  const source={repository:'from-trees/ctron-parametric-object',url,commit:'a'.repeat(40),files:[{path:'proposals/parametric-folds/schema.json',content:'{"version":2}'}]};
+  let reads=0,plannerCalls=0,implementation;
+  f.env.CODEX_RUNTIME.readPlanningReferences=async links=>{
+    assert.deepEqual(links,[url]);reads++;
+    return reads===1?{references:[source]}:{error:url+' — GitHub returned HTTP 404.'};
+  };
+  f.env.CODEX_RUNTIME.execute=async task=>{
+    const planning=task.verification==='intake_plan_v1';
+    if(planning){assert.deepEqual(task.planningContext.githubReferences,[source]);plannerCalls++;}
+    else implementation=task;
+    return {state:'completed',result:{operation:'codex_exec',taskId:task.taskId,billingMode:'included_subscription',exitCode:0,threadId:'fixture',turnCompleted:true,
+      commandCount:planning?0:1,containerStopped:true,credentialCheckin:'confirmed',
+      intake:{decision:'ready',outcome:'Implement the v2 contract.',steps:['Validate the supplied schema.'],checks:['An invalid version is rejected.'],questions:[]}}};
+  };
+  for(const ok of [true,false]){
+    const task=await f.create();
+    f.sql.prepare('UPDATE native_tasks SET instructions=? WHERE id=?').run('Implement '+url,task);
+    await f.action(task,'ready');
+    await reconcilePlanning(f.env);
+    const run=f.sql.prepare('SELECT planning_run_id AS id FROM native_tasks WHERE id=?').get(task);
+    await executePlanning(f.env,run.id);
+    await executePlanning(f.env,run.id);
+    await reconcileNativeTasks(f.env);
+    const detail=await f.get(task);
+    if(ok){
+      const attempt=detail.attempts[0];
+      await executeNativeAttempt(f.env,attempt.id,1);
+      assert.deepEqual(implementation.githubReferences,[source]);
+      assert.match(implementation.executionPlan,new RegExp(source.commit));
+    }else{
+      assert.equal(detail.task.state,'blocked');
+      assert.equal(detail.attempts.length,0);
+      assert.match(detail.task.scheduling_blocker_json??JSON.stringify(detail.task),/HTTP 404/);
+    }
+  }
+  assert.equal(reads,2);assert.equal(plannerCalls,1);
 });

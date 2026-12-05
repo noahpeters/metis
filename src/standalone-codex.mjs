@@ -55,7 +55,14 @@ export async function executeStandaloneCodex(env,id,attempts=1,repositoryTask=nu
       if(!slice.meta.changes)return true;
     }
     const notes=native?await provisionTaskNotes(env,id):undefined;
-    let receipt=await env.CODEX_RUNTIME.execute({taskId:id,instructions:row.instructions,verification:row.verification,...(native?.execution_plan&&{executionPlan:native.execution_plan}),...(repositoryTask??{}),...(notes?{notes}:{})});
+    let githubReferences;
+    if(native?.reference_plan_id){
+      const snapshot=await env.DB.prepare('SELECT references_json FROM native_planning_runs WHERE id=? AND task_id=?')
+        .bind(native.reference_plan_id,native.task_id).first();
+      githubReferences=JSON.parse(snapshot.references_json).references;
+      if(!githubReferences?.length)throw Error('Planning references missing');
+    }
+    let receipt=await env.CODEX_RUNTIME.execute({taskId:id,instructions:row.instructions,verification:row.verification,...(githubReferences&&{githubReferences}),...(native?.execution_plan&&{executionPlan:native.execution_plan}),...(repositoryTask??{}),...(notes?{notes}:{})});
     if(native&&repositoryTask?.executionSlice!=null) {
       const current=await env.DB.prepare('SELECT rpc_execution_slice FROM native_task_attempts WHERE id=?').bind(id).first();
       if(current?.rpc_execution_slice>repositoryTask.executionSlice)return true;
