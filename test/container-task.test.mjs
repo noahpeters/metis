@@ -80,6 +80,8 @@ test('an accepted run keeps its absolute deadline through repeated read timeouts
     assert.equal(evidence.executionSlice,0);
     assert.equal(evidence.deadlineAtMs,780000);
     assert.equal(evidence.budgetMs,780000);
+    assert.equal(evidence.accepted,true);
+    assert.ok(evidence.lastResponsiveAtMs>0);
     assert.equal(evidence.exit,'deadline');
     if(timedOutReads)assert.ok(evidence.consecutiveFailures>4);
     else assert.equal(evidence.consecutiveFailures,0);

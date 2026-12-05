@@ -89,6 +89,14 @@ export async function executeStandaloneCodex(env,id,attempts=1,repositoryTask=nu
     }
     if (!receipt || !['completed','blocked','failed'].includes(receipt.state)) throw new Error('Invalid cloud runtime receipt');
     if(native&&repositoryTask&&['blocked','failed'].includes(receipt.state))receipt=await recoverCompletedPackage(env.DB,id,repositoryTask,receipt);
+    // A missing result can coincide with publication. Only retry a timed-out
+    // lease after the durable ledger identifies this slice as still implementing.
+    if(receipt?.reason==='container_result_timeout'&&receipt.result?.credentialRecovery){
+      const implementing=await env.DB.prepare(`SELECT 1 FROM repository_records WHERE key=?
+        AND json_extract(value,'$.state')='running' AND json_extract(value,'$.slice')=?
+        AND json_type(value,'$.intent') IS NULL`).bind('execution:'+id,repositoryTask?.executionSlice??null).first();
+      receipt={...receipt,result:{...receipt.result,deadlineImplementationVerified:Boolean(implementing)}};
+    }
     // Includes a cached legacy receipt if a delivery straddled deployment.
     const state=repositoryTask&&receipt.reason==='execution_timeout'&&receipt.result?.containerStopped===true?'failed':receipt.state;
     let result=receipt.result;
