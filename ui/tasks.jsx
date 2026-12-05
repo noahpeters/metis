@@ -39,10 +39,13 @@ export function Tasks({ page = 'tasks' }) {
   const refresh = () => setRefreshKey(value => value + 1);
 
   useEffect(() => {
-    const onPop = () => { setPath(location.pathname); setActionError(''); setDialog(null); };
+    const onPop = () => {
+      if(location.pathname.split('/')[2]!==taskId)setSnapshot(null);
+      setPath(location.pathname); setActionError(''); setDialog(null);
+    };
     window.addEventListener('popstate', onPop);
     return () => window.removeEventListener('popstate', onPop);
-  }, []);
+  }, [taskId]);
 
   useEffect(() => {
     if (!taskId) return;
@@ -76,6 +79,9 @@ export function Tasks({ page = 'tasks' }) {
 
   function navigate(next) {
     if (!isBoard && location.pathname !== next) history.pushState({}, '', next);
+    // Reopening the same task after a list mutation must fetch its current
+    // version before rendering actions that use optimistic concurrency.
+    if(next.split('/')[2]!==taskId)setSnapshot(null);
     setPath(next);
     setLoadError('');
     setActionError('');
