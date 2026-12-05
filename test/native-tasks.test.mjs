@@ -2517,3 +2517,34 @@ test('planning supplies a pinned dependency to implementation and blocks unavail
   }
   assert.equal(reads,2);assert.equal(plannerCalls,1);
 });
+
+test('a retired ambiguous GitHub run adopts only its verified publisher review and tracks its exact deployment',async t=>{
+  const {observeRetiredGithubReviews}=await import('../src/retired-github-reviews.mjs');
+  const f=fixture(t),id=await f.create(),run=crypto.randomUUID();
+  await f.action(id,'ready');await f.action(id,'start',{attempt_id:run});
+  const original=JSON.stringify({runnerRetired:true,credentialCheckin:'unconfirmed'});
+  f.sql.prepare("UPDATE standalone_tasks SET state='blocked',error='Cloud runtime: execution_acceptance_ambiguous',result_json=? WHERE id=?").run(original,run);
+  const head='1'.repeat(40),merge='2'.repeat(40),base='3'.repeat(40);
+  const source={adapter:'github',repository:'example/project',ref:'main'};
+  const common={taskId:id,attemptId:run,changeId:id,operation:'create',idempotencyKey:'metis-review-'+'a'.repeat(64),changeSetDigest:'b'.repeat(64)};
+  const intent={...common,snapshot:{source,revision:base}};
+  const receipt={version:1,...common,adapter:'github',repository:source.repository,targetRef:'main',baseRevision:base,parentIdempotencyKey:null,
+    review:{id:'12',url:'https://github.com/example/project/pull/12',revision:head}};
+  const save=f.sql.prepare('INSERT OR REPLACE INTO repository_records(key,value) VALUES (?,?)');
+  save.run('execution:'+run,JSON.stringify({state:'completed',intent}));
+  const publish=r=>save.run('publication:'+common.idempotencyKey,JSON.stringify({receipt:r}));
+  const poll=async()=>{f.sql.prepare('UPDATE native_tasks SET review_checked_at=NULL WHERE id=?').run(id);await observeRetiredGithubReviews(f.env);return (await f.get(id)).task;};
+  let calls=0,integrated=false,wrong=false;
+  f.env.CODEX_RUNTIME.observeRecordedGithubReview=async(binding,input)=>{
+    calls++;assert.deepEqual(input.publication,receipt);
+    return {version:1,review:{id:'12',revision:head,state:integrated?'integrated':'open',approval:'unknown'},
+      checks:{state:'passed',revision:head},integration:{state:integrated?'integrated':'not_integrated',revision:integrated?merge:null},
+      deployment:{state:integrated?'succeeded':'not_started',revision:integrated?(wrong?head:merge):null}};
+  };
+  publish({...receipt,attemptId:crypto.randomUUID()});
+  assert.equal((await poll()).state,'blocked');assert.equal(calls,0);
+  publish(receipt);assert.equal((await poll()).state,'in_review');assert.equal(calls,1);
+  integrated=true;wrong=true;assert.equal((await poll()).state,'in_review');
+  wrong=false;const done=await poll();assert.equal(done.state,'completed');assert.equal(done.recovered_review.deployedRevision,merge);
+  assert.equal(f.sql.prepare('SELECT result_json FROM standalone_tasks WHERE id=?').get(run).result_json,original);
+});

@@ -216,7 +216,7 @@ function TaskOverview({ detail, busy, archiveAction, onEdit, onRevise, onForceRu
         </Button>}
       </div>
       {task.recovered_review && <Section title="Recovered review">
-        <a href={task.recovered_review.url}>Open Cabinitron review</a>
+        <a href={task.recovered_review.url}>{task.recovered_review.provider==='github'?'Open GitHub review':'Open Cabinitron review'}</a>
         <p>Attached by {task.recovered_review.actor} · {task.recovered_review.state.replaceAll('_',' ')} · {task.recovered_review.head}</p>
         {task.recovered_review.deployedRevision && <p>Deployed commit {task.recovered_review.deployedRevision}</p>}
       </Section>}
