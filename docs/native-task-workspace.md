@@ -205,10 +205,10 @@ checkin or pending artifact credential revocation. Unknown reason codes require
 intervention. An execution timeout is not permission to restart an entire task;
 repository continuation uses its checkpointed slice identity and cleanup evidence.
 
-A sliced repository attempt whose process exited can receive one automatic retry
+A sliced repository attempt whose process exited or whose accepted result poll reached its deadline can receive one automatic retry
 per recovery window when its final broker return is unconfirmed. The supervisor
 must confirm shutdown and record both the broker lease expiry and signed repository
-capability expiry. Any Artifacts grant must also have confirmed closure. Dispatch
+capability expiry. After a poll deadline, the durable execution record must still identify that slice as implementing. Any Artifacts grant must also have confirmed closure. Dispatch
 waits until both expiries have passed, within the existing recovery budget.
 The retry has a new attempt identity and requests a fresh validated credential.
 The original unconfirmed return stays in its receipt. Missing evidence or a

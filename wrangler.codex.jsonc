@@ -10,7 +10,7 @@
     "class_name": "CodexContainer",
     "image": "./runtime/container/Dockerfile",
     "image_build_context": ".",
-    "instance_type": "standard-1",
+    "instance_type": "standard-2",
     "max_instances": 6,
     "rollout_active_grace_period": 3120
   }],

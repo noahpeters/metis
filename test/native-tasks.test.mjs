@@ -702,23 +702,28 @@ test('unknown runners do not starve later retirement checks across reconciliatio
   assert.equal(attempt.state,'blocked');
   assert.equal(JSON.parse(attempt.result_json).runnerRetired,true);
 });
-test('stopped repository runs wait for both credential expiries and get one fresh attempt',async t=>{
+for(const deadline of [false,true])test((deadline?'Timed out':'Exited')+' repository runs wait for both credential expiries and get one fresh attempt',async t=>{
   const {executeStandaloneCodex}=await import('../src/standalone-codex.mjs');
   const {leaseRetryBoundary}=await import('../src/native-recovery.mjs');
   const f=fixture(t),id=await f.create();
   await f.action(id,'ready');await reconcileNativeTasks(f.env);
   const first=(await f.get(id)).attempts[0].id, lease=Date.now()+120000;
   const evidence={leaseExpiresAtMs:lease,capabilityExpiresAtMs:lease+15000,artifactsGrant:'none'};
-  const result={containerStopped:true,containerPoll:{exit:'process_exited'},credentialCheckin:'unconfirmed',credentialRecovery:evidence};
-  const receipt={state:'blocked',reason:'container_process_exited',result};
+  const result={containerStopped:true,deadlineImplementationVerified:deadline,containerPoll:deadline?{exit:'deadline',accepted:true}:{exit:'process_exited'},credentialCheckin:'unconfirmed',credentialRecovery:evidence};
+  const receipt={state:'blocked',reason:deadline?'container_result_timeout':'container_process_exited',result};
   const boundary=Math.floor(evidence.capabilityExpiresAtMs/1000)+1;
   assert.equal(leaseRetryBoundary(receipt),boundary);
+  if(deadline)assert.equal(leaseRetryBoundary({...receipt,result:{...result,deadlineImplementationVerified:false}}),null);
   for(const patch of [{containerStopped:false},{credentialRecovery:undefined},{artifactsCredentialRevocation:'pending'},
     {containerPoll:{exit:'deadline'}},{credentialRecovery:{...evidence,capabilityExpiresAtMs:null}}]){
     assert.equal(leaseRetryBoundary({...receipt,result:{...result,...patch}}),null);
   }
   const requests=[];
-  f.env.CODEX_RUNTIME.execute=async task=>{requests.push(task.taskId);return receipt;};
+  f.env.CODEX_RUNTIME.execute=async task=>{
+    requests.push(task.taskId);
+    if(deadline)f.sql.prepare('INSERT INTO repository_records(key,value) VALUES (?,?)').run('execution:'+task.taskId,JSON.stringify({state:'running',slice:0}));
+    return receipt;
+  };
   const task={repositoryBinding:'metis',logicalTaskId:id,executionSlice:0};
   await executeStandaloneCodex(f.env,first,1,task);
   let detail=await f.get(id);
@@ -741,6 +746,23 @@ test('stopped repository runs wait for both credential expiries and get one fres
   assert.equal(detail.attempts[0].retry_at,null);
   assert.equal(detail.history.filter(event=>event.kind==='retry_scheduled').length,1);
   for(const attempt of detail.attempts)assert.equal(attempt.result.credentialCheckin,'unconfirmed');
+});
+
+test('a lost deadline receipt while publishing keeps the credential evidence and requires reconciliation',async t=>{
+  const {executeStandaloneCodex}=await import('../src/standalone-codex.mjs');
+  const f=fixture(t),id=await f.create();await f.action(id,'ready');await reconcileNativeTasks(f.env);
+  const run=(await f.get(id)).attempts[0].id;
+  const credentialRecovery={leaseExpiresAtMs:Date.now()+5000,capabilityExpiresAtMs:Date.now()+7000,artifactsGrant:'none'};
+  f.sql.prepare('INSERT INTO repository_records(key,value) VALUES (?,?)').run('execution:'+run,JSON.stringify({state:'completed',slice:0}));
+  f.env.CODEX_RUNTIME.execute=async()=>({state:'blocked',reason:'container_result_timeout',result:{
+    containerStopped:true,credentialCheckin:'unconfirmed',credentialRecovery,containerPoll:{exit:'deadline',accepted:true},
+  }});
+  await executeStandaloneCodex(f.env,run,1,{repositoryBinding:'metis',logicalTaskId:id,executionSlice:0});
+  const detail=await f.get(id);
+  assert.equal(detail.task.state,'blocked');
+  assert.equal(detail.attempts[0].retry_at,null);
+  assert.equal(detail.attempts[0].result.deadlineImplementationVerified,false);
+  assert.deepEqual(detail.attempts[0].result.credentialRecovery,credentialRecovery);
 });
 
 test('safe transient receipt backs off durably and recovers with a new attempt; original evidence survives',async t=>{
