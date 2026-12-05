@@ -36,6 +36,9 @@ const env = {
       return {status:200,body:JSON.stringify({...dashboardSeries({attempts,events:[{task_id:attemptId,state:'completed',created_at:now-60,sequence:1}],now,days:Number(options.days),repository:options.repository??null}),lifecycle:{published:0,deployed:0}})};
     },
     async nativeTasks(email,method,path){return {status:200,body:JSON.stringify(path.endsWith('/notes')?{notes:[],next:null}:path==='/api/tasks/board'?{cards:[
+      {id:'draft-fixture',number:127,title:'Draft a new request',lane:'draft',state:'draft',repositoryBinding:'metis'},
+      {id:'planning-fixture',number:128,title:'Clarify the acceptance checks',lane:'planning',state:'planning',repositoryBinding:'metis'},
+      {id:'plan-ready-fixture',number:129,title:'Implement the approved brief',lane:'plan_ready',state:'plan_ready',repositoryBinding:'metis'},
       {id:taskId,number:123,title:'Review board layout',lane:'ready',state:'retry_wait',last_credential_wait:{phase:'credential_reauthorization_required',waitMs:30000},retry_at:Math.floor(Date.now()/1000)+60,repositoryBinding:'metis'},
       {id:attemptId,number:124,title:'Verify the runner receipt',lane:'implementing',state:'running',waiting_reason:'receipt_retry',credential_observation:checkoutObservation(),repositoryBinding:'metis-sandbox'},
       {id:'attention-fixture',number:125,title:'Resolve branch feedback',lane:'attention',repositoryBinding:'cabinitron'},
@@ -73,7 +76,10 @@ try {
   await board.getByText(/Waiting for credentials/).waitFor();
   await board.getByText(/Reauthorize affected configured sessions/).waitFor();
   await board.getByText(/Retry eligible after/).waitFor();
-  assert.equal(await board.evaluate(node=>getComputedStyle(node).gridTemplateColumns.split(" ").length),4);
+  assert.deepEqual(await board.getByRole('heading').allTextContents(),['Draft','Ready','Planning','Plan Ready','Implementing','Blocked','Completed']);
+  await board.getByRole('region',{name:'Plan Ready',exact:true}).getByRole('link',{name:/Implement the approved brief/}).waitFor();
+  const layout=await board.evaluate(node=>({columns:getComputedStyle(node).gridTemplateColumns.split(' ').length,overflow:node.scrollWidth-node.clientWidth}));
+  assert.ok(layout.columns>1&&layout.overflow<=1,'Desktop board should wrap its lanes without horizontal overflow');
   assert.equal(failures.length, 0, failures.join("\n"));
   await mkdir(join(root, "output/playwright"), { recursive: true });
   await page.screenshot({ path: screenshot, fullPage: true });
