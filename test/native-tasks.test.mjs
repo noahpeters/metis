@@ -23,6 +23,7 @@ function fixture(t,{beforeSchedulingMigration,beforeDeploymentMigration,beforeRe
   }
   const DB={prepare(query){let args=[];return {bind(...v){args=v;return this;},async first(){return sql.prepare(query).get(...args)??null;},async all(){return {results:sql.prepare(query).all(...args)};},async run(){return {meta:{changes:Number(sql.prepare(query).run(...args).changes)}};},batchResult(){return query.startsWith('SELECT') ? {results:sql.prepare(query).all(...args)} : {meta:{changes:Number(sql.prepare(query).run(...args).changes)}};}};},async batch(statements){sql.exec('BEGIN');try{const out=[];for(const s of statements)out.push(s.batchResult());sql.exec('COMMIT');return out;}catch(e){sql.exec('ROLLBACK');throw e;}}};
   const env={DB,PUBLIC_BASE_URL:'http://localhost',STANDALONE_CODEX_ENABLED:'true',CODEX_RUNTIME:{async repositoryReworkStatus(){return {ok:true};},async execute(task){return {state:'completed',result:{operation:'codex_exec',taskId:task.taskId,billingMode:'included_subscription',exitCode:0,turnCompleted:true,threadId:'real-thread-test',commandCount:2,containerStopped:true}};}},DISPATCH_QUEUE:{sent:[],async send(body){this.sent.push(body);}}};
+  env.PLANNING_QUEUE={sent:[],async send(body){this.sent.push(body);}};
   const request=(method,path='',body,email='tester@from-trees.com')=>nativeTasksForIdentity(email,method,'/api/tasks'+path,body,env);
   async function create(title='Task'){const id=crypto.randomUUID();assert.equal((await request('POST','',{id,title,instructions:'Write and execute code',data:{project:'example'}})).status,201);return id;}
   const get=async id=>(await (await request('GET','/'+id)).json());
@@ -2407,6 +2408,33 @@ for(const recovered of [false,true])test('Cabinitron siblings pin one '+(recover
   }
 });
 
+test('intake finishes on the planning queue while a delivery on the implementation queue is still running',async t=>{
+  const {reconcilePlanning}=await import('../src/native-planning.mjs');
+  const f=fixture(t),implementation=await f.create('Implement cabinet changes'),planning=await f.create('Plan storefront heading');
+  await f.action(implementation,'ready');
+  assert.equal((await f.action(implementation,'start',{attempt_id:crypto.randomUUID()})).status,202);
+  f.env.NATIVE_TASK_PLANNING='required';
+  await f.action(planning,'ready');
+  const entered=Promise.withResolvers(),resume=Promise.withResolvers(),execute=f.env.CODEX_RUNTIME.execute;
+  f.env.CODEX_RUNTIME.execute=async task=>{
+    if(task.verification==='intake_plan_v1'){
+      const receipt=await execute(task);
+      Object.assign(receipt.result,{commandCount:0,credentialCheckin:'confirmed',intake:{decision:'ready',outcome:'Update the storefront heading.',steps:['Change the heading text in the storefront.'],checks:['Verify the heading on the storefront page.'],questions:[]}});
+      return receipt;
+    }
+    entered.resolve();await resume.promise;return execute(task);
+  };
+  const deliver=(queue,body)=>worker.queue({queue,messages:[{body,attempts:1,ack(){},retry(){assert.fail('unexpected retry');}}]},f.env);
+  const implementing=deliver('metis-dispatch',f.env.DISPATCH_QUEUE.sent[0]);
+  try{
+    await entered.promise;
+    await reconcilePlanning(f.env);
+    await deliver('metis-planning',f.env.PLANNING_QUEUE.sent[0]);
+    assert.equal((await f.get(planning)).task.state,'plan_ready');
+    assert.equal((await f.get(implementation)).attempts[0].state,'running');
+  }finally{resume.resolve();await implementing;}
+});
+
 test('intake posts one plan, permits concurrent implementation and planning, and replans clarified work',async t=>{
   const {reconcilePlanning,executePlanning}=await import('../src/native-planning.mjs');
   const f=fixture(t);f.env.NATIVE_TASK_PLANNING='required';f.env.REPOSITORY_EXECUTION={create:async()=>{}};
@@ -2426,7 +2454,12 @@ test('intake posts one plan, permits concurrent implementation and planning, and
   assert.equal(plans().length,1);
   const first=plans()[0],secondTask=first.task_id===a?b:a;
   assert.equal((await f.get(first.task_id)).task.state,'planning');
-  await Promise.all([executePlanning(f.env,first.id),executePlanning(f.env,first.id)]);
+  assert.ok(f.env.PLANNING_QUEUE.sent.some(message=>message.taskId===first.id));
+  assert.equal(f.env.DISPATCH_QUEUE.sent.some(message=>message.type==='native_planning'),false);
+  // An in-flight message on the previous queue may race a redelivery on the new queue.
+  const delivery=()=>({body:{type:'native_planning',taskId:first.id},attempts:1,ack(){},retry(){assert.fail('unnecessary retry');}});
+  await Promise.all(['metis-dispatch','metis-planning'].map(queue=>worker.queue({queue,messages:[delivery()]},f.env)));
+
   const notes=id=>f.sql.prepare("SELECT body FROM native_task_notes WHERE task_id=? AND author_id='intake-planner' ORDER BY sequence").all(id);
   assert.equal(notes(first.task_id).length,1);assert.match(notes(first.task_id)[0].body,/Acceptance checks/);
   await reconcilePlanning(f.env);

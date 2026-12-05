@@ -70,6 +70,20 @@ test("only task attachments provision private R2 storage in production", async (
   assert.equal(config.vars.STANDALONE_DISPATCH_TOKEN, undefined);
 });
 
+test('the dedicated planning queue is provisioned and independently delivers one message at a time',async()=>{
+  const config=JSON.parse(await readFile('wrangler.jsonc','utf8'));
+  const binding=config.queues.producers.find(queue=>queue.binding==='PLANNING_QUEUE');
+  assert.equal(binding.queue,'metis-planning');
+  const consumer=config.queues.consumers.find(queue=>queue.queue===binding.queue);
+  assert.equal(consumer.max_concurrency,1);
+  assert.equal(consumer.max_batch_size,1);
+  assert.equal(consumer.dead_letter_queue,'metis-dead-letter');
+  const terraform=await readFile('infra/production/main.tf','utf8');
+  assert.match(terraform,/resource "cloudflare_queue" "planning" \{[^}]*queue_name\s*=\s*"metis-planning"/);
+  const planner=await readFile('src/native-planning.mjs','utf8');
+  assert.doesNotMatch(planner,/env\.DISPATCH_QUEUE/);
+});
+
 test('cloud Codex runtime is private, separately provisioned and subscription-only', async()=>{
   const runtime=JSON.parse(await readFile('wrangler.codex.jsonc','utf8'));
   const main=JSON.parse(await readFile('wrangler.jsonc','utf8'));

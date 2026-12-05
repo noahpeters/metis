@@ -123,7 +123,7 @@ export async function reconcilePlanning(env){
   const row=await env.DB.prepare(`SELECT p.id FROM native_planning_runs p JOIN standalone_tasks s ON s.id=p.id
     WHERE s.state IN ('queued','running') AND (p.delivery_until IS NULL OR p.delivery_until<=unixepoch()) AND (p.sent_at IS NULL OR p.sent_at<=unixepoch()-180) ORDER BY s.created_at LIMIT 1`).first();
   if(row){
-    await env.DISPATCH_QUEUE.send({type:'native_planning',taskId:row.id});
+    await env.PLANNING_QUEUE.send({type:'native_planning',taskId:row.id});
     await env.DB.prepare('UPDATE native_planning_runs SET sent_at=unixepoch() WHERE id=?').bind(row.id).run();
   }
 }
