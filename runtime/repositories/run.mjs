@@ -12,6 +12,7 @@ import {captureImage,comparisonsFor} from './media.mjs';
 import {requiresUiEvidence,uiEvidenceRequired} from '../../src/repository-adapters/ui-evidence.mjs';
 import {createExecutionAdapter} from './execution-adapter.mjs';
 import {runCodex} from '../container/execute.mjs';
+import {installRepositoryDependencies} from './dependencies.mjs';
 import {repositoryExecutionTimeoutMs,repositorySliceTimeoutMs} from './deadline.mjs';
 import {safeExecutionProgress,publicRepositoryResult} from '../../src/repository-adapters/progress.mjs';
 async function setup(config,workspace){
@@ -123,7 +124,7 @@ async function captureWorkspace({config,adapter,snapshot,changeSet,store,closeCr
     return image;
   }finally{await rm(workspace,{recursive:true,force:true});}
 }
-export async function runRepositoryTask(task,auth,config,{store:providedStore,execute=runCodex,adapter:providedAdapter,artifactsInbox,fetchImpl}={}) {
+export async function runRepositoryTask(task,auth,config,{store:providedStore,execute=runCodex,installDependencies=installRepositoryDependencies,adapter:providedAdapter,artifactsInbox,fetchImpl}={}) {
   let store,adapter,completedExecution,interruptedExecution,retainedRoot;const executionId=task.executionId??task.taskId;
   const slice=task.executionSlice??0;
   const resumable=task.executionSlice!=null&&!task.executionId&&config?.readOnlyDiagnostic!==true;
@@ -194,12 +195,19 @@ export async function runRepositoryTask(task,auth,config,{store:providedStore,ex
         if(requiresUiEvidence(config.source))instructions+='\n\nReview publication requires before/after browser screenshots for changes under app/, public/, ui-assets/, or to CSS, HTML, JSX or TSX files. Verify the affected UI. The runner captures evidence in clean checkouts of the pinned base and final changes using the repository capture recipe. Keep the recipe working on both revisions and leave build output outside the change set.';
         if(config.capture&&!requiresUiEvidence(config.source))instructions+='\n\nReview publication uses the configured before/after browser capture. Verify affected workflows and keep the repository capture recipe working on the pinned base and completed change.';
         if(resumable)instructions+='\n\nThe runner can checkpoint source changes between turns. Break long work into verifiable steps and write changes as you go.';
-        if(config.packageRegistry==='npm')instructions+='\n\nShell commands can access the public npm registry. Use the package manager and lockfile declared by the repository. When pnpm-lock.yaml is present, run pnpm install --frozen-lockfile before checks. After a checkpoint restore, reinstall workspace dependencies from the restored lockfile before running checks that need them.';
-        if(previous)instructions+='\n\nContinue the original task from the restored workspace edits. An earlier turn timed out. Inspect the existing work, finish the implementation and verify it in this turn before reporting completion.';
-        if(checkpointRecovery)instructions+='\n\nThis attempt recovered the original task edits from an earlier attempt onto the current target branch. Inspect the edits, finish any remaining work, and run the full repository verification suite, including its build and browser checks where provided. Reinstall dependencies from the current lockfile before verifying.';
         const configuredTimeout=repositoryExecutionTimeoutMs(config);
+        let turnBudget=resumable?repositorySliceTimeoutMs:configuredTimeout;
+        if(config.packageRegistry==='npm'){
+          const start=Date.now();
+          const install=await installDependencies(workspace,{timeoutMs:Math.min(90_000,Math.floor(turnBudget/3)),setupCommands:config.setupCommands});
+          if(install)turnBudget=Math.max(1000,turnBudget-(Date.now()-start));
+          instructions+='\n\nShell commands can access the public npm registry. Use the repository package manager and lockfile for dependency changes and checks.';
+          if(install)instructions+=' Automatic workspace setup ran '+install.command+(install.ok?' successfully. Dependencies are ready.': ' unsuccessfully. Inspect the manifest and lockfile, run the package manager to diagnose or repair setup, then verify the task.');
+        }
+        if(previous)instructions+='\n\nContinue the original task from the restored workspace edits. An earlier turn timed out. Inspect the existing work, finish the implementation and verify it in this turn before reporting completion.';
+        if(checkpointRecovery)instructions+='\n\nThis attempt recovered the original task edits from an earlier attempt onto the current target branch. Inspect the edits, finish any remaining work, and run the full repository verification suite, including its build and browser checks where provided.';
         let receipt=await execute({...task,taskId:executionId,instructions},auth,{workspacePath:workspace,
-          timeoutMs:resumable?repositorySliceTimeoutMs:configuredTimeout,
+          timeoutMs:turnBudget,
           ...(resumable?{idleTimeoutMs:configuredTimeout}:{}),
           packageRegistry:config.packageRegistry,
           captureCommandOutput:config.captureCommandOutput===true,onProgress:async value=>{const progress=safeExecutionProgress(value);if(progress)await store.save('progress:'+executionId,progress);}});

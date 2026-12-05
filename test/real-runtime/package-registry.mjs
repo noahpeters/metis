@@ -1,5 +1,7 @@
+import assert from 'node:assert/strict';
+import { installRepositoryDependencies } from '../../runtime/repositories/dependencies.mjs';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -27,6 +29,9 @@ const assertVersion=version=>'node -e \'require("node:assert/strict").equal(requ
 
 try{
   mkdirSync(initial);mkdirSync(restored);
+  assert.equal(await installRepositoryDependencies(initial),null);
+  writeFileSync(join(initial,'package.json'),'{invalid');
+  assert.equal((await installRepositoryDependencies(initial)).ok,false);
   writeFileSync(join(initial,'package.json'),JSON.stringify({name:'metis-registry-test',version:'1.0.0',private:true}));
   writeFileSync(join(initial,'assert-proxy.cjs'),`
     const assert=require('node:assert/strict');
@@ -44,6 +49,8 @@ try{
       request.end();
     }
   `);
+  assert.equal((await installRepositoryDependencies(initial)).ok,true);
+  assert.equal(existsSync(join(initial,'package-lock.json')),false);
   run(initial,[
     'npm install --save-exact '+npmOptions+' is-number@6.0.0',
     assertVersion('6.0.0'),
@@ -77,7 +84,8 @@ try{
     }
     check().catch(error=>{ console.error(error); process.exitCode=1; });
   `);
-  run(restored,['npm ci '+npmOptions,assertVersion('7.0.0'),'node check-browser.cjs']);
+  assert.equal((await installRepositoryDependencies(restored)).ok,true);
+  run(restored,[assertVersion('7.0.0'),'node check-browser.cjs']);
   mkdirSync(pnpmInitial);mkdirSync(pnpmRestored);
   writeFileSync(join(pnpmInitial,'package.json'),JSON.stringify({
     name:'metis-pnpm-test',version:'1.0.0',private:true,
@@ -86,6 +94,7 @@ try{
   }));
   run(pnpmInitial,['pnpm install --lockfile-only']);
   for(const file of ['package.json','pnpm-lock.yaml'])copyFileSync(join(pnpmInitial,file),join(pnpmRestored,file));
-  run(pnpmRestored,['pnpm install --frozen-lockfile','pnpm run check']);
+  assert.equal((await installRepositoryDependencies(pnpmRestored)).ok,true);
+  run(pnpmRestored,['pnpm run check']);
   console.log('Pinned CLI installed npm and pnpm packages, denied other hosts, and rebuilt dependencies for checks.');
 }finally{rmSync(root,{recursive:true,force:true});}
