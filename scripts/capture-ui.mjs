@@ -76,14 +76,33 @@ try {
   await board.getByText(/Waiting for credentials/).waitFor();
   await board.getByText(/Reauthorize affected configured sessions/).waitFor();
   await board.getByText(/Retry eligible after/).waitFor();
-  assert.deepEqual(await board.getByRole('heading').allTextContents(),['Draft','Ready','Planning','Plan Ready','Implementing','Blocked','Completed']);
+  const columns=['Draft','Ready','Planning','Plan Ready','Implementing','Blocked','Completed'];
+  const picker=page.getByRole('combobox',{name:'Board column'});
+  for(const width of [1024,1440]){
+    await page.setViewportSize({width,height:900});
+    assert.equal(await picker.count(),0);
+    const headings=board.getByRole('heading');
+    assert.deepEqual(await headings.allTextContents(),columns);
+    const boxes=await board.getByRole('region').evaluateAll(nodes=>nodes.map(node=>{
+      const {top,left,right}=node.getBoundingClientRect();return {top,left,right};
+    }));
+    assert.equal(boxes.length,columns.length);
+    assert.ok(boxes.every((box,i)=>box.top===boxes[0].top&&(!i||box.left>=boxes[i-1].right)),'All seven columns should share a row in workflow order');
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'Only the board may scroll horizontally');
+    if(width===1440)assert.ok(await board.evaluate(node=>node.scrollWidth<=node.clientWidth+1),'All columns should fit on a full desktop');
+  }
   await board.getByRole('region',{name:'Plan Ready',exact:true}).getByRole('link',{name:/Implement the approved brief/}).waitFor();
-  const layout=await board.evaluate(node=>({columns:getComputedStyle(node).gridTemplateColumns.split(' ').length,overflow:node.scrollWidth-node.clientWidth}));
-  assert.ok(layout.columns>1&&layout.overflow<=1,'Desktop board should wrap its lanes without horizontal overflow');
   assert.equal(failures.length, 0, failures.join("\n"));
   await mkdir(join(root, "output/playwright"), { recursive: true });
   await page.screenshot({ path: screenshot, fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
+  assert.equal(await picker.inputValue(),'ready');
+  for(const title of columns){
+    await picker.selectOption({label:title});
+    assert.deepEqual(await board.getByRole('heading').allTextContents(),[title]);
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+  }
+  await picker.selectOption({label:'Ready'});
   await page.screenshot({ path: mobileScreenshot, fullPage: true });
   assert.equal(await board.evaluate(node=>getComputedStyle(node).gridTemplateColumns.split(" ").length),1);
   assert.equal(await page.getByRole("button",{name:"Open workspace navigation"}).isVisible(),true);

@@ -433,8 +433,9 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   await page.getByRole("link",{name:"Operations",exact:true}).click();
 
   await page.getByRole("heading", { name: "Operations", exact: true }).waitFor();
-  assert.deepEqual(await page.getByRole("region",{name:"Task board"}).getByRole("heading").allTextContents(),
-    ["Draft","Ready","Planning","Plan Ready","Implementing","Blocked","Completed"]);
+  const columnPicker=page.getByRole('combobox',{name:'Board column'});
+  assert.deepEqual(await page.getByRole('region',{name:'Task board'}).getByRole('heading').allTextContents(),['Ready']);
+  await columnPicker.selectOption('completed');
   const completed = page.getByRole("region",{name:"Completed",exact:true});
   const card = completed.getByRole("link",{name:/^#[0-9]+ Prepare task context example/});
   await card.waitFor();
@@ -447,6 +448,9 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   assert.equal(new URL(page.url()).pathname,"/");
   await drawer.getByRole("button",{name:/Close #[0-9]+ Prepare task context/}).click();
   await page.getByRole("dialog").waitFor({state:"hidden"});
+  assert.equal(await columnPicker.inputValue(),'completed');
+  await page.setViewportSize({width:1280,height:900});
+  assert.equal(await columnPicker.count(),0);
   await db.prepare(`UPDATE standalone_tasks SET result_json=json_set(result_json,'$.repository.publication.observation',json(?)) WHERE id=?`)
     .bind(JSON.stringify({review:{state:'integrated'},integration:{state:'integrated',revision:'landed'},deployment:{state:'succeeded',revision:'landed'}}),attemptId).run();
   await card.waitFor({state:"hidden",timeout:10000});
