@@ -1,7 +1,7 @@
 import {credentialLabel} from './credential-label.mjs';
 import { useEffect, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { Button, Panel, Select, Status, gap, layout } from '@from-trees/ui';
+import { Button, Select, Status, gap, layout } from '@from-trees/ui';
 import { color, metrics, space } from '@from-trees/ui/tokens.stylex';
 import { taskStateLabel, waitingReasonLabel } from './waiting-label.mjs';
 
@@ -15,16 +15,42 @@ const lanes = [
   ['completed', 'Completed'],
 ];
 
+const desktop = '@media (min-width: 768px)';
+const phone = '@media (max-width: 767px)';
 const styles = stylex.create({
   board: {
-    display: 'grid', alignItems: 'start', gap: space.sm,
-    gridAutoFlow: 'column',
-    gridAutoColumns: { default: 'minmax(156px, 1fr)', '@media (max-width: 767px)': 'minmax(0, 1fr)' },
-    minWidth: 0, maxWidth: '100%', overflowX: 'auto',
+    display: 'grid', gap: space.sm, minWidth: 0, minHeight: 0,
+    flexGrow: { default: 0, [desktop]: 1 },
+    gridTemplateColumns: { default: 'minmax(0, 1fr)', [desktop]: 'repeat(6, minmax(156px, 1fr))' },
+    gridTemplateRows: { default: 'auto', [desktop]: 'minmax(0, 2fr) minmax(0, 1fr)' },
+    overflowX: { default: 'visible', [desktop]: 'auto' },
   },
-  picker: { display: { default: 'none', '@media (max-width: 767px)': 'block' } },
-  otherLane: { display: { default: 'block', '@media (max-width: 767px)': 'none' } },
-  list: { listStyleType: 'none', margin: 0, padding: 0 },
+  picker: { display: { default: 'none', [phone]: 'block' } },
+  lane: {
+    display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: 0, overflow: 'hidden',
+    backgroundColor: color.surface, borderWidth: 1, borderStyle: 'solid', borderColor: color.border, borderRadius: 10,
+  },
+  otherLane: { display: { default: 'flex', [phone]: 'none' } },
+  draft: { gridColumn: { default: 'auto', [desktop]: '1' }, gridRow: { default: 'auto', [desktop]: '1 / 3' } },
+  ready: { gridColumn: { default: 'auto', [desktop]: '2' }, gridRow: { default: 'auto', [desktop]: '1 / 3' } },
+  completed: { gridColumn: { default: 'auto', [desktop]: '6' }, gridRow: { default: 'auto', [desktop]: '1 / 3' } },
+  blocked: {
+    gridColumn: { default: 'auto', [desktop]: '3 / 6' }, gridRow: { default: 'auto', [desktop]: '2' },
+    borderColor: color.danger,
+  },
+  header: {
+    display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: space.sm,
+    padding: space.md, borderBottomWidth: 1, borderBottomStyle: 'solid', borderBottomColor: color.border,
+  },
+  blockedHeader: { color: color.danger, backgroundColor: color.dangerSurface, borderBottomColor: color.danger },
+  title: { margin: 0, fontSize: 15, fontWeight: 650, lineHeight: 1.3 },
+  count: { fontSize: metrics.small, fontWeight: 650, fontVariantNumeric: 'tabular-nums' },
+  body: {
+    minHeight: 0, padding: space.md, overflowY: { default: 'visible', [desktop]: 'auto' },
+    overscrollBehaviorY: { default: 'auto', [desktop]: 'contain' },
+  },
+  list: { display: 'grid', gap: space.sm, listStyleType: 'none', margin: 0, padding: 0 },
+  blockedList: { gridTemplateColumns: { default: 'minmax(0,1fr)', [desktop]: 'repeat(3, minmax(0,1fr))' } },
   card: {
     padding: space.md, borderWidth: 1, borderStyle: 'solid', borderColor: color.border,
     borderRadius: metrics.radius, color: color.ink, textDecoration: 'none', overflowWrap: 'anywhere',
@@ -36,7 +62,8 @@ const styles = stylex.create({
 
 export function TaskBoard({ onOpenTask, refreshKey }) {
   const [selectedLane, setSelectedLane] = useState('ready');
-  const [cards, setCards] = useState(null);
+  const [snapshot, setSnapshot] = useState(null);
+  const cards = snapshot?.cards;
   const [error, setError] = useState('');
   const [refresh, setRefresh] = useState(0);
   useEffect(() => {
@@ -48,8 +75,8 @@ export function TaskBoard({ onOpenTask, refreshKey }) {
       try {
         const response = await fetch('/api/tasks/board', { signal: controller.signal });
         if (!response.ok) throw Error('Could not load the task board.');
-        const { cards } = await response.json();
-        if (!controller.signal.aborted) { setCards(cards); setError(''); }
+        const data = await response.json();
+        if (!controller.signal.aborted) { setSnapshot(data); setError(''); }
       } catch (failure) {
         if (!controller.signal.aborted) setError(failure.message);
       } finally { pending = false; }
@@ -77,9 +104,17 @@ export function TaskBoard({ onOpenTask, refreshKey }) {
     <div aria-label="Task board" role="region" {...stylex.props(styles.board)}>
       {lanes.map(([lane, title]) => {
         const items = cards?.filter(card => card.lane === lane) ?? [];
-        return <div key={lane} {...stylex.props(lane !== selectedLane && styles.otherLane)}>
-          <Panel title={title}>
-            {items.length ? <ul {...stylex.props(styles.list, layout.stack, gap.sm)}>
+        const blocked = lane === 'attention';
+        const count = snapshot?.counts?.[lane] ?? items.length;
+        return <section key={lane} aria-labelledby={'board-heading-' + lane} {...stylex.props(styles.lane,
+          lane === 'draft' && styles.draft, lane === 'ready' && styles.ready, lane === 'completed' && styles.completed,
+          blocked && styles.blocked, lane !== selectedLane && styles.otherLane)}>
+          <header {...stylex.props(styles.header, blocked && styles.blockedHeader)}>
+            <h2 id={'board-heading-' + lane} {...stylex.props(styles.title)}>{title}</h2>
+            {cards && <span aria-label={count + (count === 1 ? ' task' : ' tasks')} {...stylex.props(styles.count)}>{count}</span>}
+          </header>
+          <div {...stylex.props(styles.body)}>
+            {items.length ? <ul {...stylex.props(styles.list, blocked && styles.blockedList)}>
               {items.map(card => <li key={card.id}>
                 <a href={'/tasks/' + card.id} {...stylex.props(layout.stack, gap.xs, styles.card)} onClick={event => {
                   if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
@@ -101,8 +136,8 @@ export function TaskBoard({ onOpenTask, refreshKey }) {
                 {['blocked','failed'].includes(card.state) && <Button onPress={()=>unblock(card)}>Unblock</Button>}
               </li>)}
             </ul> : cards && <span {...stylex.props(styles.binding)}>No tasks</span>}
-          </Panel>
-        </div>;
+          </div>
+        </section>;
       })}
     </div>
   </>;
