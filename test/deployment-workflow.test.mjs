@@ -47,6 +47,29 @@ test("Access discovery uses the provider-v5 account-qualified import ID", () => 
   assert.match(source, /`accounts\/\$\{accountId\}\/\$\{matches\[0\]\.id\}`/);
 });
 
+test('fresh release state imports the existing attachment bucket and accepts only a verified missing bucket for creation',async()=>{
+  const {importAttachmentBucket}=await import('../infra/production/import-attachment-bucket.mjs');
+  const calls=[];
+  let tracked=false;
+  const run=(_command,args)=>{calls.push(args);return {status:args.includes('import')||tracked?0:1};};
+  async function check(status,body){
+    await importAttachmentBucket('account','synthetic',{run,request:async url=>{
+      assert.equal(url,'https://api.cloudflare.com/client/v4/accounts/account/r2/buckets/metis-task-attachments');
+      return Response.json(body,{status});
+    }});
+  }
+  await check(404,{success:false,errors:[{code:10006}]});
+  assert.equal(calls.length,1);
+  await check(200,{success:true,result:{name:'metis-task-attachments'}});
+  assert.deepEqual(calls.at(-1).slice(-3),['-input=false','cloudflare_r2_bucket.task_attachments','account/metis-task-attachments/default']);
+  for(const [status,body] of [[403,{success:false}],[404,{success:false,errors:[]}],[200,{success:true,result:{name:'another-bucket'}}]]){
+    await assert.rejects(check(status,body),/Could not verify/);
+  }
+  tracked=true;
+  await importAttachmentBucket('account','synthetic',{run,request:()=>assert.fail('Already tracked')});
+  assert.equal(calls.filter(args=>args.includes('import')).length,1);
+});
+
 test("administration API uses capability-bound service RPC", () => {
   const controlPlane = readFileSync("wrangler.jsonc", "utf8");
   const entrypoint = readFileSync("src/control-plane-entrypoint.mjs", "utf8");

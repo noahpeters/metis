@@ -66,6 +66,11 @@ resource "cloudflare_zero_trust_access_application" "metis_mcp" {
 }
 
 resource "cloudflare_r2_bucket" "task_attachments" {
-  account_id = var.cloudflare_account_id
-  name       = "metis-task-attachments"
+  account_id   = var.cloudflare_account_id
+  name         = "metis-task-attachments"
+  jurisdiction = "default"
+
+  lifecycle {
+    prevent_destroy = true
+  }
 }
