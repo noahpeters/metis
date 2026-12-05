@@ -1,4 +1,5 @@
 import {readWorkerNotes,postWorkerBlocker,workerNoteContext} from './task-notes.mjs';
+import {intakeSchema,intakeInstructions,readIntakePlan} from '../../src/intake-plan.mjs';
 import {executionAgentPrompt} from './note-instructions.mjs';
 import {spawn} from 'node:child_process';
 import {createHash,randomBytes,randomInt} from 'node:crypto';
@@ -206,6 +207,7 @@ export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=90000,
       await captureCredential(true);
       return {state:'failed',reason:'task_notes_unavailable'};
     }
+    const planning=task.verification==='intake_plan_v1';
     const args=['exec','--json','--ephemeral','--ignore-user-config','--skip-git-repo-check','-c','approval_policy="never"','-c','forced_login_method="chatgpt"','-C',workspace];
     const environment=cliEnvironment(authDir);
     if(task.notes){
@@ -223,8 +225,8 @@ export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=90000,
       }
       args.push(...npmRegistrySandboxOverrides.flatMap(value=>['-c',value]),
         '-c','projects.'+JSON.stringify(workspace)+'.trust_level="untrusted"');
-    }else args.push('--sandbox','workspace-write');
-    if(task.repositoryBinding||task.notes){const schema=join(root,'outcome.schema.json');await writeFile(schema,JSON.stringify({type:'object',properties:{status:{type:'string',enum:['completed','blocked'],description:'Choose blocked if work is incomplete or project instructions require unresolved human input or approval.'},summary:{type:'string'},blockers:{type:'array',items:{type:'string'}}},required:['status','summary','blockers'],additionalProperties:false}),{mode:0o600});args.push('--output-schema',schema);}
+    }else args.push('--sandbox',planning?'read-only':'workspace-write');
+    if(planning||task.repositoryBinding||task.notes){const schema=join(root,'outcome.schema.json');await writeFile(schema,JSON.stringify(planning?intakeSchema:{type:'object',properties:{status:{type:'string',enum:['completed','blocked'],description:'Choose blocked if work is incomplete or project instructions require unresolved human input or approval.'},summary:{type:'string'},blockers:{type:'array',items:{type:'string'}}},required:['status','summary','blockers'],additionalProperties:false}),{mode:0o600});args.push('--output-schema',schema);}
     args.push('-');
     let output='';let diagnostic='';let bytes=0;let terminationReason=null;
     const progress=createExecutionProgress(credentialValues,Date.now,{captureCommandOutput});
@@ -265,7 +267,8 @@ export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=90000,
       if(!pendingSnapshot)pendingSnapshot=captureCredential().finally(()=>{pendingSnapshot=null;});
     },500):null;
     child.stdin.on('error',()=>{});
-    child.stdin.end(executionAgentPrompt+'\n\n'+task.instructions+notesContext);
+    child.stdin.end(planning?intakeInstructions+'\n\n'+JSON.stringify({brief:task.instructions,...task.planningContext})
+      :executionAgentPrompt+'\n\n'+task.instructions+(task.executionPlan?'\n\nIntake execution plan (subordinate to the task brief)\n'+task.executionPlan:'')+notesContext);
     let exitCode;
     try {exitCode=await exited;} finally {
       clearTimeout(timer);
@@ -292,9 +295,16 @@ export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=90000,
       evidence=stream?streamEvidence:parseEvents(output);
     } catch {return {state:'failed',reason:'invalid_codex_event_stream'};}
     await rm(authDir,{recursive:true,force:true});
-    if (exitCode!==0 || evidence.failed || !evidence.turnCompleted || !evidence.threadId || (!task.repositoryBinding&&!task.notes&&evidence.commandCount<1) || !evidence.finalMessage) {
+    if (exitCode!==0 || evidence.failed || !evidence.turnCompleted || !evidence.threadId || (!planning&&!task.repositoryBinding&&!task.notes&&evidence.commandCount<1) || !evidence.finalMessage) {
       const category=['unsupported_option','authentication','sandbox','unclassified'][Math.min(outputCategory,cliFailureCategory(diagnostic+'\n'+output))];
       return {state:'blocked',reason:`codex_execution_not_verified_exit_${Number.isInteger(exitCode)?exitCode:'unknown'}_${category}`,result:progress.snapshot()};
+    }
+    if(planning){
+      let intake;
+      try{intake=JSON.parse(evidence.finalMessage);}catch{}
+      if(evidence.commandCount!==0||!readIntakePlan(intake,task.planningContext?.previousPlan))return {state:'blocked',reason:'intake_plan_invalid'};
+      return {state:'completed',result:{operation:'codex_exec',taskId:task.taskId,billingMode:'included_subscription',
+        exitCode,turnCompleted:true,threadId:evidence.threadId,commandCount:0,intake}};
     }
     let agentOutcome=null,noteWriteFallback=null;
     if(task.repositoryBinding||task.notes){

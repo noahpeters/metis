@@ -55,7 +55,7 @@ export async function executeStandaloneCodex(env,id,attempts=1,repositoryTask=nu
       if(!slice.meta.changes)return true;
     }
     const notes=native?await provisionTaskNotes(env,id):undefined;
-    let receipt=await env.CODEX_RUNTIME.execute({taskId:id,instructions:row.instructions,verification:row.verification,...(repositoryTask??{}),...(notes?{notes}:{})});
+    let receipt=await env.CODEX_RUNTIME.execute({taskId:id,instructions:row.instructions,verification:row.verification,...(native?.execution_plan&&{executionPlan:native.execution_plan}),...(repositoryTask??{}),...(notes?{notes}:{})});
     if(native&&repositoryTask?.executionSlice!=null) {
       const current=await env.DB.prepare('SELECT rpc_execution_slice FROM native_task_attempts WHERE id=?').bind(id).first();
       if(current?.rpc_execution_slice>repositoryTask.executionSlice)return true;
@@ -79,8 +79,8 @@ export async function executeStandaloneCodex(env,id,attempts=1,repositoryTask=nu
     // Includes a cached legacy receipt if a delivery straddled deployment.
     const state=repositoryTask&&receipt.reason==='execution_timeout'&&receipt.result?.containerStopped===true?'failed':receipt.state;
     let result=receipt.result;
-    if (receipt.state==='completed' && (result?.operation!=='codex_exec' || result.taskId!==id || result.billingMode!=='included_subscription' || result.exitCode!==0 || result.turnCompleted!==true || typeof result.threadId!=='string' || !result.threadId || !Number.isInteger(result.commandCount) || result.commandCount<1)) throw new Error('Cloud runtime did not supply command execution evidence');
-    if (receipt.state==='completed' && row.verification && (result.verification?.kind!==row.verification || result.verification.passed!==true)) throw new Error('Cloud runtime independent verification missing');
+    if (receipt.state==='completed' && (result?.operation!=='codex_exec' || result.taskId!==id || result.billingMode!=='included_subscription' || result.exitCode!==0 || result.turnCompleted!==true || typeof result.threadId!=='string' || !result.threadId || !Number.isInteger(result.commandCount) || result.commandCount<(row.verification==='intake_plan_v1'?0:1))) throw new Error('Cloud runtime did not supply command execution evidence');
+    if (receipt.state==='completed' && row.verification && row.verification!=='intake_plan_v1' && (result.verification?.kind!==row.verification || result.verification.passed!==true)) throw new Error('Cloud runtime independent verification missing');
     if (receipt.state==='completed' && result.containerStopped!==true) throw new Error('Cloud runtime shutdown was not confirmed');
     if(native&&receipt.state!=='completed') {
       const automatic=transientReceipt(receipt)||Boolean(repositoryTask?.executionSlice!=null&&leaseRetryBoundary(receipt));

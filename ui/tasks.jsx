@@ -6,10 +6,10 @@ import { dateTime, InventoryTable, styles, Workspace } from './workspace.jsx';
 import { TaskDialog, ReworkDialog, ForceRunDialog, ArchivalDialog, UnblockWithInstructionsDialog } from './task-dialogs.jsx';
 import { AttemptPanel } from './task-attempt.jsx';
 import { TaskBoard } from './task-board.jsx';
-import { waitingReasonLabel } from './waiting-label.mjs';
+import { taskStateLabel, waitingReasonLabel } from './waiting-label.mjs';
 
 const stateTone = state => ({ completed: 'success', blocked: 'warning', failed: 'danger' })[state] ?? 'neutral';
-const stateColumn = { id: 'state', label: 'Status', kind: 'status', sortable: true, value: row => ({ label: row.state, tone: stateTone(row.state) }) };
+const stateColumn = { id: 'state', label: 'Status', kind: 'status', sortable: true, value: row => ({ label: taskStateLabel(row.state), tone: stateTone(row.state) }) };
 const attemptColumns = [
   { id: 'attempt', label: 'Attempt', kind: 'text', fillWidth: true, value: row => row.id },
   stateColumn,
@@ -163,7 +163,7 @@ export function Tasks({ page = 'tasks' }) {
         } });
         setDialog(null);
       })} />}
-    {dialog?.kind === 'force-run' && <ForceRunDialog onClose={() => setDialog(null)} onConfirm={() => mutate(async () => {
+    {dialog?.kind === 'force-run' && <ForceRunDialog intakeRequired={dialog.task.intake_required} onClose={() => setDialog(null)} onConfirm={() => mutate(async () => {
       await request('/' + dialog.task.id + '/force-run', {body:{version:dialog.task.version, attempt_id:dialog.attemptId, confirmed:true}});
       setDialog(null);
     })} />}
@@ -185,7 +185,7 @@ function TaskOverview({ detail, busy, archiveAction, onEdit, onRevise, onForceRu
   return <Panel title="Task details">
     <div {...stylex.props(layout.stack, gap.md)}>
       <div {...stylex.props(layout.row, layout.wrap, layout.alignCenter, gap.md)}>
-        <Badge tone={stateTone(task.state)}>{task.state}</Badge>
+        <Badge tone={stateTone(task.state)}>{taskStateLabel(task.state)}</Badge>
         {!!task.archived_at && <Badge>Archived</Badge>}
         <MenuButton label="Task actions" actions={[archiveAction]} />
         <span>Created by {task.created_by} · {dateTime(task.created_at)}</span>
@@ -200,8 +200,8 @@ function TaskOverview({ detail, busy, archiveAction, onEdit, onRevise, onForceRu
           <Button onPress={onRevise} isDisabled={busy}>Unblock with revised instructions</Button>
         </>}
         {!task.archived_at && !latest && task.phase !== 'cancelled' && <Button onPress={() => act('cancel')} isDisabled={busy}>Cancel task</Button>}
-        {!task.archived_at && task.state === 'ready' && <Button onPress={onForceRun} isDisabled={busy}>Force Immediate Run</Button>}
-        {!task.archived_at && task.state === 'ready' && (!latest || canRetry) && <Button variant="primary"
+        {!task.archived_at && (task.state === 'plan_ready' || (!task.intake_required && task.state === 'ready')) && <Button onPress={onForceRun} isDisabled={busy}>Force Immediate Run</Button>}
+        {!task.archived_at && (task.state === 'plan_ready' || (!task.intake_required && task.state === 'ready')) && (!latest || canRetry) && <Button variant="primary"
           onPress={() => act('start', { attempt_id: crypto.randomUUID() })}
           isDisabled={busy || dependencies.some(dep => dep.satisfied === 0)}>
           {latest ? 'Retry cloud execution' : task.data.repositoryBinding ? 'Run and submit change' : 'Start cloud execution'}
@@ -227,6 +227,7 @@ function TaskOverview({ detail, busy, archiveAction, onEdit, onRevise, onForceRu
       </p>}
       {task.manual_unblocked_at && <p>Unblocked by {task.manual_unblocked_by} · {dateTime(task.manual_unblocked_at)}</p>}
       {task.waiting_reason && <p>{waitingReasonLabel(task.waiting_reason, 'Waiting: ')}</p>}
+      {task.tags?.map(tag=><Status key={tag}>{tag}</Status>)}
       {task.blocker && <p role="status">{task.blocker.reason}. {task.blocker.required_intervention}</p>}
       {latest?.retry_at && task.state === 'retry_wait' && <p>Automatic retry after {dateTime(latest.retry_at)}</p>}
       <Section title="Instructions"><pre {...stylex.props(styles.code)}>{task.instructions}</pre></Section>

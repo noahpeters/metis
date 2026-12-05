@@ -37,7 +37,7 @@ const env = {
     },
     async nativeTasks(email,method,path){return {status:200,body:JSON.stringify(path.endsWith('/notes')?{notes:[],next:null}:path==='/api/tasks/board'?{cards:[
       {id:taskId,number:123,title:'Review board layout',lane:'ready',state:'retry_wait',last_credential_wait:{phase:'credential_reauthorization_required',waitMs:30000},retry_at:Math.floor(Date.now()/1000)+60,repositoryBinding:'metis'},
-      {id:attemptId,number:124,title:'Verify the runner receipt',lane:'in_progress',state:'running',waiting_reason:'receipt_retry',credential_observation:checkoutObservation(),repositoryBinding:'metis-sandbox'},
+      {id:attemptId,number:124,title:'Verify the runner receipt',lane:'implementing',state:'running',waiting_reason:'receipt_retry',credential_observation:checkoutObservation(),repositoryBinding:'metis-sandbox'},
       {id:'attention-fixture',number:125,title:'Resolve branch feedback',lane:'attention',repositoryBinding:'cabinitron'},
       {id:'completed-fixture',number:126,title:'Review the submitted update',lane:'completed',repositoryBinding:'metis'},
     ]}:path==='/api/tasks'?{tasks:[taskFixture().task],bindings:[],total:1,order_version:0}:taskFixture())};},
