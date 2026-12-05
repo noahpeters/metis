@@ -1,3 +1,4 @@
+import {observeRetiredGithubReviews} from './retired-github-reviews.mjs';
 import {attachmentRoute,taskAttachments,workerAttachmentIdentity} from './task-attachments.mjs';
 import {executePlanning,reconcilePlanning} from './native-planning.mjs';
 import {authenticateNoteWorker,taskNotes} from './task-notes.mjs';
@@ -68,6 +69,7 @@ export default {
       ['Native runner reconciliation', reconcileNativeRunnerStops],
       ['Standalone runner reconciliation', reconcileStandaloneReleaseSlots],
       ['Recovered review observation', refreshRecoveredReviews],
+      ['Retired GitHub review observation',observeRetiredGithubReviews],
       ['Task intake',reconcilePlanning],
       ['Native scheduler', reconcileNativeTasks],
       ['Native task', flushNativeOutbox],

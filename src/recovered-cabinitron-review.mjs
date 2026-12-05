@@ -102,7 +102,7 @@ export async function attachRecoveredReview(env,task,input,actor){
 }
 
 export async function refreshRecoveredReviews(env){
-  const {results}=await env.DB.prepare(`SELECT id,recovered_review_json FROM native_tasks WHERE recovered_review_json IS NOT NULL
+  const {results}=await env.DB.prepare(`SELECT id,recovered_review_json FROM native_tasks WHERE recovered_review_json IS NOT NULL AND json_extract(recovered_review_json,'$.provider') IS NOT 'github'
     AND json_extract(recovered_review_json,'$.state')!='deployed' AND review_checked_at<=unixepoch()-60 ORDER BY review_checked_at,id LIMIT 5`).all();
   for(const row of results){
     const old=row.recovered_review_json,receipt=JSON.parse(old);
