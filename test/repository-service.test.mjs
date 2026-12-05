@@ -371,7 +371,7 @@ test('only the FTOPS implementation binding receives its local migration baselin
  assert.equal((await prepareRepositoryExecution(f.env,'ftops',{...task,readOnlyDiagnostic:true})).localBaseline,undefined);
 });
 
-for(const [binding,repository] of [['ftops','noahpeters/ftops'],['credential-broker','from-trees/credential-broker'],['metis','noahpeters/metis']])test(binding+' npm registry access is selected by the approved repository and binding, outside task data',async t=>{
+for(const [binding,repository] of [['ftops','noahpeters/ftops'],['credential-broker','from-trees/credential-broker'],['metis','noahpeters/metis'],['h2','noahpeters/H2']])test(binding+' npm registry access is selected by the approved repository and binding, outside task data',async t=>{
  const f=fixture(t),source={adapter:'github',repository,ref:'main'};
  const enrolled={...f.config,source,remote:'https://github.com/'+repository+'.git'};
  const task={...claims,packageRegistry:'npm'};

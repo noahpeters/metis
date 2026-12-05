@@ -106,6 +106,7 @@ export async function prepareRepositoryExecution(env,binding,task){
   const npmRegistry=config.readOnlyDiagnostic!==true&&(
     ftopsBaseline||(binding==='credential-broker'&&!artifacts&&config.source.repository==='from-trees/credential-broker')||
     (binding==='metis'&&!artifacts&&config.source.repository==='noahpeters/metis')||
+    (binding==='h2'&&!artifacts&&config.source.repository.toLowerCase()==='noahpeters/h2')||
     (binding==='cabinitron'&&artifacts&&config.source.repository===cabinitronRepository)
   );
   return {source:config.source,capabilityExpiresAtMs,...(ftopsBaseline?{localBaseline:true}:{}),...(checkpointAttemptId?{checkpointAttemptId}:{}),...(npmRegistry?{packageRegistry:'npm'}:{}),remote:artifacts?config.remote:prefix+'/git',...(artifacts?{artifactsCredential:true}:{authorization:'Bearer '+token}),broker:{origin:prefix+'/commands',token},store:{origin:prefix+'/store',token},reviewOrigin:config.origin,executionTimeoutMs:config.executionTimeoutMs,readOnlyDiagnostic:config.readOnlyDiagnostic===true,setupCommands:config.setupCommands,capture:config.capture,captureCommandOutput:config.captureCommandOutput===true,taskUiOrigin:config.taskUiOrigin};
