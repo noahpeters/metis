@@ -18,7 +18,7 @@ async function installCommand(workspace){
   return ['npm',...(locked?['ci']:['install','--no-package-lock']),'--no-audit','--no-fund'];
 }
 
-export async function installRepositoryDependencies(workspace,{timeoutMs=90_000,setupCommands=[]}={}){
+export async function installRepositoryDependencies(workspace,{timeoutMs=90_000,setupCommands=[],pnpmStore}={}){
   let home;
   try{
     const command=await installCommand(workspace);
@@ -32,6 +32,7 @@ export async function installRepositoryDependencies(workspace,{timeoutMs=90_000,
     const ok=await new Promise((resolve,reject)=>{
       const child=spawn('codex',args,{cwd:workspace,detached:true,stdio:'ignore',env:{
         PATH:process.env.PATH,HOME:home,CODEX_HOME:home,CI:'true',npm_config_cache:join(home,'cache'),
+        ...(pnpmStore?{pnpm_config_store_dir:pnpmStore}:{}),
       }});
       const timer=setTimeout(()=>{if(child.pid)try{process.kill(-child.pid,'SIGKILL');}catch{/* already exited */}},timeoutMs);
       child.once('error',error=>{clearTimeout(timer);reject(error);});

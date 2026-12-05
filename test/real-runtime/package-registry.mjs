@@ -12,14 +12,15 @@ const root=mkdtempSync(join(tmpdir(),'metis-registry-'));
 const [initial,restored,pnpmInitial,pnpmRestored]=['initial','restored','pnpm-initial','pnpm-restored'].map(name=>join(root,name));
 const npmOptions='--no-audit --no-fund --fetch-retries=0 --fetch-timeout=15000';
 
-function run(cwd,commands){
+function run(cwd,commands,pnpmStore){
   const home=mkdtempSync(join(root,'home-'));
   const overrides=[...npmRegistrySandboxOverrides,'projects.'+JSON.stringify(cwd)+'.trust_level="untrusted"'];
   const args=['sandbox','--permission-profile','metis-npm',...overrides.flatMap(value=>['-c',value]),
     '-C',cwd,'--','/bin/sh','-ceu',commands.join('\n')];
   const result=spawnSync('codex',args,{cwd,env:{
     PATH:process.env.PATH,HOME:home,CODEX_HOME:home,npm_config_cache:join(home,'..','cache-'+cwd.split('/').at(-1)),
-    PLAYWRIGHT_BROWSERS_PATH:process.env.PLAYWRIGHT_BROWSERS_PATH
+    PLAYWRIGHT_BROWSERS_PATH:process.env.PLAYWRIGHT_BROWSERS_PATH,
+    ...(pnpmStore?{pnpm_config_store_dir:pnpmStore}:{}),
   },stdio:'inherit',timeout:90000});
   if(result.error)throw result.error;
   if(result.status!==0)throw Error('Pinned CLI registry smoke test failed in '+cwd.split('/').at(-1));
@@ -94,7 +95,8 @@ try{
   }));
   run(pnpmInitial,['pnpm install --lockfile-only']);
   for(const file of ['package.json','pnpm-lock.yaml'])copyFileSync(join(pnpmInitial,file),join(pnpmRestored,file));
-  assert.equal((await installRepositoryDependencies(pnpmRestored)).ok,true);
-  run(pnpmRestored,['pnpm run check']);
+  const pnpmStore=join(root,'pnpm-store');
+  assert.equal((await installRepositoryDependencies(pnpmRestored,{pnpmStore})).ok,true);
+  run(pnpmRestored,['pnpm run check'],pnpmStore);
   console.log('Pinned CLI installed npm and pnpm packages, denied other hosts, and rebuilt dependencies for checks.');
 }finally{rmSync(root,{recursive:true,force:true});}

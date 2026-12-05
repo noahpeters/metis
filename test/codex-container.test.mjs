@@ -265,11 +265,13 @@ test('the trusted npm policy grants only registry proxy access to repository com
    if(configured.length){
      assert.ok(args.some(arg=>arg.startsWith('projects.')&&arg.endsWith('.trust_level="untrusted"')));
      assert.equal(options.env.npm_config_cache,join(options.env.CODEX_HOME,'..','npm-cache'));
+     assert.equal(options.env.pnpm_config_store_dir,'/tmp/test-pnpm-store');
+     assert.ok(args.includes('shell_environment_policy.set.pnpm_config_store_dir="/tmp/test-pnpm-store"'));
    }else assert.equal(options.env.npm_config_cache,undefined);
    assert.ok(args.includes('--ignore-user-config'));
    return fakeSpawn({stream})(bin,args,options);
  };
- const result=await runCodex(task,auth,{packageRegistry:'npm',spawnProcess:capture(args=>{
+ const result=await runCodex(task,auth,{packageRegistry:'npm',pnpmStore:'/tmp/test-pnpm-store',spawnProcess:capture(args=>{
    assert.deepEqual(args,[
      'default_permissions="metis-npm"',
      'features.network_proxy=true',

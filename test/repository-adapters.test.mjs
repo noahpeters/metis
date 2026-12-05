@@ -384,8 +384,10 @@ test('the resumed repository turn receives the npm policy and the edited depende
  const packageJson=JSON.stringify({name:'fixture',version:'1.0.0',dependencies:{'is-number':'7.0.0'}});
  const lockfile=JSON.stringify({name:'fixture',version:'1.0.0',lockfileVersion:3,
    packages:{'':{dependencies:{'is-number':'7.0.0'}},'node_modules/is-number':{version:'7.0.0'}}});
- let setups=0;
- const base={store:f.store,adapter:f.adapter,async installDependencies(workspace){
+ let setups=0,setupStore;
+ const base={store:f.store,adapter:f.adapter,async installDependencies(workspace,{pnpmStore}){
+   assert.ok(pnpmStore);
+   setupStore=pnpmStore;
    if(++setups===1)return null; // No package in the original source.
    assert.equal(await readFile(join(workspace,'package-lock.json'),'utf8'),lockfile);
    await mkdir(join(workspace,'node_modules'));
@@ -403,6 +405,7 @@ test('the resumed repository turn receives the npm policy and the edited depende
  const resumed=await runRepositoryTask({...task,executionSlice:1},'{}',config,{...base,async execute(task,auth,options){
    assert.equal(options.packageRegistry,'npm');
    assert.match(task.instructions,/workspace setup ran npm ci successfully/);
+   assert.equal(options.pnpmStore,setupStore);
    assert.equal(await readFile(join(options.workspacePath,'package.json'),'utf8'),packageJson);
    assert.equal(await readFile(join(options.workspacePath,'package-lock.json'),'utf8'),lockfile);
    return {state:'completed',result:{taskId:task.taskId,threadId:'dependency-continuation',commandCount:1}};
