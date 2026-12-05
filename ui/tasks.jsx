@@ -203,7 +203,7 @@ function TaskOverview({ detail, busy, archiveAction, onEdit, onRevise, onForceRu
         {!task.archived_at && task.state === 'ready' && <Button onPress={onForceRun} isDisabled={busy}>Force Immediate Run</Button>}
         {!task.archived_at && task.state === 'ready' && (!latest || canRetry) && <Button variant="primary"
           onPress={() => act('start', { attempt_id: crypto.randomUUID() })}
-          isDisabled={busy || dependencies.some(dep => dep.satisfied === 0 || dep.state !== 'completed')}>
+          isDisabled={busy || dependencies.some(dep => dep.satisfied === 0)}>
           {latest ? 'Retry cloud execution' : task.data.repositoryBinding ? 'Run and submit change' : 'Start cloud execution'}
         </Button>}
       </div>
@@ -241,14 +241,14 @@ function Dependencies({ detail, tasks, busy, act }) {
   for (const dependency of dependencies) if (!candidates.has(dependency.id)) candidates.set(dependency.id, dependency);
   return <Panel title="Dependencies">
     {dependencies.length
-      ? <ul>{dependencies.map(dep => <li key={dep.id}><a href={'/tasks/' + dep.id} {...stylex.props(styles.link)}>#{dep.number} {dep.title} · {dep.state}{dep.archived_at ? ' · Archived' + ((dep.satisfied === 0 || dep.state !== 'completed') ? ' (unsatisfied prerequisite; restore separately)' : '') : ''}</a></li>)}</ul>
+      ? <ul>{dependencies.map(dep => <li key={dep.id}><a href={'/tasks/' + dep.id} {...stylex.props(styles.link)}>#{dep.number} {dep.title} · {dep.state}{dep.archived_at ? ' · Archived' + (dep.satisfied === 0 ? ' (unsatisfied prerequisite; restore separately)' : '') : ''}</a>{dep.parent_review_id && <> · <a href={'https://cabinitron.com/reviews?diff=' + dep.parent_review_id} {...stylex.props(styles.link)}>Parent diff</a></>}</li>)}</ul>
       : <p {...stylex.props(styles.text)}>No dependencies.</p>}
     {!task.archived_at && task.phase === 'draft' && <form {...stylex.props(layout.stack, gap.md)} onSubmit={event => {
       event.preventDefault();
       const selection = new FormData(event.currentTarget).getAll('dependencies');
       void act('dependencies', { dependencies: selection });
     }}>
-      <Select label="Dependencies (select tasks that must complete first)" name="dependencies" multiple
+      <Select label="Task dependencies" name="dependencies" multiple
         size={Math.min(6, Math.max(2, candidates.size))} defaultValue={dependencies.map(dep => dep.id)}>
         {[...candidates.values()].map(candidate => <option key={candidate.id} value={candidate.id}>#{candidate.number} {candidate.title} · {candidate.state}</option>)}
       </Select>

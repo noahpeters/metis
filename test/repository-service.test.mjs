@@ -5,7 +5,7 @@ import {repositoryAdministration} from '../src/repository-admin.mjs';
 import {repositoryCatalog,validateRepositoryRegistration,discoverRepositoryTrackingOptions,repositoryRegistrationEnv,repositoryServiceFetch,issueRepositoryCapability,verifyRepositoryCapability,prepareRepositoryExecution,providerAuthorization,providerObservationAuthorization,repositoryCapabilities} from '../src/repository-service.mjs';
 import {repositoryStore} from '../src/repository-store.mjs';import {HttpRepositoryStore} from '../runtime/repositories/store.mjs';
 const claims={source:{adapter:'github',repository:'example/project',ref:'main'},binding:'example',taskId:'1'.repeat(36),logicalTaskId:'2'.repeat(36),executionId:'1'.repeat(36)};
-function fixture(t){const sql=new DatabaseSync(':memory:');t.after(()=>sql.close());for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0025_repository_object_grants.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_notes.sql','0034_task_archival.sql','0035_task_priority.sql','0036_queued_rework.sql','0038_deployment_archival.sql','0039_runtime_release_guard.sql','0040_recovered_native_reviews.sql'])sql.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
+function fixture(t){const sql=new DatabaseSync(':memory:');t.after(()=>sql.close());for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0025_repository_object_grants.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_notes.sql','0034_task_archival.sql','0035_task_priority.sql','0036_queued_rework.sql','0038_deployment_archival.sql','0039_runtime_release_guard.sql','0040_recovered_native_reviews.sql','0041_native_child_diff_parents.sql'])sql.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
  const DB={prepare(query){let values=[];return {bind(...args){values=args;return this;},async first(){return sql.prepare(query).get(...values)??null;},async run(){return {meta:{changes:Number(sql.prepare(query).run(...values).changes)}};},async all(){return {results:sql.prepare(query).all(...values)};}};},async batch(items){return Promise.all(items.map(s=>s.run()));}};
  const config={source:{adapter:'github',repository:'example/project',ref:'main'},remote:'https://github.com/example/project.git',token:'publisher-secret',readToken:'reader-secret',session:'operator-cookie',authorization:'provider-write-auth',store:{origin:'https://control.example/store',token:'private-store-secret'},capture:{output:'capture.png'},artifactsMedia:{apiToken:'media-secret'}};
  const env={DB,PUBLIC_BASE_URL:'http://localhost',REPOSITORY_CAPABILITY_KEY:'x'.repeat(32),REPOSITORY_PUBLIC_ORIGIN:'https://broker.example',REPOSITORY_PROVIDERS_JSON:JSON.stringify({example:config})};
@@ -207,6 +207,25 @@ test('Cabinitron enrollment admits machine publication and only the isolated pub
  assert.deepEqual(await (await call(token,root)).json(),[revision]);
  assert.equal((await call(token,root,'POST',{...revision,title:'Fixture',approvedBy:'forged',parentId:'untrusted'})).status,201);
  assert.deepEqual(calls.filter(([method])=>method==='POST'),[['POST','/reviews']]);
+ const parentReview={id:'1'.repeat(32),head:revision.base};
+ let current={...parentReview,status:'open'},submitted;
+ f.env.CABINITRON_REVIEWS={async fetch(req){
+   if(req.method==='POST'){submitted=await req.json();return Response.json({...revision,parentId:submitted.parentId},{status:201});}
+   assert.equal(new URL(req.url).pathname,'/reviews/'+parentReview.id);
+   return Response.json({revision:current});
+ }};
+ const childAssignment={...assignment,repositoryAuthority:{...authority,parentReview}};
+ const childConfig=await prepareRepositoryExecution(f.env,'cabinitron',childAssignment);
+ assert.deepEqual(childConfig.parentReview,parentReview);
+ const childToken=await issueRepositoryCapability(f.env,{...childAssignment,purpose:cabinitronReviewPurpose,reviewBranch:branch});
+ assert.equal((await call(childToken,root,'POST',{...revision,parentId:reviewId})).status,403);
+ assert.equal((await call(childToken,root,'POST',{...revision,parentId:parentReview.id,base:revision.head})).status,403);
+ assert.equal(submitted,undefined);
+ assert.equal((await call(childToken,root,'POST',{...revision,parentId:parentReview.id})).status,201);
+ assert.equal(submitted.parentId,parentReview.id);
+ current={...current,status:'closed'};
+ await assert.rejects(prepareRepositoryExecution(f.env,'cabinitron',childAssignment),/cabinitron_parent_changed/);
+ assert.equal((await call(childToken,root,'POST',{...revision,parentId:parentReview.id})).status,403);
 });
 
 test('registration enforces administrators, provider enrollment, concurrent edits, and a pinned task authority',async t=>{

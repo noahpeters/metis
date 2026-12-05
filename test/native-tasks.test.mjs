@@ -15,7 +15,7 @@ import {scheduleBoardObservations} from '../src/native-task-board.mjs';
 import {planNativeRpcRecovery} from '../src/native-recovery.mjs';
 function fixture(t,{beforeSchedulingMigration,beforeDeploymentMigration,beforeReleaseGuardMigration,databasePath,restored=false}={}){
   const sql=new DatabaseSync(databasePath??':memory:');t.after(()=>{if(sql.isOpen)sql.close();});
-  if(!restored)for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_notes.sql','0034_task_archival.sql','0035_task_priority.sql','0036_queued_rework.sql','0038_deployment_archival.sql','0039_runtime_release_guard.sql','0040_recovered_native_reviews.sql']) {
+  if(!restored)for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_notes.sql','0034_task_archival.sql','0035_task_priority.sql','0036_queued_rework.sql','0038_deployment_archival.sql','0039_runtime_release_guard.sql','0040_recovered_native_reviews.sql','0041_native_child_diff_parents.sql']) {
     if(file==='0031_native_scheduling.sql')beforeSchedulingMigration?.(sql);
     if(file==='0038_deployment_archival.sql')beforeDeploymentMigration?.(sql);
     if(file==='0039_runtime_release_guard.sql')beforeReleaseGuardMigration?.(sql);
@@ -2364,4 +2364,35 @@ test('a recovered Cabinitron review preserves the failed runner and releases dep
   assert.equal((await f.get(dependent)).dependencies[0].satisfied,1);
   const {cards}=await (await f.request('GET','/board')).json();
   assert.equal(cards.find(c=>c.id===taskId).lane,'completed');
+});
+
+for(const recovered of [false,true])test('Cabinitron siblings pin one '+(recovered?'operator-recovered':'published')+' parent before deployment',async t=>{
+  const f=fixture(t),parent=await f.create('Parent'),run=crypto.randomUUID();
+  const authority={source:{adapter:'artifacts',repository:'from-trees/cabinitron',ref:'main'},remote:'https://example.test/cabinitron.git'};
+  f.env.CODEX_RUNTIME.repositoryCapabilities=async()=>({configured:true,repositoryAuthority:authority});
+  const setBinding=(id,binding)=>f.sql.prepare('UPDATE native_tasks SET data_json=? WHERE id=?').run(JSON.stringify({repositoryBinding:binding}),id);
+  setBinding(parent,'cabinitron');await f.action(parent,'ready');await f.action(parent,'start',{attempt_id:run});
+  const pin={id:'b'.repeat(32),head:'a'.repeat(40)};
+  const receipt={...authority.source,targetRef:'main',taskId:parent,attemptId:run,review:{id:pin.id,revision:pin.head}};
+  f.sql.prepare('UPDATE standalone_tasks SET state=?,result_json=? WHERE id=?').run(recovered?'blocked':'completed',JSON.stringify({
+    containerStopped:true,...(!recovered&&{repository:{publication:{state:'published',receipt}}})}),run);
+  if(recovered)f.sql.prepare('UPDATE native_tasks SET recovered_review_json=? WHERE id=?').run(JSON.stringify({...pin,state:'in_review',attemptId:run}),parent);
+  const other=await f.create('Another prerequisite'),ambiguous=await f.create('Two native prerequisites');
+  setBinding(other,'cabinitron');setBinding(ambiguous,'cabinitron');
+  await f.action(ambiguous,'dependencies',{dependencies:[parent,other]});
+  await f.action(ambiguous,'ready');
+  assert.equal((await f.get(ambiguous)).dependencies.find(d=>d.id===parent).parent_review_id,null);
+  assert.equal((await f.action(ambiguous,'start',{attempt_id:crypto.randomUUID()})).status,409);
+  for(const [name,binding] of [['Foreign','metis'],['First sibling','cabinitron'],['Second sibling','cabinitron']]){
+    const id=await f.create(name),attempt=crypto.randomUUID();
+    setBinding(id,binding);
+    await f.action(id,'dependencies',{dependencies:[parent]});await f.action(id,'ready');
+    const satisfied=(await f.get(id)).dependencies[0].satisfied;
+    const status=(await f.action(id,'start',{attempt_id:attempt})).status;
+    if(binding==='metis'){assert.equal(satisfied,0);assert.equal(status,409);continue;}
+    assert.equal(satisfied,1);assert.equal(status,202);
+    const stored=f.sql.prepare('SELECT repository_authority_json FROM native_task_attempts WHERE id=?').get(attempt);
+    assert.deepEqual(JSON.parse(stored.repository_authority_json),{...authority,parentReview:pin});
+    f.sql.prepare("UPDATE standalone_tasks SET state='completed',result_json=? WHERE id=?").run('{"containerStopped":true}',attempt);
+  }
 });

@@ -18,10 +18,12 @@ const recoveredDeployed=`(${recoveredState}='deployed' AND json_extract(t.recove
 export const completedTaskSQL = `(COALESCE(${recoveredDeployed},0) OR (s.state='completed' AND NOT EXISTS (SELECT 1 FROM native_rework_requests q WHERE q.task_id=t.id AND q.state='queued') AND
   ((${repositoryBindingSQL} IS NULL AND json_extract(s.result_json,'$.repository') IS NULL)
     OR (${hasReviewSQL} AND ${deployedSQL}))))`;
+export const dependencySatisfiedSQL = `(${completedTaskSQL} OR EXISTS (
+  SELECT 1 FROM native_child_diff_parents p WHERE p.task_id=d.task_id AND p.dependency_id=d.dependency_id))`;
 export const dependenciesCompleteSQL = `NOT EXISTS (SELECT 1 FROM native_task_dependencies d
   WHERE d.task_id=t.id AND NOT EXISTS (SELECT 1 FROM native_tasks t
     JOIN standalone_tasks s ON s.id=${latestAttemptSQL}
-    WHERE t.id=d.dependency_id AND ${completedTaskSQL}))`;
+    WHERE t.id=d.dependency_id AND ${dependencySatisfiedSQL}))`;
 export const pendingReworkSQL="EXISTS (SELECT 1 FROM native_rework_requests q WHERE q.task_id=t.id AND q.state='queued')";
 export const taskStateSQL = `CASE
   WHEN ${recoveredDeployed} THEN 'completed'

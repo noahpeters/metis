@@ -205,14 +205,14 @@ export class GitRepository {
       return head===revision&&(await this.run(['-C',root,'rev-parse',head+'^{tree}'])).toString().trim()===tree;
     });
   }
-  async push(intent,branch,expected){
+  async push(intent,branch,expected,parentHead){
     return this.repository(intent.snapshot.revision,async root=>{
       const tree=await this.changeTree(root,intent);
       const message=intent.review.title+'\n\nMetis-Operation: '+intent.idempotencyKey+'\n';
       const commit=(await this.run(['-C',root,'commit-tree',tree,'-p',intent.snapshot.revision],{input:message,env:{GIT_AUTHOR_NAME:'Metis',GIT_AUTHOR_EMAIL:'metis@example.invalid',GIT_COMMITTER_NAME:'Metis',GIT_COMMITTER_EMAIL:'metis@example.invalid',GIT_AUTHOR_DATE:'2000-01-01T00:00:00Z',GIT_COMMITTER_DATE:'2000-01-01T00:00:00Z'}})).toString().trim();
       const current=await this.branchHead(branch);if(current===commit)return commit;
       check(current===(expected??null),'review_head_moved');
-      const target=await this.head();
+      const target=parentHead??await this.head();
       if(target!==intent.snapshot.revision){
         check(this.source.adapter==='github' && intent.operation==='create' && !expected,'stale_target_base');
         // Keep the verified commit unchanged. Prove compatibility in this

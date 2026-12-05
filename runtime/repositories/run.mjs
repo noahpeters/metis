@@ -142,7 +142,7 @@ export async function runRepositoryTask(task,auth,config,{store:providedStore,ex
       retainedRoot=await mkdtemp(join(tmpdir(),'metis-source-'));
     }
     adapter=providedAdapter??createExecutionAdapter(config,store,{artifactsInbox,retainedRoot,fetchImpl});
-    const identity=sha256(JSON.stringify({executionId,taskId:task.logicalTaskId,instructions:task.instructions,binding:task.repositoryBinding,reworkReason:task.reworkReason??null,...(task.reworkTarget?{reworkTarget:task.reworkTarget}:{})}));
+    const identity=sha256(JSON.stringify({executionId,taskId:task.logicalTaskId,instructions:task.instructions,binding:task.repositoryBinding,...(config.parentReview&&{parentReview:config.parentReview}),reworkReason:task.reworkReason??null,...(task.reworkTarget?{reworkTarget:task.reworkTarget}:{})}));
     const reviewOrigins=[config.source.adapter==='github'?'https://github.com':new URL(config.reviewOrigin??config.origin).origin];
     const execution=await store.lock('execution:'+executionId,async()=>{
       const key='execution:'+executionId,existing=await store.read(key);
