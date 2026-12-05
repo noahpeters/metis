@@ -30,6 +30,11 @@ const env = {
     },
   },
   CONTROL_PLANE: {
+    async taskFiles(_email,request){
+      assert.equal(request.method,'GET');
+      assert.equal(new URL(request.url).pathname,'/api/tasks/'+taskId+'/attachments');
+      return Response.json({files:[{id:'a'.repeat(64),name:'reference.png',size:1024,author:'planner:'+attemptId}]});
+    },
     async dashboard(email,options){
       const now=Date.now()/1000;
       const attempts=[{id:attemptId,task_id:taskId,created_at:now-120,repository:'metis',ordinal:1}];
@@ -111,6 +116,7 @@ try {
   await assertReceiptWaiting(page);
   await page.goto(`http://127.0.0.1:${address.port}/tasks/${taskId}`,{waitUntil:'domcontentloaded'});
   await assertReceiptWaiting(page);
+  await page.getByRole('link',{name:'reference.png',exact:true}).waitFor();
   await page.getByRole('heading',{name:'Credential checkout',exact:true}).waitFor();
   await page.getByText(/Waiting for credentials/).waitFor();
   await page.getByText('No Codex thread observed yet.',{exact:true}).waitFor();
