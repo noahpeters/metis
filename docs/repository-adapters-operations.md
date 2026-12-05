@@ -528,3 +528,10 @@ continue to require the configured before/after capture and media transport.
 ### GitHub target changes during initial publication
 
 For a new GitHub pull request, the publisher can keep the original tested commit if the target advances during execution. It verifies that the pinned base is an ancestor of the new target and computes a clean Git merge in its temporary object store. GitHub receives the original review commit and runs the repository's normal PR checks. The publisher checks the target again before pushing the review branch. If ancestry cannot be proven within the bounded fetch or there is a conflict, publication retains the package for recovery. Updates to existing reviews and native Artifacts publication still require their pinned base.
+
+
+### Attach a Cabinitron review recovered by an operator
+
+Open the original blocked or failed task and expand **Attach recovered Cabinitron review**. Enter the native diff ID and its full reviewed commit. The native review description must link to the original Métis task. Métis compares the provider's base and changed paths with the latest stopped attempt's saved manifest. The operator selects the final reviewed commit, which can include verification edits made during recovery. The action records their identity, the attempt, the review ID and the commit.
+
+Métis polls Cabinitron without checking out a ChatGPT credential. The original execution receipt remains available in Attempt details. A replacement or changed revision needs explicit attachment. Dependencies wait for approval, passing native checks on the pinned head and deployment evidence. For a batch release, Cabinitron must identify the reviewed head on main and confirm the deployed integration commit across its production workers.

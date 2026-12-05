@@ -15,7 +15,7 @@ const choice = (...values) => ({ type: 'string', enum: values });
 const strings = { type: 'array', maxItems: 20, items: text(128) };
 // Empty queue filters mean all tasks, matching the native API and browser.
 const queueSearch = { type: 'string', maxLength: 200 };
-const queueStatus = choice('', 'draft', 'ready', 'queued', 'running', 'retry_wait','queued_rework', 'completed', 'blocked', 'failed', 'cancelled');
+const queueStatus = choice('', 'draft', 'ready', 'queued', 'running', 'retry_wait','queued_rework','in_review', 'completed', 'blocked', 'failed', 'cancelled');
 const binding = { type: 'string', pattern: bindingPattern.source };
 const task = { task_id: uuid };
 const edit = { ...task, version: integer(1) };
@@ -46,7 +46,7 @@ const taskRead = (ctx, id) => nativeTasksForIdentity(ctx.email, 'GET', id ? task
 
 function summarizeTask(row) {
   return {
-    id: row.id, number: row.number, title: row.title, phase: row.phase, state: row.state, version: row.version, archived: row.archived, archived_at: row.archived_at, archived_by: row.archived_by, priority_rank: row.priority_rank, previous_id: row.previous_id, next_id: row.next_id,
+    id: row.id, number: row.number, title: row.title, phase: row.phase, state: row.state, version: row.version, archived: row.archived, archived_at: row.archived_at, archived_by: row.archived_by, priority_rank: row.priority_rank, recovered_review: row.recovered_review??null, previous_id: row.previous_id, next_id: row.next_id,
     waitingReason: row.waiting_reason, blocker: row.blocker, retryAt: row.scheduling_retry_at,
     repositoryBinding: row.data.repositoryBinding ?? null, url: taskUrl(row.id),
   };

@@ -15,7 +15,7 @@ import {scheduleBoardObservations} from '../src/native-task-board.mjs';
 import {planNativeRpcRecovery} from '../src/native-recovery.mjs';
 function fixture(t,{beforeSchedulingMigration,beforeDeploymentMigration,beforeReleaseGuardMigration,databasePath,restored=false}={}){
   const sql=new DatabaseSync(databasePath??':memory:');t.after(()=>{if(sql.isOpen)sql.close();});
-  if(!restored)for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_notes.sql','0034_task_archival.sql','0035_task_priority.sql','0036_queued_rework.sql','0038_deployment_archival.sql','0039_runtime_release_guard.sql']) {
+  if(!restored)for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_notes.sql','0034_task_archival.sql','0035_task_priority.sql','0036_queued_rework.sql','0038_deployment_archival.sql','0039_runtime_release_guard.sql','0040_recovered_native_reviews.sql']) {
     if(file==='0031_native_scheduling.sql')beforeSchedulingMigration?.(sql);
     if(file==='0038_deployment_archival.sql')beforeDeploymentMigration?.(sql);
     if(file==='0039_runtime_release_guard.sql')beforeReleaseGuardMigration?.(sql);
@@ -2311,4 +2311,57 @@ test('only a completed prior release can hand its unexpired hold to another GitH
   await runtimeReleaseGuard('drain','124-1',query,{previousJobFinished:prior=>prior==='123-1'});
   await runtimeReleaseGuard('release','123-1',query);
   assert.equal(query('SELECT owner FROM runtime_release_hold')[0].owner,'124-1');
+});
+
+test('a recovered Cabinitron review preserves the failed runner and releases dependencies only on exact deployment',async t=>{
+  const f=fixture(t),taskId=await f.create('Recover the plugin catalog'),dependent=await f.create('Follow-up');
+  await f.action(dependent,'dependencies',{dependencies:[taskId]});
+  const attemptId=crypto.randomUUID(),base='a'.repeat(40),head='b'.repeat(40),id='c'.repeat(32),batch='d'.repeat(40);
+  const source={adapter:'artifacts',repository:'from-trees/cabinitron',ref:'main'};
+  f.sql.prepare("UPDATE native_tasks SET phase='ready',data_json=? WHERE id=?").run(JSON.stringify({repositoryBinding:'cabinitron'}),taskId);
+  f.sql.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor,result_json) VALUES(?,'Work','blocked','codex',?)").run(attemptId,JSON.stringify({containerStopped:true,credentialCheckin:'unconfirmed'}));
+  f.sql.prepare('INSERT INTO native_task_attempts(id,task_id,requested_by) VALUES(?,?,?)').run(attemptId,taskId,'tester@from-trees.com');
+  f.sql.prepare('INSERT INTO repository_records(key,value) VALUES(?,?)').run('execution:'+attemptId,JSON.stringify({
+    snapshot:{revision:base,source},previousCheckpoint:{baseRevision:base,source,changes:[{path:'server/mcp.ts'}]}
+  }));
+  const {inspectRecoveredReview,refreshRecoveredReviews}=await import('../src/recovered-cabinitron-review.mjs');
+  const review={id,head,base,branch:'codex/manual',files:['unrelated'],status:'open',description:'https://metis.from-trees.com/tasks/'+taskId};
+  const proof={revision:review},state={main:batch,observedHeads:[head],included:{[batch]:[head]},release:{status:'deployed',version:'v2'},
+    workers:[{versions:[{id:'live',head:batch,percentage:100}]}],checkedAt:new Date().toISOString()};
+  const service={async fetch(request){
+    assert.equal(request.method,'GET');
+    const path=new URL(request.url).pathname;
+    assert.ok(['/reviews/'+id,'/reviews/state'].includes(path));
+    return Response.json(path.endsWith('/state')?state:proof);
+  }};
+  f.env.CODEX_RUNTIME.inspectRecoveredReview=input=>inspectRecoveredReview(service,input);
+  const body={attempt_id:attemptId,review_id:id,review_head:head};
+  assert.equal((await f.action(taskId,'attach-review',body)).status,409);
+  review.files=['server/mcp.ts'];
+  assert.equal((await f.action(taskId,'attach-review',{...body,review_head:'f'.repeat(40)})).status,409);
+  assert.equal((await f.action(taskId,'attach-review',body)).status,200);
+  assert.equal((await f.action(taskId,'attach-review',body)).status,200);
+  assert.equal((await f.get(taskId)).task.state,'in_review');
+  assert.equal((await f.get(dependent)).dependencies[0].satisfied,0);
+  assert.equal((await f.action(taskId,'unblock',{})).status,409);
+  proof.passed=true;proof.check={status:'complete',output:{status:'passed',base,commit:head,ref:'refs/heads/'+review.branch}};
+  review.status='landed';review.approvedBy='reviewer';
+  async function poll(){
+    f.sql.prepare('UPDATE native_tasks SET review_checked_at=0 WHERE id=?').run(taskId);
+    await refreshRecoveredReviews(f.env);
+  }
+  state.included[batch]=[];await poll();
+  assert.equal((await f.get(dependent)).dependencies[0].satisfied,0);
+  state.included[batch]=[head];state.workers[0].versions[0].percentage=50;await poll();
+  assert.equal((await f.get(dependent)).dependencies[0].satisfied,0);
+  state.workers[0].versions[0].percentage=100;await poll();
+  const detail=await f.get(taskId);
+  assert.equal(detail.task.state,'completed');
+  assert.equal(detail.task.recovered_review.deployedRevision,batch);
+  assert.equal(detail.attempts[0].state,'blocked');
+  assert.equal(detail.attempts[0].result.credentialCheckin,'unconfirmed');
+  assert.equal(detail.history.filter(e=>e.kind==='recovered_review_attached').length,1);
+  assert.equal((await f.get(dependent)).dependencies[0].satisfied,1);
+  const {cards}=await (await f.request('GET','/board')).json();
+  assert.equal(cards.find(c=>c.id===taskId).lane,'completed');
 });

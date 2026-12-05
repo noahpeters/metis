@@ -1,3 +1,4 @@
+import {attachRecoveredReview} from './recovered-cabinitron-review.mjs';
 import {pendingReworkSQL,reworkReplay,enqueueRework,dispatchRework} from './native-rework.mjs';
 import {observeCredentials} from './credential-observation.mjs';
 import {priorityFilter,matchingQueueSQL,movePriority} from './native-task-priority.mjs';
@@ -36,8 +37,8 @@ const bindingPattern = /^[a-z][a-z0-9_-]{0,63}$/;
 const taskLimit = 200;
 
 function taskView(row) {
-  const {data_json,mutation_token,effective_state,blocker_evidence_json,...task}=row;
-  return {...task,archived:task.archived_at!==null,data:JSON.parse(data_json),state:effective_state,blocker:task.scheduling_blocker_json?JSON.parse(task.scheduling_blocker_json):['blocked','failed'].includes(effective_state)?{reason:task.error,attempt_id:task.attempt_id,evidence:JSON.parse(blocker_evidence_json),required_intervention:'Inspect evidence, resolve the condition, then Unblock. Runner retirement is required before dispatch.'}:null};
+  const {data_json,recovered_review_json,mutation_token,effective_state,blocker_evidence_json,...task}=row;
+  return {...task,recovered_review:recovered_review_json?JSON.parse(recovered_review_json):null,archived:task.archived_at!==null,data:JSON.parse(data_json),state:effective_state,blocker:task.scheduling_blocker_json?JSON.parse(task.scheduling_blocker_json):['blocked','failed'].includes(effective_state)?{reason:task.error,attempt_id:task.attempt_id,evidence:JSON.parse(blocker_evidence_json),required_intervention:'Inspect evidence, resolve the condition, then Unblock. Runner retirement is required before dispatch.'}:null};
 }
 function attemptView(row) {
   const {result_json,progress_json,progress_updated_at,evidence_record_json,repository_authority_json,execution_record_json,checkpoint_json,recovery_candidate_json,recovery_evidence_json,...attempt}=row;
@@ -141,6 +142,8 @@ export async function nativeTasksForIdentity(email,method,path,body,env,reposito
     return replay?.actor===email&&replay.kind===kind?json({id}):fail('Task changed, archival state differs, or background work is active. Refresh; wait for execution/publication and confirmed runner retirement before archiving.',409);
   }
   if(task.archived_at!==null&&action!=='observe')return fail('Task is archived; restore it before changing or executing it. Restoring Ready tasks permits automatic dispatch.',409);
+  if(action==='attach-review')return attachRecoveredReview(env,task,body,email);
+  if(task.recovered_review_json&&['unblock','start','force-run','rework'].includes(action))return fail('This task is tracking a recovered review.',409);
   if(action==='unblock') {
     // Legacy callers may omit version; the snapshot is still checked atomically.
     const version=body.version??task.version;
@@ -276,7 +279,7 @@ export async function nativeTasksForIdentity(email,method,path,body,env,reposito
     )<unixepoch()*1000`;
     const state=force?'running':'queued';
     const result=await env.DB.batch([
-      env.DB.prepare(`INSERT OR IGNORE INTO standalone_tasks(id,instructions,state,executor) SELECT ?,${prior?.rework_reason?'?':'instructions'},'${state}','codex' FROM native_tasks t WHERE t.id=? AND t.version=? AND t.phase='ready' AND t.archived_at IS NULL AND (? IS NULL OR (SELECT version FROM native_task_order WHERE id=1)=?) AND t.scheduling_blocker_json IS NULL AND NOT ${pendingReworkSQL} AND NOT EXISTS (SELECT 1 FROM native_rework_requests WHERE id=?) AND (NOT EXISTS (SELECT 1 FROM native_task_attempts WHERE task_id=t.id) OR EXISTS (SELECT 1 FROM standalone_tasks prior WHERE prior.id=${latestSQL} AND prior.state IN ('blocked','failed') AND prior.error IS NOT 'Cloud runtime: credential_return_unconfirmed' AND ${credentialsExpired} AND ${eligiblePrior})) AND ${capacity} AND ${dependenciesCompleteSQL}`).bind(body.attempt_id,...(prior?.rework_reason?[body.instructions]:[]),id,body.version,body.order_version??null,body.order_version??null,body.attempt_id,force?FORCE_RUNNER_LIMIT:codexCapacity(env)),
+      env.DB.prepare(`INSERT OR IGNORE INTO standalone_tasks(id,instructions,state,executor) SELECT ?,${prior?.rework_reason?'?':'instructions'},'${state}','codex' FROM native_tasks t WHERE t.id=? AND t.version=? AND t.phase='ready' AND t.recovered_review_json IS NULL AND t.archived_at IS NULL AND (? IS NULL OR (SELECT version FROM native_task_order WHERE id=1)=?) AND t.scheduling_blocker_json IS NULL AND NOT ${pendingReworkSQL} AND NOT EXISTS (SELECT 1 FROM native_rework_requests WHERE id=?) AND (NOT EXISTS (SELECT 1 FROM native_task_attempts WHERE task_id=t.id) OR EXISTS (SELECT 1 FROM standalone_tasks prior WHERE prior.id=${latestSQL} AND prior.state IN ('blocked','failed') AND prior.error IS NOT 'Cloud runtime: credential_return_unconfirmed' AND ${credentialsExpired} AND ${eligiblePrior})) AND ${capacity} AND ${dependenciesCompleteSQL}`).bind(body.attempt_id,...(prior?.rework_reason?[body.instructions]:[]),id,body.version,body.order_version??null,body.order_version??null,body.attempt_id,force?FORCE_RUNNER_LIMIT:codexCapacity(env)),
       env.DB.prepare('INSERT OR IGNORE INTO native_task_attempts(id,task_id,requested_by,rework_reason,rework_target_json,repository_authority_json,force_immediate) SELECT id,?,?,?,?,?,? FROM standalone_tasks WHERE id=? AND changes()=1').bind(id,email,prior?.rework_reason??null,prior?.rework_target_json??null,repositoryAuthority?JSON.stringify(repositoryAuthority):null,Number(force),body.attempt_id),
       env.DB.prepare(`UPDATE native_task_attempts SET retry_count=COALESCE((SELECT retry_count+1 FROM native_task_attempts WHERE id=?),0),recovery_started_at=(SELECT recovery_started_at FROM native_task_attempts WHERE id=?) WHERE id=?`).bind((prior?.retry_at&&task.manual_unblocked_attempt_id!==prior.id?prior.id:null),(prior?.retry_at&&task.manual_unblocked_attempt_id!==prior.id?prior.id:null),body.attempt_id),
       // Consume the old retry intent only after admission and lineage copy.
@@ -418,7 +421,7 @@ async function wakeRecoveredSignInWait(env) {
   // admission transaction still enforces ordering, dependencies and capacity.
   const candidates=`FROM native_tasks t JOIN native_task_attempts a ON a.id=${latestSQL}
     JOIN standalone_tasks s ON s.id=a.id
-    WHERE t.phase='ready' AND t.archived_at IS NULL AND t.scheduling_blocker_json IS NULL
+    WHERE t.phase='ready' AND t.recovered_review_json IS NULL AND t.archived_at IS NULL AND t.scheduling_blocker_json IS NULL
       AND a.retry_at>unixepoch() AND s.state='blocked' AND s.error='Cloud runtime: credential_reauthorization_required'
       AND json_extract(s.result_json,'$.credentialWait.outcome')='credential_reauthorization_required'
       AND json_extract(s.result_json,'$.containerStopped')=1 AND ${dependenciesCompleteSQL}`;

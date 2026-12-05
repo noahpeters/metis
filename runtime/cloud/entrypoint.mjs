@@ -89,6 +89,7 @@ export default class CodexRuntime extends WorkerEntrypoint {
     if(typeof id!=='string'||!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id))return false;
     return this.env.CODEX_CONTAINER.getByName(id).reconcileStoppedRunner(id,reason);
   }
+  inspectRecoveredReview(input){return this.env.REPOSITORY_SERVICE.inspectRecoveredReview(input);}
   observeRecordedGithubReview(binding,input){return this.env.REPOSITORY_SERVICE.observeRecordedGithubReview(binding,input);}
   repositoryReworkStatus(binding,input){return this.env.REPOSITORY_SERVICE.reworkStatus(binding,input);}
   async repositoryCapabilities(binding) {

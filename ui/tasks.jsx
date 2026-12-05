@@ -1,7 +1,7 @@
 import {TaskPriorityQueue} from './task-priority.jsx';
 import { useEffect, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { Badge, Button, MenuButton, Panel, Section, Select, SidePanel, Status, WorkspaceHeader, gap, layout } from '@from-trees/ui';
+import { Badge, Button, TextInput, MenuButton, Panel, Section, Select, SidePanel, Status, WorkspaceHeader, gap, layout } from '@from-trees/ui';
 import { dateTime, InventoryTable, styles, Workspace } from './workspace.jsx';
 import { TaskDialog, ReworkDialog, ForceRunDialog, ArchivalDialog, UnblockWithInstructionsDialog } from './task-dialogs.jsx';
 import { AttemptPanel } from './task-attempt.jsx';
@@ -177,6 +177,8 @@ export function Tasks({ page = 'tasks' }) {
 }
 
 function TaskOverview({ detail, busy, archiveAction, onEdit, onRevise, onForceRun, act }) {
+  const [reviewId,setReviewId]=useState(''),[head,setHead]=useState('');
+  useEffect(()=>{setReviewId('');setHead('');},[detail.task.id]);
   const { task, attempts, dependencies } = detail;
   const latest = attempts[0];
   const canRetry = ['blocked', 'failed'].includes(latest?.state) && latest?.result?.containerStopped === true;
@@ -205,6 +207,21 @@ function TaskOverview({ detail, busy, archiveAction, onEdit, onRevise, onForceRu
           {latest ? 'Retry cloud execution' : task.data.repositoryBinding ? 'Run and submit change' : 'Start cloud execution'}
         </Button>}
       </div>
+      {task.recovered_review && <Section title="Recovered review">
+        <a href={task.recovered_review.url}>Open Cabinitron review</a>
+        <p>Attached by {task.recovered_review.actor} · {task.recovered_review.state.replaceAll('_',' ')} · {task.recovered_review.head}</p>
+        {task.recovered_review.deployedRevision && <p>Deployed commit {task.recovered_review.deployedRevision}</p>}
+      </Section>}
+      {!task.archived_at && task.data.repositoryBinding==='cabinitron' &&
+        (['blocked','failed'].includes(task.state)||task.state==='in_review') &&
+        ['blocked','failed'].includes(latest?.state) && (latest?.result?.containerStopped||latest?.result?.runnerRetired) &&
+        <Section title="Attach recovered Cabinitron review" collapsible>
+          <p>Use the native review that links to this task and contains its saved changes. Métis checks the revision and tracks deployment.</p>
+          <TextInput label="Native review ID" value={reviewId} onChange={e=>setReviewId(e.target.value.trim())} maxLength={32}/>
+          <TextInput label="Reviewed commit" value={head} onChange={e=>setHead(e.target.value.trim())} maxLength={40}/>
+          <Button isDisabled={busy||!/^[a-f0-9]{32}$/.test(reviewId)||!/^[a-f0-9]{40}$/.test(head)}
+            onPress={()=>act('attach-review',{attempt_id:latest.id,review_id:reviewId,review_head:head})}>Verify and attach review</Button>
+        </Section>}
       {latest?.result?.runnerRetired === true && !canRetry && <p {...stylex.props(styles.text)}>
         The runner stopped and its execution slot is free. The attempt outcome is still unknown. Review the attempt before running this work again.
       </p>}
