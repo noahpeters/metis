@@ -1,3 +1,4 @@
+import {githubSourceLinks} from './planning-source-links.mjs';
 import {latestAttemptSQL,pendingReworkSQL} from './native-task-board.mjs';
 import {executeStandaloneCodex} from './standalone-codex.mjs';
 import {readIntakePlan} from './intake-plan.mjs';
@@ -41,7 +42,10 @@ async function settle(env,row){
   const {id,task_id:taskId}=row;
   const result=JSON.parse(row.result_json??'null'),reason=row.error?.replace(/^Cloud runtime: /,'');
   const approved=row.state==='completed'&&result?.taskId===id&&result.containerStopped===true&&result.credentialCheckin==='confirmed';
-  const decision=approved?readIntakePlan(result.intake,JSON.parse(row.context_json).previousPlan):null;
+  const snapshot=JSON.parse(row.references_json??'null');
+  const sources=snapshot?.references??[];
+  const prior=sources.length?null:JSON.parse(row.context_json).previousPlan;
+  const decision=approved?readIntakePlan(result.intake,prior):null;
   const now=Math.floor(Date.now()/1000);
   if(!decision&&now-(row.failure_since??now)<recoveryPolicy(env).budget&&transientReceipt({reason,result})){
     await env.DB.prepare(`UPDATE native_tasks SET planning_run_id=NULL,planning_failures=planning_failures+1,planning_failure_since=COALESCE(planning_failure_since,unixepoch()),
@@ -49,20 +53,22 @@ async function settle(env,row){
       .bind(recoveryDelay(env,row.failures),taskId,id).run();
     return;
   }
-  const text=decision?.text??('Planning could not produce a verified execution plan. '+(reason??'Invalid or incomplete planner receipt')+'.');
-  const ready=decision?.decision==='ready';
+  const manifest=sources.map(source=>source.url+' @ '+source.commit+'\n'+source.files.map(file=>'  '+file.path).join('\n')).join('\n');
+  const text=snapshot?.error??decision?.text??('Planning could not produce a verified execution plan. '+(reason??'Invalid or incomplete planner receipt')+'.');
+  const ready=!snapshot?.error&&decision?.decision==='ready';
+  const plan=ready&&manifest?text+'\n\nPinned GitHub sources\n'+manifest:text;
   const blocker=ready?null:JSON.stringify({tag:'blocked: planning',reason:text,required_intervention:'Clarify the brief or resolve the planner failure, then unblock to plan again.'});
   await env.DB.batch([
-    env.DB.prepare(`UPDATE native_tasks SET execution_plan=?,scheduling_blocker_json=?,planning_run_id=NULL,
+    env.DB.prepare(`UPDATE native_tasks SET execution_plan=?,reference_plan_id=?,scheduling_blocker_json=?,planning_run_id=NULL,
       scheduling_wait=NULL,planning_failures=0,planning_failure_since=NULL,planning_retry_at=NULL,version=version+1,updated_at=unixepoch()
-      WHERE id=? AND planning_run_id=? AND phase='ready' AND archived_at IS NULL`).bind(ready?text:null,blocker,taskId,id),
+      WHERE id=? AND planning_run_id=? AND phase='ready' AND archived_at IS NULL`).bind(ready?plan:null,ready&&sources.length?id:null,blocker,taskId,id),
     env.DB.prepare(`INSERT INTO native_task_notes(task_id,author_id,author_type,request_id,body)
-      SELECT ?,'intake-planner','automation',?,? WHERE changes()=1`).bind(taskId,id,decision?.note??text),
+      SELECT ?,'intake-planner','automation',?,? WHERE changes()=1`).bind(taskId,id,(ready&&manifest?plan:decision?.note??text).slice(0,10000)),
   ]);
 }
 
 export async function executePlanning(env,id,attempts=1){
-  const row=await env.DB.prepare(`SELECT p.context_json,t.planning_run_id,t.archived_at,s.state
+  const row=await env.DB.prepare(`SELECT p.context_json,p.references_json,s.instructions,t.planning_run_id,t.archived_at,s.state
     FROM native_planning_runs p JOIN native_tasks t ON t.id=p.task_id JOIN standalone_tasks s ON s.id=p.id WHERE p.id=?`).bind(id).first();
   if(!row)return;
   const deliveryToken=crypto.randomUUID();
@@ -74,14 +80,39 @@ export async function executePlanning(env,id,attempts=1){
   }
   if(row.state==='queued'&&(row.planning_run_id!==id||row.archived_at!==null)){
     await env.DB.prepare("UPDATE standalone_tasks SET state='blocked',error='Planning input changed before dispatch',result_json='{\"containerStopped\":true}' WHERE id=? AND state='queued'").bind(id).run();
-  }else{
-    try{await executeStandaloneCodex(env,id,attempts,{planningContext:JSON.parse(row.context_json)});}
+  }else if(['queued','running'].includes(row.state)){
+    try{
+      const context=JSON.parse(row.context_json);
+      const links=githubSourceLinks([row.instructions,...(context.recentHumanComments??[]),...(context.dependencies??[]).map(d=>d.brief),JSON.stringify(context.data)]);
+      let snapshot=JSON.parse(row.references_json??'null');
+      if(links.length&&!snapshot&&row.state==='queued'){
+        try{snapshot=await env.CODEX_RUNTIME.readPlanningReferences(links);}
+        catch(error){
+          if(attempts<4)throw error;
+          snapshot={error:'GitHub dependency reader unavailable for '+links.join(', ')+'. Retry planning once the service is available.'};
+        }
+        // A redelivery must use the first persisted revision, even if a branch advances.
+        const saved=await env.DB.prepare('UPDATE native_planning_runs SET references_json=? WHERE id=? AND delivery_token=? AND references_json IS NULL')
+          .bind(JSON.stringify(snapshot),id,deliveryToken).run();
+        if(!saved.meta.changes)return;
+      }
+      if(snapshot?.error){
+        await env.DB.prepare("UPDATE standalone_tasks SET state='blocked',error='GitHub dependency unavailable during planning' WHERE id=? AND state='queued'").bind(id).run();
+      }else{
+        if(snapshot?.references?.length){
+          context.githubReferences=snapshot.references;
+          // A previously approved plan could describe an older dependency revision.
+          context.previousPlan=null;
+        }
+        await executeStandaloneCodex(env,id,attempts,{planningContext:context});
+      }
+    }
     finally{await env.DB.prepare('UPDATE native_planning_runs SET delivery_until=NULL,delivery_token=NULL WHERE id=? AND delivery_token=?').bind(id,deliveryToken).run();}
   }
   await finalizePlanning(env);
 }
 async function finalizePlanning(env){
-  const {results}=await env.DB.prepare(`SELECT s.id,s.state,s.error,s.result_json,p.context_json,t.id AS task_id,t.planning_failure_since AS failure_since,t.planning_failures AS failures
+  const {results}=await env.DB.prepare(`SELECT s.id,s.state,s.error,s.result_json,p.context_json,p.references_json,t.id AS task_id,t.planning_failure_since AS failure_since,t.planning_failures AS failures
     FROM native_tasks t JOIN standalone_tasks s ON s.id=t.planning_run_id JOIN native_planning_runs p ON p.id=s.id WHERE s.state IN ('completed','blocked','failed')`).all();
   for(const row of results)await settle(env,row);
 }
