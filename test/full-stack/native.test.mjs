@@ -298,7 +298,17 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   await page.getByRole('row',{name:/Prepare task context/}).waitFor({state:'hidden'});
   await page.getByRole('combobox',{name:'Archive filter',exact:true}).selectOption('all');
   await taskTable.getByRole('row', { name: /Prepare task context/ }).getByRole('button', { name: /actions$/ }).click();
-  await page.getByRole('menuitem', { name: 'Open', exact: true }).click();
+  // A fast operator can reopen the task before its current version arrives.
+  // Hold the detail GET until we have inspected the loading panel.
+  const detailUrl='https://localhost/api/tasks/'+parentId;
+  const fetched=page.waitForRequest(req=>req.method()==='GET'&&req.url()===detailUrl);
+  const releaseDetail=Promise.withResolvers();
+  await page.route(detailUrl,async route=>{await releaseDetail.promise;await route.fallback();},{times:1});
+  try{
+    await page.getByRole('menuitem', { name: 'Open', exact: true }).click();
+    await fetched;
+    assert.equal(await page.getByRole('button',{name:'Task actions',exact:true}).count(),0,'Previous task version must not expose Restore');
+  }finally{releaseDetail.resolve();}
   await page.getByRole('button',{name:'Task actions',exact:true}).click();
   await page.getByRole('menuitem',{name:'Restore',exact:true}).click();
   await page.getByRole('dialog',{name:'Restore task',exact:true}).getByRole('button',{name:'Restore',exact:true}).click();
