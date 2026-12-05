@@ -47,10 +47,18 @@ export async function inspectRecoveredReview(service,{id,head,base,taskId,pathsH
 }
 
 const latest="(SELECT a.id FROM native_task_attempts a WHERE a.task_id=t.id ORDER BY a.created_at DESC,a.rowid DESC LIMIT 1)";
-const eligible=`t.archived_at IS NULL AND t.phase='ready' AND t.scheduling_blocker_json IS NULL
+// An ordinary unblock requests another pass over the same brief. A revised brief
+// or a newer implementation still needs its own evidence.
+const sameBriefRetry=`(t.manual_unblocked_attempt_id=s.id AND EXISTS (
+  SELECT 1 FROM native_task_history h WHERE h.task_id=t.id AND h.attempt_id=s.id AND h.kind='unblocked'
+  AND json_extract(h.evidence_json,'$.instructions_revised')=0)
+  AND NOT EXISTS (SELECT 1 FROM native_task_history h WHERE h.task_id=t.id AND h.attempt_id=s.id
+  AND h.kind='unblocked' AND json_extract(h.evidence_json,'$.instructions_revised') IS NOT 0))`;
+const eligible=`t.archived_at IS NULL AND t.phase='ready'
+  AND (t.scheduling_blocker_json IS NULL OR (${sameBriefRetry} AND json_extract(t.scheduling_blocker_json,'$.tag')='blocked: planning'))
   AND json_extract(t.data_json,'$.repositoryBinding')='cabinitron' AND s.state IN ('blocked','failed')
   AND (json_extract(s.result_json,'$.containerStopped')=1 OR json_extract(s.result_json,'$.runnerRetired')=1)
-  AND t.manual_unblocked_attempt_id IS NOT s.id
+  AND (t.manual_unblocked_attempt_id IS NOT s.id OR ${sameBriefRetry})
   AND NOT EXISTS(SELECT 1 FROM native_task_attempts a WHERE a.id=s.id AND a.retry_at IS NOT NULL)
   AND NOT EXISTS(SELECT 1 FROM native_rework_requests q WHERE q.task_id=t.id AND q.state='queued')`;
 async function checkpoint(db,taskId,attemptId){
@@ -92,7 +100,8 @@ export async function attachRecoveredReview(env,task,input,actor){
   if(!['in_review','awaiting_deployment','deployed'].includes(observation.state))return fail('The native review must match the task link, base, changed paths and submitted revision, with no failed or closed review.',409);
   const receipt={id,head,...expected,...(confirmedExtraPaths.length&&{confirmedExtraPaths}),attemptId,actor,url:origin+'/reviews?diff='+id,...observation};
   const result=await env.DB.batch([
-    env.DB.prepare(`UPDATE OR IGNORE native_tasks SET recovered_review_json=?,review_checked_at=unixepoch(),version=version+1,updated_at=unixepoch()
+    env.DB.prepare(`UPDATE OR IGNORE native_tasks SET recovered_review_json=?,review_checked_at=unixepoch(),
+      planning_run_id=NULL,planning_retry_at=NULL,scheduling_blocker_json=NULL,scheduling_wait=NULL,version=version+1,updated_at=unixepoch()
       WHERE id IN (SELECT t.id FROM native_tasks t JOIN standalone_tasks s ON s.id=${latest}
       WHERE t.id=? AND t.version=? AND s.id=? AND ${eligible})`).bind(JSON.stringify(receipt),task.id,input.version,attemptId),
     env.DB.prepare("INSERT INTO native_task_history(task_id,attempt_id,kind,actor,evidence_json) SELECT ?,?,'recovered_review_attached',?,? WHERE changes()=1")
