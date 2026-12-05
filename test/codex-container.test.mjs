@@ -7,9 +7,9 @@ import {join} from 'node:path';
 import {runCodex,parseEvents,cliEnvironment,validateSubscriptionAuth,createExecutionProgress} from '../runtime/container/execute.mjs';
 const auth=JSON.stringify({auth_mode:'chatgpt',OPENAI_API_KEY:null,tokens:{access_token:'test-access-token',id_token:'test-id-token',refresh_token:'test-refresh-token'}});
 const events=[{type:'thread.started',thread_id:'codex-thread'},{type:'item.completed',item:{type:'command_execution',status:'completed',exit_code:0}},{type:'item.completed',item:{type:'agent_message',text:'Implemented and tested'}},{type:'turn.completed',usage:{input_tokens:1,output_tokens:1}}];
-function fakeSpawn({exit=0,stream=events,stderr='',action=async()=>{}}={}) {
+function fakeSpawn({exit=0,stream=events,stderr='',planning=false,action=async()=>{}}={}) {
   return (bin,args,options)=>{
-    assert.equal(bin,'codex');assert.ok(args.includes('workspace-write')||args.some(arg=>arg.startsWith('default_permissions=')));assert.ok(args.includes('forced_login_method="chatgpt"'));
+    assert.equal(bin,'codex');assert.ok(planning?args.includes('read-only'):args.includes('workspace-write')||args.some(arg=>arg.startsWith('default_permissions=')));assert.ok(args.includes('forced_login_method="chatgpt"'));
     assert.ok(!Object.keys(options.env).some(name=>/API_KEY|DISPATCH_TOKEN|GITHUB|CLOUDFLARE/.test(name)));
     const child=new EventEmitter();child.stdout=new PassThrough();child.stderr=new PassThrough();child.stdin=new PassThrough();
     child.kill=()=>{child.emit('close',-1);return true;};
@@ -284,4 +284,14 @@ test('the trusted npm policy grants only registry proxy access to repository com
  await runCodex({taskId:task.taskId,instructions:task.instructions},auth,{
    packageRegistry:'npm',spawnProcess:capture(args=>assert.deepEqual(args,[]))
  });
+});
+
+test('intake planner accepts a structured no-command decision from a read-only session',async()=>{
+  const plan={decision:'ready',outcome:'Update the contact heading.',steps:['Replace the Contact us heading with Get in touch.'],checks:['Verify the rendered heading reads Get in touch.'],questions:[]};
+  const stream=[events[0],{type:'item.completed',item:{type:'agent_message',text:JSON.stringify(plan)}},events.at(-1)];
+  const task={taskId:'intake',instructions:'Change Contact us to Get in touch',verification:'intake_plan_v1'};
+  const result=await runCodex(task,auth,{spawnProcess:fakeSpawn({stream,planning:true})});
+  assert.equal(result.state,'completed');assert.deepEqual(result.result.intake,plan);assert.equal(result.result.commandCount,0);
+  stream.splice(1,0,events[1]);
+  assert.equal((await runCodex(task,auth,{spawnProcess:fakeSpawn({stream,planning:true})})).reason,'intake_plan_invalid');
 });

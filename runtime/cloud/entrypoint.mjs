@@ -101,7 +101,7 @@ export default class CodexRuntime extends WorkerEntrypoint {
     }catch{return {configured:false};}
   }
   async execute(task) {
-    if (!task || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(task.taskId) || typeof task.instructions!=='string' || !task.instructions.trim() || task.instructions.length>10000 || (task.verification!=null && task.verification!=='numeric_summary_v1')) return {state:'blocked',reason:'invalid_task'};
+    if (!task || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(task.taskId) || typeof task.instructions!=='string' || !task.instructions.trim() || task.instructions.length>10000 || (task.verification!=null && !['numeric_summary_v1','intake_plan_v1'].includes(task.verification))) return {state:'blocked',reason:'invalid_task'};
     if(task.repositoryBinding && (!/^[a-z][a-z0-9_-]{0,63}$/.test(task.repositoryBinding)||typeof task.logicalTaskId!=='string'||typeof task.review?.title!=='string'||typeof task.review?.description!=='string'||task.review.description.length>60000))return {state:'blocked',reason:'invalid_repository_task'};
     if(task.executionSlice!=null&&(!task.repositoryBinding||task.executionId||task.readOnlyDiagnostic||!Number.isSafeInteger(task.executionSlice)||task.executionSlice<0))return {state:'blocked',reason:'invalid_execution_slice'};
     if(task.executionId && !/^[0-9a-f-]{36}$/.test(task.executionId))return {state:'blocked',reason:'invalid_execution_id'};

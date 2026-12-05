@@ -132,7 +132,7 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   await page.getByRole("heading", { name: "Operations", exact: true }).waitFor();
   assert.equal(await page.locator("#workspace [data-theme]").getAttribute("data-theme"),"dark");
   assert.deepEqual(await page.getByRole("region",{name:"Task board"}).getByRole("heading").allTextContents(),
-    ["Ready","Running","Needs Human","Completed"]);
+    ["Draft","Ready","Planning","Plan Ready","Implementing","Blocked","Completed"]);
   assert.equal(await page.getByRole("link", { name: "Operations",exact:true }).getAttribute("aria-current"), "page");
   assert.equal((await unauthorizedUi.fetch("https://localhost/")).status, 401);
   const binding = (await mf.getBindings("ui")).CONTROL_PLANE;
@@ -424,7 +424,7 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
 
   await page.getByRole("heading", { name: "Operations", exact: true }).waitFor();
   assert.deepEqual(await page.getByRole("region",{name:"Task board"}).getByRole("heading").allTextContents(),
-    ["Ready","Running","Needs Human","Completed"]);
+    ["Draft","Ready","Planning","Plan Ready","Implementing","Blocked","Completed"]);
   const completed = page.getByRole("region",{name:"Completed",exact:true});
   const card = completed.getByRole("link",{name:/^#[0-9]+ Prepare task context example/});
   await card.waitFor();
@@ -457,14 +457,14 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   });
   assert.equal(restored.status,200);
   await setPublication(missingEvidence);
-  const recoveringCard = page.getByRole('region',{name:'Running',exact:true}).getByRole('link',{name:/Prepare task context/});
+  const recoveringCard = page.getByRole('region',{name:'Implementing',exact:true}).getByRole('link',{name:/Prepare task context/});
   await recoveringCard.getByText('Automatic review publication recovery',{exact:true}).waitFor();
   await setPublication({...missingEvidence,state:'blocked',detail:{
     ...missingEvidence.detail,
     whyAutomationStopped:'The repository has no usable trusted capture command.',
     requiredAction:'Configure the trusted review capture command, then request evidence recovery.',
   }});
-  const attentionCard = page.getByRole('region',{name:'Needs Human',exact:true}).getByRole('link',{name:/Prepare task context/});
+  const attentionCard = page.getByRole('region',{name:'Blocked',exact:true}).getByRole('link',{name:/Prepare task context/});
   await attentionCard.getByText(/Configure the trusted review capture command/).waitFor();
   await page.goto(`https://localhost/tasks/${parentId}/attempts/${attemptId}`);
   await page.getByText('The repository has no usable trusted capture command.',{exact:true}).waitFor();
@@ -578,6 +578,16 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   await db.prepare("DELETE FROM runtime_release_hold WHERE owner='100-1'").run();
   await claim();
   assert.equal((await db.prepare('SELECT slice FROM runtime_active_slices WHERE attempt_id=?').bind(heldAttempt).first()).slice,0);
+
+  const planReadyTask=crypto.randomUUID();
+  await db.prepare("INSERT INTO native_tasks(id,title,instructions,data_json,phase,created_by,execution_plan) VALUES (?,'Change the contact heading','Update contact heading','{}','ready',?,'Update and verify the rendered heading')").bind(planReadyTask,email).run();
+  await page.goto('https://localhost/');
+  await page.getByRole('region',{name:'Plan Ready',exact:true}).getByRole('link',{name:/Change the contact heading/}).waitFor();
+  await page.getByRole('region',{name:'Implementing',exact:true}).waitFor();
+  const planningFailure=JSON.stringify({tag:'blocked: planning',reason:'Which contact heading should change?'});
+  await db.prepare("UPDATE native_tasks SET execution_plan=NULL,scheduling_blocker_json=? WHERE id=?").bind(planningFailure,planReadyTask).run();
+  await page.reload();
+  await page.getByRole('region',{name:'Blocked',exact:true}).getByRole('link',{name:/Change the contact heading.*blocked: planning/}).waitFor();
 
   async function expectContinued(run){
     const deadline=Date.now()+10_000;

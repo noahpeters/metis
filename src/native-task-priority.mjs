@@ -1,5 +1,5 @@
 import {latestAttemptSQL,repositoryBindingSQL,taskStateSQL} from './native-task-board.mjs';
-const states=['draft','ready','queued','running','retry_wait','queued_rework','in_review','completed','blocked','failed','cancelled'];
+const states=['draft','ready','queued','running','planning','plan_ready','implementing','retry_wait','queued_rework','in_review','completed','blocked','failed','cancelled'];
 export function priorityFilter(input={}) {
   if(!input||typeof input!=='object'||Array.isArray(input))throw Error('Invalid queue filters');
   const {repositoryBinding=null,query=null,archival='unarchived',search='',status=''}=input;

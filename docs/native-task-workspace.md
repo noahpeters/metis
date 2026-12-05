@@ -23,17 +23,19 @@ Apply the migration before deploying code that reads numbers.
 1. Create a draft with a title, instructions, and a JSON data object.
 2. Edit the draft and select prerequisite tasks. Missing/self/cyclic edges are
    rejected transactionally. Optimistic versions prevent stale changes.
-3. Mark ready. This approves execution and freezes instructions, data and
-   dependencies. Tasks created Ready through MCP have the same authorization.
-   The durable scheduler automatically admits eligible work on its next minute
-   tick; there is no second start confirmation. Manual start remains compatible
-   and uses the same atomic admission checks.
-4. Ready tasks waiting on dependencies, capacity or runner retirement remain
-   Ready. The UI, board and MCP expose the waiting reason. A dependency uses its
-   **latest** attempt: standalone execution must complete; repository work must
-   have a published review, integrated review and integration, and successful
-   required deployment evidence for the exact integration revision. Merely
-   completing Codex, publishing a review or merging is insufficient.
+3. Mark Ready to send the brief to intake. The production scheduler runs one
+   planning worker and one implementation worker. The read-only planner receives
+   the brief, task data, direct dependency titles, recent human comments and prior
+   planning or implementation feedback. It can plan while implementation is busy.
+4. A successful planning pass posts the ordered execution plan and observable
+   acceptance checks in Comments. The task is **Plan Ready** until dependencies,
+   capacity and runner retirement allow implementation. Implementation receives
+   that exact plan. An unclear brief enters **Blocked** with `blocked: planning`
+   and a clarification comment. An implementation blocker has `blocked: implementing`.
+   Unblock always returns the task to **Ready** for a new planning pass. The
+   planner can confirm the previous plan without changing its text, or post a
+   revised plan. Comments retain both decisions. Already-running attempts keep
+   their original assignments during rollout.
 5. Follow queued, running, transient retry waiting (`retry_wait`) and persistent
    Blocked states. Automatic retries preserve earlier attempts and evidence.
    A lost RPC uses the **same** durable attempt/slice identity; a confirmed

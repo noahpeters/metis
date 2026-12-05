@@ -3,12 +3,15 @@ import { useEffect, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { Button, Panel, Status, gap, layout } from '@from-trees/ui';
 import { color, metrics, space } from '@from-trees/ui/tokens.stylex';
-import { waitingReasonLabel } from './waiting-label.mjs';
+import { taskStateLabel, waitingReasonLabel } from './waiting-label.mjs';
 
 const lanes = [
+  ['draft', 'Draft'],
   ['ready', 'Ready'],
-  ['in_progress', 'Running'],
-  ['attention', 'Needs Human'],
+  ['planning', 'Planning'],
+  ['plan_ready', 'Plan Ready'],
+  ['implementing', 'Implementing'],
+  ['attention', 'Blocked'],
   ['completed', 'Completed'],
 ];
 
@@ -16,7 +19,7 @@ const styles = stylex.create({
   board: {
     display: 'grid', alignItems: 'start', gap: space.lg,
     gridTemplateColumns: {
-      default: 'repeat(4, minmax(0, 1fr))',
+      default: 'repeat(auto-fit, minmax(210px, 1fr))',
       '@media (max-width: 1180px)': 'repeat(2, minmax(0, 1fr))',
       '@media (max-width: 620px)': 'minmax(0, 1fr)',
     },
@@ -77,8 +80,9 @@ export function TaskBoard({ onOpenTask, refreshKey }) {
                 onOpenTask(card.id);
               }}>
                 <strong>#{card.number} {card.title}</strong>
+                {card.tags?.map(tag=><span key={tag}>{tag}</span>)}
                 <span {...stylex.props(styles.binding)}>{card.repositoryBinding || 'Standalone'}</span>
-                <span>{card.queued_rework?'Queued rework · '+card.state:card.state}{card.waiting_reason ? ' · '+waitingReasonLabel(card.waiting_reason, 'Waiting: ') : ''}</span>
+                <span>{card.queued_rework?'Queued rework · '+card.state:taskStateLabel(card.state)}{card.waiting_reason ? ' · '+waitingReasonLabel(card.waiting_reason, 'Waiting: ') : ''}</span>
                 {card.credential_observation && <span>{credentialLabel(card.credential_observation)}{card.credential_observation.waitMs != null && ` Credential wait ${Math.round(card.credential_observation.waitMs / 1000)}s; phase recorded ${Math.max(0, Math.round((Date.now() - card.credential_observation.updatedAt) / 1000))}s ago.`}</span>}
                 {!card.credential_observation && card.last_credential_wait && <span>{credentialLabel(card.last_credential_wait)} Last checkout {Math.round(card.last_credential_wait.waitMs / 1000)}s.{card.retry_at && ` Retry eligible after ${new Date(card.retry_at * 1000).toLocaleString()}.`}</span>}
                 {card.publication?.source === 'operator_recovery' && <span>Cabinitron review · {card.publication.state.replaceAll('_',' ')}</span>}

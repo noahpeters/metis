@@ -84,9 +84,9 @@ export function UnblockWithInstructionsDialog({ task, onClose, onSave }) {
   </TaskForm>;
 }
 
-export function ForceRunDialog({ onClose, onConfirm }) {
+export function ForceRunDialog({ onClose, onConfirm, intakeRequired }) {
   return <TaskForm title="Force Immediate Run" submitLabel="Force Immediate Run" onClose={onClose} onSubmit={onConfirm}>
-    {() => <p>Start this task immediately, even if another task is running? Force runs can use up to three runners.</p>}
+    {() => <p>{intakeRequired?'Start this planned task now if the implementation worker is available?':'Start this task immediately, even if another task is running? Force runs can use up to three runners.'}</p>}
   </TaskForm>;
 }
 

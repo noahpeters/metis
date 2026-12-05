@@ -29,15 +29,21 @@ export const taskStateSQL = `CASE
   WHEN ${recoveredDeployed} THEN 'completed'
   WHEN t.recovered_review_json IS NOT NULL THEN 'in_review'
   WHEN t.scheduling_blocker_json IS NOT NULL THEN 'blocked'
+  WHEN t.planning_run_id IS NOT NULL THEN 'planning'
+  WHEN t.execution_plan IS NOT NULL AND (${pendingReworkSQL} OR (t.phase='ready' AND s.id IS NULL)
+    OR (s.id=t.manual_unblocked_attempt_id AND s.state IN ('blocked','failed'))) THEN 'plan_ready'
+  WHEN t.execution_plan IS NOT NULL AND s.state IN ('queued','running') THEN 'implementing'
+  WHEN ${pendingReworkSQL} AND EXISTS(SELECT 1 FROM native_planning_runs pr WHERE pr.task_id=t.id) THEN 'ready'
   WHEN ${pendingReworkSQL} THEN 'queued_rework'
   WHEN s.id=t.manual_unblocked_attempt_id AND s.state IN ('blocked','failed') THEN 'ready'
   WHEN s.state IN ('blocked','failed') AND EXISTS (SELECT 1 FROM native_task_attempts a WHERE a.id=s.id AND a.retry_at IS NOT NULL) THEN 'retry_wait'
+  WHEN t.execution_plan IS NOT NULL AND s.state IN ('blocked','failed') THEN 'blocked'
   ELSE COALESCE(s.state,t.phase)
 END`;
 export const eligibilitySQL = `CASE
   WHEN s.state IN ('queued','running') AND EXISTS (SELECT 1 FROM runtime_release_hold WHERE expires_at>unixepoch())
     AND NOT EXISTS (SELECT 1 FROM runtime_active_slices WHERE attempt_id=s.id) THEN 'runtime_deployment'
-  WHEN (${taskStateSQL}) IN ('ready','queued_rework') THEN CASE WHEN NOT (${dependenciesCompleteSQL}) THEN 'dependencies'
+  WHEN (${taskStateSQL}) IN ('ready','plan_ready','queued_rework') THEN CASE WHEN NOT (${dependenciesCompleteSQL}) THEN 'dependencies'
     WHEN s.id=t.manual_unblocked_attempt_id AND s.state IN ('blocked','failed') AND COALESCE(json_extract(s.result_json,'$.containerStopped'),0)<>1 AND COALESCE(json_extract(s.result_json,'$.runnerRetired'),0)<>1 THEN 'runner_retirement'
     ELSE COALESCE(t.scheduling_wait,'scheduler') END
   WHEN (${taskStateSQL})='retry_wait' THEN 'transient_retry'
@@ -87,17 +93,21 @@ const publicationRecoverySQL = `(${publication('state')}='recovering' OR
   OR (${publication('reason')}='${uiEvidenceRequired}' AND ${publication('detail')} IS NULL AND EXISTS
     (SELECT 1 FROM repository_records r WHERE r.key='execution:'||s.id AND json_extract(r.value,'$.intent.snapshot.source.adapter')='artifacts')))`;
 const laneSQL = `CASE
+  WHEN t.scheduling_blocker_json IS NOT NULL THEN 'attention'
+  WHEN t.phase='draft' AND s.id IS NULL THEN 'draft'
+  WHEN (${taskStateSQL})='plan_ready' THEN 'plan_ready'
+  WHEN t.planning_run_id IS NOT NULL THEN 'planning'
   WHEN ${recoveredDeployed} THEN 'completed'
   WHEN ${recoveredState} IN ('mismatch','checks_failed','closed') THEN 'attention'
-  WHEN t.recovered_review_json IS NOT NULL THEN 'in_progress'
+  WHEN t.recovered_review_json IS NOT NULL THEN 'implementing'
   WHEN (${taskStateSQL}) IN ('ready','retry_wait','queued_rework') THEN 'ready'
+  WHEN s.state='completed' AND ${repositoryBindingSQL} IS NULL AND json_extract(s.result_json,'$.repository') IS NULL THEN 'completed'
   WHEN s.state='completed' AND ${hasReviewSQL} THEN 'completed'
-  WHEN t.scheduling_blocker_json IS NOT NULL THEN 'attention'
-  WHEN s.state IN ('queued','running') THEN 'in_progress'
+  WHEN s.state IN ('queued','running') THEN 'implementing'
   WHEN s.state IN ('blocked','failed') THEN 'attention'
   WHEN EXISTS (SELECT 1 FROM repository_publication_jobs j WHERE j.attempt_id=s.id AND j.state='blocked'
     AND j.id=(SELECT latest.id FROM repository_publication_jobs latest WHERE latest.attempt_id=s.id ORDER BY latest.created_at DESC,latest.rowid DESC LIMIT 1)) THEN 'attention'
-  WHEN s.state='completed' AND ${publicationRecoverySQL} THEN 'in_progress'
+  WHEN s.state='completed' AND ${publicationRecoverySQL} THEN 'implementing'
   WHEN s.state='completed' AND ${publication('state')}='blocked' THEN 'attention'
 
 END`;
@@ -120,7 +130,7 @@ export async function taskBoard(db, limit, env={}) {
     FROM cards WHERE lane IS NOT NULL
   )
   SELECT id,number,title,version,queued_rework,attempt_id,retry_at,credential_wait_json,state,waiting_reason,blocker_json,repositoryBinding,publication_json,lane,lane_total FROM ranked WHERE position<=? ORDER BY lane,position`).bind(limit).all();
-  return { counts:Object.fromEntries(['ready','in_progress','attention','completed'].map(lane=>[lane,results.find(row=>row.lane===lane)?.lane_total??0])), cards: await Promise.all(results.map(async ({blocker_json,publication_json,credential_wait_json,lane_total,...card})=>{
+  return { counts:Object.fromEntries(['draft','ready','planning','plan_ready','implementing','attention','completed'].map(lane=>[lane,results.find(row=>row.lane===lane)?.lane_total??0])), cards: await Promise.all(results.map(async ({blocker_json,publication_json,credential_wait_json,lane_total,...card})=>{
     const publication=publication_json?JSON.parse(publication_json):null;
     if(publication){
       const {legacyEvidence,observation}=publication;
@@ -131,7 +141,9 @@ export async function taskBoard(db, limit, env={}) {
       if(!publication.detail)publication.detail=reviewAttentionDetail(observation,publication.attemptId);
     }
     let lastWait=null;try{lastWait=safeCredentialWait(JSON.parse(credential_wait_json));}catch{}
-    return {...card,last_credential_wait:lastWait,credential_observation:card.state==='running'?await observeCredentials(env,{id:card.attempt_id,state:card.state}):null,blocker:blocker_json?JSON.parse(blocker_json):null,publication};
+    const blocker=blocker_json?JSON.parse(blocker_json):null;
+    const tag=card.lane==='attention'?(blocker?.tag??'blocked: implementing'):null;
+    return {...card,tags:tag?[tag]:[],last_credential_wait:lastWait,credential_observation:['running','implementing'].includes(card.state)?await observeCredentials(env,{id:card.attempt_id,state:card.state}):null,blocker,publication};
   })) };
 }
 
