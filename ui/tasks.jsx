@@ -223,7 +223,8 @@ function TaskOverview({ detail, busy, archiveAction, onEdit, onRevise, onForceRu
         {task.recovered_review.deployedRevision && <p>Deployed commit {task.recovered_review.deployedRevision}</p>}
       </Section>}
       {!task.archived_at && task.data.repositoryBinding==='cabinitron' &&
-        (['blocked','failed'].includes(task.state)||task.state==='in_review') &&
+        (['blocked','failed','in_review'].includes(task.state)||
+          (latest?.id===task.manual_unblocked_attempt_id&&['ready','planning','plan_ready'].includes(task.state))) &&
         ['blocked','failed'].includes(latest?.state) && (latest?.result?.containerStopped||latest?.result?.runnerRetired) &&
         <Section title="Attach recovered Cabinitron review" collapsible>
           <p>Use the native review that links to this task and contains its saved changes. Métis checks the revision and tracks deployment.</p>

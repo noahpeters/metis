@@ -2347,10 +2347,31 @@ for(const extra of [[],['help/article.md','src/shared.ts']])test('a recovered Ca
     assert.equal((await f.action(taskId,'attach-review',{...body,confirmed_extra_paths:[...extra,extra[0]]})).status,400);
     assert.equal((await f.action(taskId,'attach-review',{...body,confirmed_extra_paths:['../other']})).status,400);
   }else review.files=['server/mcp.ts'];
+  let planner;
+  if(extra.length){
+    f.env.NATIVE_TASK_PLANNING='required';
+    assert.equal((await f.action(taskId,'unblock',{})).status,200);
+    planner=await import('../src/native-planning.mjs');
+    await planner.reconcilePlanning(f.env);
+    assert.equal((await f.get(taskId)).task.state,'planning');
+    f.sql.prepare("UPDATE native_task_history SET evidence_json=json_set(evidence_json,'$.instructions_revised',1) WHERE task_id=? AND kind='unblocked'").run(taskId);
+    assert.equal((await f.action(taskId,'attach-review',body)).status,409);
+    f.sql.prepare("UPDATE native_task_history SET evidence_json=json_set(evidence_json,'$.instructions_revised',0) WHERE task_id=? AND kind='unblocked'").run(taskId);
+  }
   assert.equal((await f.action(taskId,'attach-review',{...body,review_head:'f'.repeat(40)})).status,409);
   assert.equal((await f.action(taskId,'attach-review',body)).status,200);
   assert.equal((await f.action(taskId,'attach-review',body)).status,200);
   assert.equal((await f.get(taskId)).task.state,'in_review');
+  if(planner){
+    const run=f.sql.prepare('SELECT id FROM native_planning_runs WHERE task_id=?').get(taskId);
+    await planner.executePlanning(f.env,run.id);
+    await reconcileNativeTasks(f.env);
+    assert.equal((await f.get(taskId)).task.state,'in_review');
+    assert.equal((await f.get(taskId)).attempts.length,1);
+    const board=await (await f.request('GET','/board')).json();
+    assert.equal(board.cards.find(c=>c.id===taskId).lane,'implementing');
+  }
+
   assert.equal((await f.get(dependent)).dependencies[0].satisfied,0);
   assert.equal((await f.action(taskId,'unblock',{})).status,409);
   proof.passed=true;proof.check={status:'complete',output:{status:'passed',base,commit:head,ref:'refs/heads/'+review.branch}};
