@@ -1,3 +1,4 @@
+import {intakeRequestMs} from '../../src/intake-plan.mjs';
 import {startArtifactsDelivery} from './artifacts-delivery.mjs';
 import {recoverableStoppedPoll} from '../../src/stopped-repository-poll.mjs';
 import {repositoryRequestTimeoutMs} from '../repositories/deadline.mjs';
@@ -202,7 +203,8 @@ export async function executeContainerTask(container,task,auth,repositoryConfig,
     if(broker)pollTimer=setInterval(()=>{
       if(!pendingUpdate)pendingUpdate=sendCheckpoint().catch(()=>{}).finally(()=>{pendingUpdate=null;});
     },1000);
-    const timeoutMs=repositoryConfig?repositoryRequestTimeoutMs(repositoryConfig,task.executionSlice!=null):120000;
+    const standaloneTimeoutMs=task.verification==='intake_plan_v1'?intakeRequestMs:120000;
+    const timeoutMs=repositoryConfig?repositoryRequestTimeoutMs(repositoryConfig,task.executionSlice!=null):standaloneTimeoutMs;
     let value;
     if(poll) {
       pollEvidence={};
@@ -242,7 +244,7 @@ export async function executeContainerTask(container,task,auth,repositoryConfig,
   try {
     const cleanup=await stopContainerAndConfirm(container);
     confirmedStop=true;
-    if(receipt.state==='completed'||repositoryConfig||task.notes||task.attachments){receipt.result??={};receipt.result.containerStopped=true;receipt.result.containerStopForced=cleanup.forced;}
+    if(receipt.state==='completed'||repositoryConfig||task.notes||task.attachments||task.verification==='intake_plan_v1'){receipt.result??={};receipt.result.containerStopped=true;receipt.result.containerStopForced=cleanup.forced;}
   } catch(error) {
     if(receipt.state==='completed')receipt={...receipt,state:'blocked',reason:`container_shutdown_${category(error)}`};
   }
