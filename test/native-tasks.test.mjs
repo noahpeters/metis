@@ -2475,6 +2475,28 @@ test('an unusable plan blocks intake, while a transient broker wait frees the pl
   assert.equal((await f.get(second.task_id)).attempts.length,0);
 });
 
+test('an ordinary completed receipt on a planning run gets one fresh planner after verified cleanup',async t=>{
+  const {reconcilePlanning,executePlanning}=await import('../src/native-planning.mjs');
+  const f=fixture(t);f.env.NATIVE_TASK_PLANNING='required';
+  const id=await f.create('Change the heading');await f.action(id,'ready');
+  f.env.CODEX_RUNTIME.execute=async task=>({state:'completed',result:{operation:'codex_exec',taskId:task.taskId,
+    billingMode:'included_subscription',exitCode:0,threadId:'old-runner',turnCompleted:true,commandCount:1,
+    finalMessage:'A regular task receipt',containerStopped:true,credentialCheckin:'confirmed'}});
+  const deliver=async()=>{
+    await reconcilePlanning(f.env);
+    const run=f.sql.prepare('SELECT planning_run_id FROM native_tasks WHERE id=?').get(id).planning_run_id;
+    assert.ok(run);await executePlanning(f.env,run);return run;
+  };
+  const first=await deliver();
+  assert.equal((await f.get(id)).task.state,'ready');
+  assert.equal((await f.get(id)).task.execution_plan,null);
+  f.sql.prepare('UPDATE native_tasks SET planning_retry_at=0 WHERE id=?').run(id);
+  assert.notEqual(await deliver(),first);
+  const task=(await f.get(id)).task;
+  assert.equal(task.state,'blocked');
+  assert.match(task.blocker.reason,/without an intake decision/);
+});
+
 test('planning supplies a pinned dependency to implementation and blocks unavailable contracts at intake',async t=>{
   const {reconcilePlanning,executePlanning}=await import('../src/native-planning.mjs');
   const f=fixture(t);

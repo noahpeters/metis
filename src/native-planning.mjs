@@ -47,14 +47,18 @@ async function settle(env,row){
   const prior=sources.length?null:JSON.parse(row.context_json).previousPlan;
   const decision=approved?readIntakePlan(result.intake,prior):null;
   const now=Math.floor(Date.now()/1000);
-  if(!decision&&now-(row.failure_since??now)<recoveryPolicy(env).budget&&transientReceipt({reason,result})){
+  // A deployment can briefly serve the previous container image. Its ordinary
+  // execution receipt has no intake decision. Retry once after verified cleanup.
+  const legacyReceipt=approved && !Object.hasOwn(result,'intake') && typeof result.finalMessage==='string';
+  const retryLegacy=legacyReceipt && row.failures===0;
+  if(!decision&&now-(row.failure_since??now)<recoveryPolicy(env).budget&&(retryLegacy||transientReceipt({reason,result}))){
     await env.DB.prepare(`UPDATE native_tasks SET planning_run_id=NULL,planning_failures=planning_failures+1,planning_failure_since=COALESCE(planning_failure_since,unixepoch()),
       planning_retry_at=unixepoch()+?,scheduling_wait='service_retry',version=version+1 WHERE id=? AND planning_run_id=?`)
       .bind(recoveryDelay(env,row.failures),taskId,id).run();
     return;
   }
   const manifest=sources.map(source=>source.url+' @ '+source.commit+'\n'+source.files.map(file=>'  '+file.path).join('\n')).join('\n');
-  const text=snapshot?.error??decision?.text??('Planning could not produce a verified execution plan. '+(reason??'Invalid or incomplete planner receipt')+'.');
+  const text=snapshot?.error??decision?.text??('Planning could not produce a verified execution plan. '+(reason??(legacyReceipt?'The runner returned a standard execution receipt without an intake decision':'Invalid or incomplete planner receipt'))+'.');
   const ready=!snapshot?.error&&decision?.decision==='ready';
   const plan=ready&&manifest?text+'\n\nPinned GitHub sources\n'+manifest:text;
   const blocker=ready?null:JSON.stringify({tag:'blocked: planning',reason:text,required_intervention:'Clarify the brief or resolve the planner failure, then unblock to plan again.'});
