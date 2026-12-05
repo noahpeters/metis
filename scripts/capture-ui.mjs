@@ -40,7 +40,7 @@ const env = {
       const attempts=[{id:attemptId,task_id:taskId,created_at:now-120,repository:'metis',ordinal:1}];
       return {status:200,body:JSON.stringify({...dashboardSeries({attempts,events:[{task_id:attemptId,state:'completed',created_at:now-60,sequence:1}],now,days:Number(options.days),repository:options.repository??null}),lifecycle:{published:0,deployed:0}})};
     },
-    async nativeTasks(email,method,path){return {status:200,body:JSON.stringify(path.endsWith('/notes')?{notes:[],next:null}:path==='/api/tasks/board'?{cards:[
+    async nativeTasks(email,method,path){return {status:200,body:JSON.stringify(path.endsWith('/notes')?{notes:[],next:null}:path==='/api/tasks/board'?{counts:{draft:1,ready:31,planning:1,plan_ready:1,implementing:1,attention:1,completed:85},cards:[
       {id:'draft-fixture',number:127,title:'Draft a new request',lane:'draft',state:'draft',repositoryBinding:'metis'},
       {id:'planning-fixture',number:128,title:'Clarify the acceptance checks',lane:'planning',state:'planning',repositoryBinding:'metis'},
       {id:'plan-ready-fixture',number:129,title:'Implement the approved brief',lane:'plan_ready',state:'plan_ready',repositoryBinding:'metis'},
@@ -48,6 +48,8 @@ const env = {
       {id:attemptId,number:124,title:'Verify the runner receipt',lane:'implementing',state:'running',waiting_reason:'receipt_retry',credential_observation:checkoutObservation(),repositoryBinding:'metis-sandbox'},
       {id:'attention-fixture',number:125,title:'Resolve branch feedback',lane:'attention',repositoryBinding:'cabinitron'},
       {id:'completed-fixture',number:126,title:'Review the submitted update',lane:'completed',repositoryBinding:'metis'},
+      ...Array.from({length:30},(_,i)=>({id:'ready-'+i,number:200+i,title:'Verify queued change '+(i+1),lane:'ready',state:'ready',repositoryBinding:'metis'})),
+      ...Array.from({length:30},(_,i)=>({id:'done-'+i,number:300+i,title:'Published change '+(i+1),lane:'completed',state:'completed',repositoryBinding:'metis'})),
     ]}:path==='/api/tasks'?{tasks:[taskFixture().task],bindings:[],total:1,order_version:0}:taskFixture())};},
   },
 };
@@ -88,14 +90,28 @@ try {
     assert.equal(await picker.count(),0);
     const headings=board.getByRole('heading');
     assert.deepEqual(await headings.allTextContents(),columns);
-    const boxes=await board.getByRole('region').evaluateAll(nodes=>nodes.map(node=>{
-      const {top,left,right}=node.getBoundingClientRect();return {top,left,right};
+    const [draft,ready,planning,planReady,implementing,blocked,completed]=await board.getByRole('region').evaluateAll(nodes=>nodes.map(node=>{
+      const {top,left,right,bottom}=node.getBoundingClientRect();return {top,left,right,bottom};
     }));
-    assert.equal(boxes.length,columns.length);
-    assert.ok(boxes.every((box,i)=>box.top===boxes[0].top&&(!i||box.left>=boxes[i-1].right)),'All seven columns should share a row in workflow order');
+    const topRow=[draft,ready,planning,planReady,implementing,completed];
+    assert.ok(topRow.every((box,i)=>box.top===draft.top&&(!i||box.left>=topRow[i-1].right)));
+    assert.equal(blocked.left,planning.left);assert.equal(blocked.right,implementing.right);
+    assert.ok(blocked.top>planReady.bottom);assert.equal(blocked.bottom,completed.bottom);
+    const content=page.getByRole('region',{name:'Workspace content',exact:true});
+    assert.ok(await content.evaluate(el=>el.scrollHeight<=el.clientHeight+1),'Desktop workspace stays within its viewport');
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'Only the board may scroll horizontally');
     if(width===1440)assert.ok(await board.evaluate(node=>node.scrollWidth<=node.clientWidth+1),'All columns should fit on a full desktop');
   }
+  const readyLane=board.getByRole('region',{name:'Ready',exact:true});
+  const completedLane=board.getByRole('region',{name:'Completed',exact:true});
+  await completedLane.getByLabel('85 tasks',{exact:true}).waitFor();
+  const headerTop=(await readyLane.getByRole('heading').boundingBox()).y;
+  const readyBody=readyLane.locator('ul').locator('..');
+  await readyBody.hover();await page.mouse.wheel(0,500);
+  await page.waitForFunction(()=>document.getElementById('board-heading-ready').parentElement.nextElementSibling.scrollTop>0);
+  assert.equal((await readyLane.getByRole('heading').boundingBox()).y,headerTop);
+  assert.equal(await completedLane.locator('ul').locator('..').evaluate(el=>el.scrollTop),0);
+  await readyBody.evaluate(el=>el.scrollTop=0);
   await board.getByRole('region',{name:'Plan Ready',exact:true}).getByRole('link',{name:/Implement the approved brief/}).waitFor();
   assert.equal(failures.length, 0, failures.join("\n"));
   await mkdir(join(root, "output/playwright"), { recursive: true });
