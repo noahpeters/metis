@@ -67,7 +67,7 @@ Tasks without that field retain the standalone execution behavior.
 - **Ready** shows approved tasks awaiting eligibility and transient retry waits. Cards show the waiting reason.
 - **Running** shows queued and running attempts, including recoverable publication work.
 - **Needs Human** shows blocked or failed attempts and publication prerequisites requiring intervention.
-- **Completed** shows implementations with a successfully published PR or diff review. Review requests, failed checks, human merge, and pending, failed, unknown or unconfigured deployment keep the task here. Review problems and their required actions remain available in task details. Métis never merges reviews automatically.
+- **Completed** shows implementations with a successfully published PR or diff review. Open reviews remain visible until the provider confirms integration. Landed GitHub and Cabinitron changes leave the board and its counts, including recovered reviews. The task record continues to track deployment. Review problems and their required actions remain available in task details. Métis never merges reviews automatically.
 
 Cards and task rows open the same task drawer. Métis continues refreshing review,
 checks, integration and deployment through configured repository tracking, at most
@@ -75,7 +75,7 @@ once per review every ten minutes. A new receipt positively confirming successfu
 required deployment of the exact nonempty integration revision automatically
 archives the task. Merge alone cannot archive it. For GitHub repositories, configure
 required deployment workflows and grant the installed GitHub App Actions read
-access. Unknown or missing deployment evidence keeps the task in Completed.
+access. Unknown or missing deployment evidence keeps the landed task available in Tasks for release follow-up.
 
 Automatic archival retains task, attempt, review, deployment and audit history,
 records the confirming publication evidence, and removes the task from active
