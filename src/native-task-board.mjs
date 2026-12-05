@@ -6,9 +6,10 @@ export const repositoryBindingSQL = "NULLIF(CASE WHEN json_type(t.data_json,'$.r
 const hasReviewSQL = `json_extract(s.result_json,'$.repository.publication.state')='published'
   AND json_extract(s.result_json,'$.repository.publication.receipt.review.id') IS NOT NULL`;
 const observation = field => `json_extract(s.result_json,'$.repository.publication.observation.${field}')`;
-export const deployedSQL = `(${observation('review.state')}='integrated'
+const integratedSQL = `(${observation('review.state')}='integrated'
   AND ${observation('integration.state')}='integrated'
-  AND length(${observation('integration.revision')})>0
+  AND length(${observation('integration.revision')})>0)`;
+export const deployedSQL = `(${integratedSQL}
   AND ${observation('deployment.state')}='succeeded'
   AND ${observation('deployment.revision')}=${observation('integration.revision')})`;
 
@@ -97,11 +98,12 @@ const laneSQL = `CASE
   WHEN t.phase='draft' AND s.id IS NULL THEN 'draft'
   WHEN (${taskStateSQL})='plan_ready' THEN 'plan_ready'
   WHEN t.planning_run_id IS NOT NULL THEN 'planning'
-  WHEN ${recoveredDeployed} THEN 'completed'
+  WHEN ${recoveredState} IN ('deployed','awaiting_deployment') THEN NULL
   WHEN ${recoveredState} IN ('mismatch','checks_failed','closed') THEN 'attention'
   WHEN t.recovered_review_json IS NOT NULL THEN 'implementing'
   WHEN (${taskStateSQL}) IN ('ready','retry_wait','queued_rework') THEN 'ready'
   WHEN s.state='completed' AND ${repositoryBindingSQL} IS NULL AND json_extract(s.result_json,'$.repository') IS NULL THEN 'completed'
+  WHEN s.state='completed' AND ${hasReviewSQL} AND ${integratedSQL} THEN NULL
   WHEN s.state='completed' AND ${hasReviewSQL} THEN 'completed'
   WHEN s.state IN ('queued','running') THEN 'implementing'
   WHEN s.state IN ('blocked','failed') THEN 'attention'

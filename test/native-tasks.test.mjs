@@ -478,7 +478,7 @@ test('the scheduled Worker drains native outboxes and discards old GitHub queue 
 });
 
 
-test('Operations tracks only active tasks and published reviews until exact deployment is observed',async t=>{
+test('Operations hides landed reviews while continuing to observe their deployment',async t=>{
   const f=fixture(t);
   const ready=await f.create('Ready');
   await f.action(ready,'ready');
@@ -506,9 +506,8 @@ test('Operations tracks only active tasks and published reviews until exact depl
   const read=async()=>(await (await f.request('GET','/board')).json()).cards;
   assert.equal((await f.request('GET','/board',null,'outsider@example.com')).status,403);
   assert.deepEqual(Object.fromEntries((await read()).map(row=>[row.title,row.lane])),{
-    'Draft':'draft','Already deployed':'completed','Blocked':'attention','Publication blocked':'attention','Awaiting deployment':'completed','Queued':'implementing','Ready':'ready',
+    'Draft':'draft','Blocked':'attention','Publication blocked':'attention','Queued':'implementing','Ready':'ready',
   });
-  assert.deepEqual((await read()).find(row=>row.title==='Awaiting deployment').repositoryBinding,'example');
   await worker.scheduled(null,f.env);
   await worker.scheduled(null,f.env);
   const jobs=f.sql.prepare("SELECT id,attempt_id,mode FROM repository_publication_jobs").all();
@@ -1715,11 +1714,11 @@ test('a merged review with a failed exact deployment identifies the release owne
   f.sql.prepare("UPDATE standalone_tasks SET state='completed',result_json=? WHERE id=?")
     .run(JSON.stringify({containerStopped:true,repository:{publication}}),run);
   const board=await (await f.request('GET','/board')).json();
-  const card=board.cards.find(card=>card.id===id);
-  assert.equal(card.lane,'completed');
-  assert.equal(card.publication.state,'published');
-  assert.equal(card.publication.detail.evidence.integration.revision,'merge-commit');
-  assert.match(card.publication.detail.requiredAction,/release owner/);
+  assert.equal(board.cards.some(card=>card.id===id),false);
+  const saved=(await f.get(id)).attempts[0].result.repository.publication;
+  assert.equal(saved.state,'published');
+  assert.equal(saved.detail.evidence.integration.revision,'merge-commit');
+  assert.match(saved.detail.requiredAction,/release owner/);
 });
 
 test('a durable completed package recovers an interrupted publication response after verified runner cleanup',async t=>{
@@ -2012,7 +2011,7 @@ test('notes survive database reopen and independent concurrent writers preserve 
   assert.equal(rows.filter(n=>n.request_id==='shared-request').length,1);
 });
 
-test('published implementation stays Completed through human review and merge until exact deployment archives once',async t=>{
+test('published implementation leaves the board on integration and archives once on exact deployment',async t=>{
   const f=fixture(t),before=await f.create('Before'),id=await f.create('Implementation'),after=await f.create('After');
   const run=crypto.randomUUID();await f.action(id,'ready');await f.action(id,'start',{attempt_id:run});
   const receipt={review:{id:'review-1',revision:'submitted',url:'https://review.example/1'}};
@@ -2042,7 +2041,10 @@ test('published implementation stays Completed through human review and merge un
   await active();
   for(const deployment of [undefined,{state:'unknown'},{state:'pending',revision:'merge-sha'},{state:'failed',revision:'merge-sha'},{state:'succeeded',revision:'another-sha'}]){
     await observe({review:{state:'integrated'},integration:{state:'integrated',revision:'merge-sha'},deployment});
-    await active(); // A human merge cannot satisfy deployment.
+    assert.equal((await f.get(id)).task.archived,false);
+    const board=await (await f.request('GET','/board')).json();
+    assert.equal(board.cards.some(card=>card.id===id),false);
+    assert.equal(board.counts.completed,0);
   }
   const prior=await f.get(id),orderBefore=(await (await f.request('GET')).json()).order_version;
   const confirmed={review:{state:'integrated'},checks:{state:'succeeded'},integration:{state:'integrated',revision:'merge-sha'},deployment:{state:'succeeded',revision:'merge-sha'}};
@@ -2381,6 +2383,7 @@ for(const extra of [[],['help/article.md','src/shared.ts']])test('a recovered Ca
     await refreshRecoveredReviews(f.env);
   }
   state.included[batch]=[];await poll();
+  assert.equal((await (await f.request('GET','/board')).json()).cards.some(card=>card.id===taskId),false);
   assert.equal((await f.get(dependent)).dependencies[0].satisfied,0);
   state.included[batch]=[head];state.workers[0].versions[0].percentage=50;await poll();
   assert.equal((await f.get(dependent)).dependencies[0].satisfied,0);
@@ -2394,7 +2397,7 @@ for(const extra of [[],['help/article.md','src/shared.ts']])test('a recovered Ca
   assert.equal(detail.history.filter(e=>e.kind==='recovered_review_attached').length,1);
   assert.equal((await f.get(dependent)).dependencies[0].satisfied,1);
   const {cards}=await (await f.request('GET','/board')).json();
-  assert.equal(cards.find(c=>c.id===taskId).lane,'completed');
+  assert.equal(cards.some(c=>c.id===taskId),false);
 });
 
 for(const recovered of [false,true])test('Cabinitron siblings pin one '+(recovered?'operator-recovered':'published')+' parent before deployment',async t=>{
