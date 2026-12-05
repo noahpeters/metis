@@ -352,7 +352,7 @@ export async function repositoryReworkStatus(env,binding,{taskId,publication,rep
     if(!/^[1-9]\d*$/.test(reviewId))return {ok:false,blocker:'The submitted review has no valid GitHub pull request number.'};
     auth=await providerObservationAuthorization(env,config,fetchImpl);
     const response=await fetchImpl('https://api.github.com/repos/'+config.source.repository+'/pulls/'+reviewId,{
-      headers:githubHeaders('Bearer '+auth.token),redirect:'error',signal:AbortSignal.timeout(5000),
+      headers:githubHeaders('Bearer '+auth.token),redirect:'manual',signal:AbortSignal.timeout(5000),
     });
     if(!response.ok)return {ok:false};
     const row=await response.json();
