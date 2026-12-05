@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import {importAttachmentBucket} from "./import-attachment-bucket.mjs";
 import { spawnSync } from "node:child_process";
 
 const apiToken = process.env.CLOUDFLARE_API_TOKEN || process.env.TF_VAR_cloudflare_api_token;
@@ -13,6 +14,8 @@ if (!apiToken || !accountId) {
   console.error("CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID must be set.");
   process.exit(1);
 }
+
+await importAttachmentBucket(accountId, apiToken);
 
 const pending = applications.filter(({ address }) =>
   spawnSync("terraform", ["-chdir=infra/production", "state", "show", address], { stdio: "ignore" }).status !== 0,
