@@ -57,12 +57,13 @@ test("administration API uses capability-bound service RPC", () => {
   assert.doesNotMatch(uiApi, /CONTROL_PLANE\.fetch|UI_BINDING_TOKEN|X-Metis-UI-Binding/);
 });
 
-test("standalone proof production configuration cannot provision or bind R2", async () => {
+test("only task attachments provision private R2 storage in production", async () => {
   const { readdir } = await import('node:fs/promises');
   const files = (await readdir('infra/production')).filter(name => name.endsWith('.tf'));
-  for (const file of files) assert.doesNotMatch(await readFile(`infra/production/${file}`, 'utf8'), /cloudflare_r2_bucket/);
+  const terraform=(await Promise.all(files.map(file=>readFile('infra/production/'+file,'utf8')))).join('\n');
+  assert.deepEqual([...terraform.matchAll(/resource "cloudflare_r2_bucket" "([^"]+)"/g)].map(m=>m[1]),['task_attachments']);
   const config = JSON.parse(await readFile('wrangler.jsonc', 'utf8'));
-  assert.equal(config.r2_buckets, undefined);
+  assert.deepEqual(config.r2_buckets,[{binding:'TASK_ATTACHMENTS',bucket_name:'metis-task-attachments'}]);
   assert.equal(config.keep_vars, true);
   assert.equal(config.queues.consumers[0].max_retries, 3);
   assert.equal(config.queues.consumers[0].dead_letter_queue, 'metis-dead-letter');

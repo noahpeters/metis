@@ -1,3 +1,4 @@
+import {attachmentRoute,taskAttachments,workerAttachmentIdentity} from './task-attachments.mjs';
 import {executePlanning,reconcilePlanning} from './native-planning.mjs';
 import {authenticateNoteWorker,taskNotes} from './task-notes.mjs';
 import {chatgptMcp} from './chatgpt-mcp.mjs';
@@ -21,6 +22,10 @@ const retiredMessageTypes = new Set(['intake', 'dispatch', 'revision']);
 export default {
   async fetch(request, env) {
     const { pathname } = new URL(request.url);
+    if(pathname.startsWith('/v1/')&&attachmentRoute.test(pathname)){
+      const identity=await workerAttachmentIdentity(request,env);
+      return identity?taskAttachments(identity,request,env):new Response(null,{status:401});
+    }
     const notePath=/^\/v1\/tasks\/([0-9a-f-]+)\/notes$/.exec(pathname);
     if(notePath) {
       const identity=await authenticateNoteWorker(request,env);

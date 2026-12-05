@@ -240,7 +240,7 @@ export async function executeContainerTask(container,task,auth,repositoryConfig,
   try {
     const cleanup=await stopContainerAndConfirm(container);
     confirmedStop=true;
-    if(receipt.state==='completed'||repositoryConfig||task.notes){receipt.result??={};receipt.result.containerStopped=true;receipt.result.containerStopForced=cleanup.forced;}
+    if(receipt.state==='completed'||repositoryConfig||task.notes||task.attachments){receipt.result??={};receipt.result.containerStopped=true;receipt.result.containerStopForced=cleanup.forced;}
   } catch(error) {
     if(receipt.state==='completed')receipt={...receipt,state:'blocked',reason:`container_shutdown_${category(error)}`};
   }

@@ -1,10 +1,16 @@
+import {attachmentRoute} from '../task-attachments.mjs';
 const repositoryRoutes=new Set(["/api/repository-registrations","/api/task-repositories","/api/repository-options"]);
-export const allowedApiRequest = (method, pathname) => (method === "GET" && pathname === "/api/dashboard") || (method==="GET"&&repositoryRoutes.has(pathname)&&pathname!=="/api/repository-options")||(method==="POST"&&["/api/repository-registrations","/api/repository-options"].includes(pathname))|| ((method === "GET" && (/^\/api\/tasks(?:\/[0-9a-f-]+(?:\/notes)?)?$/.test(pathname) || pathname === "/api/tasks/board")) || (method === "POST" && /^\/api\/tasks(?:\/[0-9a-f-]+\/(?:move|notes|edit|dependencies|ready|cancel|start|force-run|unblock|rework|publish|observe|recover-evidence|reconcile-review|attach-review|archive|restore))?$/.test(pathname))) || (method === "GET" && pathname === "/api/status");
+export const allowedApiRequest = (method, pathname) => (pathname.startsWith("/api/")&&attachmentRoute.test(pathname)&&["GET","POST"].includes(method)) || (method === "GET" && pathname === "/api/dashboard") || (method==="GET"&&repositoryRoutes.has(pathname)&&pathname!=="/api/repository-options")||(method==="POST"&&["/api/repository-registrations","/api/repository-options"].includes(pathname))|| ((method === "GET" && (/^\/api\/tasks(?:\/[0-9a-f-]+(?:\/notes)?)?$/.test(pathname) || pathname === "/api/tasks/board")) || (method === "POST" && /^\/api\/tasks(?:\/[0-9a-f-]+\/(?:move|notes|edit|dependencies|ready|cancel|start|force-run|unblock|rework|publish|observe|recover-evidence|reconcile-review|attach-review|archive|restore))?$/.test(pathname))) || (method === "GET" && pathname === "/api/status");
 
 export async function proxyApi(request, env, identity) {
   const url = new URL(request.url);
   if (!allowedApiRequest(request.method, url.pathname)) return response({ error: { code: "not_found", message: "API route is not allowed" } }, 404);
   let upstream;
+  if(attachmentRoute.test(url.pathname)){
+    if(request.method==='POST'&&request.headers.get('origin')!==url.origin)return response({error:{message:'Cross-origin uploads are forbidden.'}},403);
+    try{return await env.CONTROL_PLANE.taskFiles(identity.email,request);}
+    catch{return response({error:{message:'Attachment storage is temporarily unavailable.'}},503);}
+  }
   if(url.pathname==='/api/dashboard'){
     if([...url.searchParams.keys()].some(k=>!['days','repository'].includes(k))||['days','repository'].some(k=>url.searchParams.getAll(k).length>1))return response({error:{message:'Invalid dashboard filters'}},400);
     try{

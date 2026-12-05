@@ -320,3 +320,14 @@ test('only intake enables live public web research and implementation can open t
     assert.equal(result.state,'completed');assert.equal(cited,true);
   }
 });
+
+test('attachment bootstrap failure returns the current credential before any model call',async()=>{
+  let final=false;
+  const result=await runCodex({taskId:'intake',instructions:'Read a drawing',verification:'intake_plan_v1',attachments:{url:'https://example.test',token:'fixture-grant'}},auth,{
+    notesFetch:async()=>new Response(null,{status:503}),
+    spawnProcess:()=>assert.fail('No model work should start without the reference.'),
+    onCredentialSnapshot:async(raw,done)=>{if(done)final=raw===auth;}
+  });
+  assert.equal(result.reason,'task_attachments_unavailable');
+  assert.equal(final,true);
+});
