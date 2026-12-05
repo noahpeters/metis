@@ -36,3 +36,9 @@ Existing GitHub intake records remain in D1 for historical reference. Old
 queued intake, dispatch, and revision messages are acknowledged without
 execution. The GitHub App used to register repositories and publish pull
 requests stays on the repository service.
+
+### Task attachments
+
+Open a task and choose files under **Attachments**. Each file can be up to 15 MB (15,728,640 bytes). Uploaded files stay with the task across planning, implementation, retries, and archival. A new worker receives the files present when its run starts. You can download the originals from the same panel.
+
+Planners can read complete reference files and images, and can attach a specification, diagram, or other supporting file with the task file tools. Implementation receives the original bytes and completed planner files; downloads are checked against their SHA-256 digest before work starts. The release provisions the private `metis-task-attachments` R2 bucket. Its deployment identity needs permission to provision that bucket.

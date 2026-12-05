@@ -3,7 +3,7 @@ import {recordRuntimeNote,recoveryBudgetNote} from './task-notes.mjs';
 // execution. Authentication, authority, model blockers and ambiguous outcomes
 // require intervention. Never infer retry safety from free capacity alone.
 const transientReasons=new Set([
-  'task_notes_unavailable','cabinitron_parent_lookup_failed',
+  'task_attachments_unavailable','planner_attachment_upload_failed','task_notes_unavailable','cabinitron_parent_lookup_failed',
   'credential_broker_unavailable','container_result_timeout','container_process_exited','container_receipt_missing',
   ...['startup','request','response','result','launch','proxy','proxy_startup'].flatMap(phase=>
     ['capacity','unavailable','timeout','connection'].map(category=>`container_${phase}_${category}`)),

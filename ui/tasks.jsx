@@ -1,3 +1,4 @@
+import {TaskAttachments} from './task-attachments.jsx';
 import {TaskPriorityQueue} from './task-priority.jsx';
 import { useEffect, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
@@ -131,6 +132,7 @@ export function Tasks({ page = 'tasks' }) {
           <p>{q.instructions}</p>
           <p>Updates the existing review from attempt {q.target_attempt_id}.</p>
         </Panel>)}
+        <TaskAttachments key={task.id + '-files'} taskId={task.id} archived={task.archived} />
         <TaskNotes key={task.id} taskId={task.id} />
         <Dependencies key={task.id + ':' + task.version} detail={detail} tasks={snapshot.tasks} busy={busy} act={act} />
         <Panel title="Execution attempts">
