@@ -219,8 +219,8 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   const childId=new URL(page.url()).pathname.split('/')[2];
   const parentNumber=(await db.prepare('SELECT number FROM native_tasks WHERE id=?').bind(parentId).first()).number;
   assert.ok(Number.isSafeInteger(parentNumber));
-  await page.getByLabel('Dependencies (select tasks that must complete first)').getByRole('option',{name:new RegExp('^#'+parentNumber+' Prepare task context')}).waitFor();
-  await page.getByLabel("Dependencies (select tasks that must complete first)").selectOption(parentId);
+  await page.getByLabel('Task dependencies').getByRole('option',{name:new RegExp('^#'+parentNumber+' Prepare task context')}).waitFor();
+  await page.getByLabel("Task dependencies").selectOption(parentId);
   const depSaved=page.waitForResponse(r=>r.url().endsWith('/dependencies'));
   await page.getByRole("button",{name:"Save dependencies",exact:true}).click();
   assert.equal((await depSaved).status(),200);

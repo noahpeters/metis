@@ -167,7 +167,12 @@ capacity independently from resolving its persistent task blocker.
 Retirement checks rotate durably through unknown runners, so one unavailable
 runner cannot prevent later attempts from releasing capacity. Repository-bound
 dependencies require review and exact deployment evidence even when an execution
-receipt omits its repository result.
+receipt omits its repository result. A Cabinitron task with one direct Cabinitron
+prerequisite can start as soon as the parent publishes a native diff or an
+operator attaches a verified native diff. Each child checks out the recorded
+parent revision, and its review declares the same parent diff ID. Siblings can
+enter the normal queue independently. Other prerequisites still apply, and the
+parent retains its own review and deployment status.
 Recovery advances the saved execution slice monotonically. Delayed Workflow
 steps catch up without contacting a newer runner, and stale slice receipts cannot
 overwrite its state or rewind the outbox cursor. Recovery writes also compare the

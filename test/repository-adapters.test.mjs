@@ -29,9 +29,9 @@ async function fixture(t,kind='github',repository='example/project'){
       else if(u.pathname.endsWith('/check-runs'))data={total_count:1,check_runs:[{status:'completed',conclusion:'success'}]};
       else throw Error('unexpected '+u.pathname);
     } else {
-      if(u.pathname==='/api/operator/reviews'&&options.method==='POST'){createCalls++;data={id:'a'.repeat(32),head:body.head,base:body.base,branch:body.branch,status:'open',description:body.description,approvedBy:null};reviews.push(data);}
+      if(u.pathname==='/api/operator/reviews'&&options.method==='POST'){createCalls++;data={id:'a'.repeat(32),head:body.head,base:body.base,parentId:body.parentId,branch:body.branch,status:'open',description:body.description,approvedBy:null};reviews.push(data);}
       else if(u.pathname==='/api/operator/reviews')data=reviews;
-      else if(u.pathname==='/api/operator/reviews/'+'a'.repeat(32))data={revision:reviews[0],check:{status:'running'},passed:false};
+      else if(u.pathname.startsWith('/api/operator/reviews/'))data={revision:reviews.find(r=>r.id===u.pathname.split('/').at(-1)),check:{status:'running'},passed:false};
       else throw Error('unexpected '+u.pathname);
     }
     return new Response(JSON.stringify(data),{headers:{'content-type':'application/json'}});
@@ -585,4 +585,33 @@ test('an already merged GitHub review must have the exact saved tree before it c
   assert.equal(observation.review.state,'integrated');
   assert.equal(observation.deployment.state,'unknown');
   assert.equal(f.createCalls,0);
+});
+
+test('Cabinitron child uses its parent tree and declares the native parent independently of main',async t=>{
+  const f=await fixture(t,'artifacts',cabinitronRepository);
+  git(f.seed,'switch','-c','codex/parent');
+  await writeFile(join(f.seed,'parent.txt'),'reviewed parent content');
+  git(f.seed,'add','.');git(f.seed,'commit','-m','parent');git(f.seed,'push','origin','codex/parent');
+  const parentReview={id:'b'.repeat(32),head:git(f.seed,'rev-parse','HEAD')};
+  f.reviews.push({...parentReview,branch:'codex/parent',status:'open'});
+  const child=createArtifactsAdapter({...f.config,parentReview});
+  const snapshot=await child.resolve({source:f.source});
+  assert.equal(snapshot.revision,parentReview.head);
+  await child.prepare({snapshot,workspaceHandle:f.workspace});
+  assert.equal(await readFile(join(f.workspace,'parent.txt'),'utf8'),'reviewed parent content');
+  await writeFile(join(f.workspace,'child.txt'),'child edit');
+  const {changeSet}=await child.collect({snapshot,workspaceHandle:f.workspace});
+  assert.deepEqual(changeSet.changes.map(c=>c.path),['child.txt']);
+  const intent=await publicationIntent({taskId:'child',attemptId:'attempt',changeId:'child',snapshot,changeSet,title:'Child edit',description:'Implement and verify the change requested on top of the reviewed parent.'});
+  for(const invalid of [{status:'stale'},{head:'e'.repeat(40)}]){
+    Object.assign(f.reviews[0],invalid);
+    await assert.rejects(child.publish({intent}),/cabinitron_parent_changed/);
+    assert.equal(f.createCalls,0);
+    Object.assign(f.reviews[0],parentReview,{status:'open'});
+  }
+  const publication=await child.publish({intent});
+  const row=f.reviews.find(r=>r.id===publication.review.id);
+  assert.equal(row.parentId,parentReview.id);assert.equal(row.base,parentReview.head);
+  assert.equal(git(f.seed,'ls-remote','origin','refs/heads/main').split(/\s/)[0],git(f.seed,'rev-parse','main'));
+  assert.equal(git(f.root,'--git-dir='+f.origin,'rev-parse',row.head+'^'),parentReview.head);
 });

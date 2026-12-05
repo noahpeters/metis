@@ -55,7 +55,7 @@ export class CodexContainer extends Container {
       try {repositoryConfig=await this.env.REPOSITORY_SERVICE?.executionConfig(task.repositoryBinding,task);}
       catch(error){
         const reason=error?.message;
-        if(['artifacts_task_authority_missing','artifacts_task_authority_changed','repository_task_authority_changed'].includes(reason))return {state:'blocked',reason,result:{containerStopped:true}};
+        if(['artifacts_task_authority_missing','artifacts_task_authority_changed','repository_task_authority_changed','cabinitron_parent_changed','cabinitron_parent_lookup_failed'].includes(reason))return {state:'blocked',reason,result:{containerStopped:true}};
       }
       if(!repositoryConfig)return {state:'blocked',reason:'repository_binding_not_configured'};
     }
