@@ -47,6 +47,29 @@ test("Access discovery uses the provider-v5 account-qualified import ID", () => 
   assert.match(source, /`accounts\/\$\{accountId\}\/\$\{matches\[0\]\.id\}`/);
 });
 
+test('fresh release state imports the existing attachment bucket and accepts only a verified missing bucket for creation',async()=>{
+  const {importAttachmentBucket}=await import('../infra/production/import-attachment-bucket.mjs');
+  const calls=[];
+  let tracked=false;
+  const run=(_command,args)=>{calls.push(args);return {status:args.includes('import')||tracked?0:1};};
+  async function check(status,body){
+    await importAttachmentBucket('account','synthetic',{run,request:async url=>{
+      assert.equal(url,'https://api.cloudflare.com/client/v4/accounts/account/r2/buckets/metis-task-attachments');
+      return Response.json(body,{status});
+    }});
+  }
+  await check(404,{success:false,errors:[{code:10006}]});
+  assert.equal(calls.length,1);
+  await check(200,{success:true,result:{name:'metis-task-attachments'}});
+  assert.deepEqual(calls.at(-1).slice(-3),['-input=false','cloudflare_r2_bucket.task_attachments','account/metis-task-attachments/default']);
+  for(const [status,body] of [[403,{success:false}],[404,{success:false,errors:[]}],[200,{success:true,result:{name:'another-bucket'}}]]){
+    await assert.rejects(check(status,body),/Could not verify/);
+  }
+  tracked=true;
+  await importAttachmentBucket('account','synthetic',{run,request:()=>assert.fail('Already tracked')});
+  assert.equal(calls.filter(args=>args.includes('import')).length,1);
+});
+
 test("administration API uses capability-bound service RPC", () => {
   const controlPlane = readFileSync("wrangler.jsonc", "utf8");
   const entrypoint = readFileSync("src/control-plane-entrypoint.mjs", "utf8");
@@ -57,12 +80,13 @@ test("administration API uses capability-bound service RPC", () => {
   assert.doesNotMatch(uiApi, /CONTROL_PLANE\.fetch|UI_BINDING_TOKEN|X-Metis-UI-Binding/);
 });
 
-test("standalone proof production configuration cannot provision or bind R2", async () => {
+test("only task attachments provision private R2 storage in production", async () => {
   const { readdir } = await import('node:fs/promises');
   const files = (await readdir('infra/production')).filter(name => name.endsWith('.tf'));
-  for (const file of files) assert.doesNotMatch(await readFile(`infra/production/${file}`, 'utf8'), /cloudflare_r2_bucket/);
+  const terraform=(await Promise.all(files.map(file=>readFile('infra/production/'+file,'utf8')))).join('\n');
+  assert.deepEqual([...terraform.matchAll(/resource "cloudflare_r2_bucket" "([^"]+)"/g)].map(m=>m[1]),['task_attachments']);
   const config = JSON.parse(await readFile('wrangler.jsonc', 'utf8'));
-  assert.equal(config.r2_buckets, undefined);
+  assert.deepEqual(config.r2_buckets,[{binding:'TASK_ATTACHMENTS',bucket_name:'metis-task-attachments'}]);
   assert.equal(config.keep_vars, true);
   assert.equal(config.queues.consumers[0].max_retries, 3);
   assert.equal(config.queues.consumers[0].dead_letter_queue, 'metis-dead-letter');

@@ -1,4 +1,5 @@
 import {startArtifactsDelivery} from './artifacts-delivery.mjs';
+import {recoverableStoppedPoll} from '../../src/stopped-repository-poll.mjs';
 import {repositoryRequestTimeoutMs} from '../repositories/deadline.mjs';
 // Never persist an exception's text: startup errors may include credentials.
 function category(error) {
@@ -61,7 +62,7 @@ export async function pollRepositoryExecution(fetch,task,headers,timeoutMs,{
     pollCount:0,consecutiveFailures:0,
   });
   const finish=(exit,value)=>{
-    Object.assign(evidence,{exit,endedAtMs:now()});
+    Object.assign(evidence,{exit,endedAtMs:now(),accepted});
     return value;
   };
   const blocked=(exit,reason)=>finish(exit,{receipt:{state:'blocked',reason}});
@@ -98,6 +99,7 @@ export async function pollRepositoryExecution(fetch,task,headers,timeoutMs,{
       await reply.body?.cancel().catch(()=>{});
       if(reply.status===202){
         accepted=true;
+        evidence.lastResponsiveAtMs=now();
         failures=0;
         earlyExitFailures=0;
       } else {
@@ -240,7 +242,7 @@ export async function executeContainerTask(container,task,auth,repositoryConfig,
   try {
     const cleanup=await stopContainerAndConfirm(container);
     confirmedStop=true;
-    if(receipt.state==='completed'||repositoryConfig||task.notes){receipt.result??={};receipt.result.containerStopped=true;receipt.result.containerStopForced=cleanup.forced;}
+    if(receipt.state==='completed'||repositoryConfig||task.notes||task.attachments){receipt.result??={};receipt.result.containerStopped=true;receipt.result.containerStopForced=cleanup.forced;}
   } catch(error) {
     if(receipt.state==='completed')receipt={...receipt,state:'blocked',reason:`container_shutdown_${category(error)}`};
   }
@@ -258,7 +260,7 @@ export async function executeContainerTask(container,task,auth,repositoryConfig,
         receipt.result.launchNotAccepted=true;
       }
       const capabilityExpiresAtMs=repositoryConfig?.capabilityExpiresAtMs;
-      if(!credentialReturned&&confirmedStop&&task.executionSlice!=null&&pollEvidence?.exit==='process_exited'&&
+      if(!credentialReturned&&confirmedStop&&task.executionSlice!=null&&recoverableStoppedPoll(receipt.reason,pollEvidence)&&
         (!artifacts||artifactsRevocation==='confirmed')&&Number.isSafeInteger(grant.expiresAt)&&grant.expiresAt>0&&
         Number.isSafeInteger(capabilityExpiresAtMs)&&capabilityExpiresAtMs>0){
         receipt.result.credentialRecovery={leaseExpiresAtMs:grant.expiresAt,capabilityExpiresAtMs,artifactsGrant:artifacts?'closed':'none'};

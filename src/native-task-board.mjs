@@ -6,9 +6,10 @@ export const repositoryBindingSQL = "NULLIF(CASE WHEN json_type(t.data_json,'$.r
 const hasReviewSQL = `json_extract(s.result_json,'$.repository.publication.state')='published'
   AND json_extract(s.result_json,'$.repository.publication.receipt.review.id') IS NOT NULL`;
 const observation = field => `json_extract(s.result_json,'$.repository.publication.observation.${field}')`;
-export const deployedSQL = `(${observation('review.state')}='integrated'
+const integratedSQL = `(${observation('review.state')}='integrated'
   AND ${observation('integration.state')}='integrated'
-  AND length(${observation('integration.revision')})>0
+  AND length(${observation('integration.revision')})>0)`;
+export const deployedSQL = `(${integratedSQL}
   AND ${observation('deployment.state')}='succeeded'
   AND ${observation('deployment.revision')}=${observation('integration.revision')})`;
 
@@ -97,11 +98,12 @@ const laneSQL = `CASE
   WHEN t.phase='draft' AND s.id IS NULL THEN 'draft'
   WHEN (${taskStateSQL})='plan_ready' THEN 'plan_ready'
   WHEN t.planning_run_id IS NOT NULL THEN 'planning'
-  WHEN ${recoveredDeployed} THEN 'completed'
+  WHEN ${recoveredState} IN ('deployed','awaiting_deployment') THEN NULL
   WHEN ${recoveredState} IN ('mismatch','checks_failed','closed') THEN 'attention'
   WHEN t.recovered_review_json IS NOT NULL THEN 'implementing'
   WHEN (${taskStateSQL}) IN ('ready','retry_wait','queued_rework') THEN 'ready'
   WHEN s.state='completed' AND ${repositoryBindingSQL} IS NULL AND json_extract(s.result_json,'$.repository') IS NULL THEN 'completed'
+  WHEN s.state='completed' AND ${hasReviewSQL} AND ${integratedSQL} THEN NULL
   WHEN s.state='completed' AND ${hasReviewSQL} THEN 'completed'
   WHEN s.state IN ('queued','running') THEN 'implementing'
   WHEN s.state IN ('blocked','failed') THEN 'attention'
@@ -117,7 +119,7 @@ export async function taskBoard(db, limit, env={}) {
     SELECT t.id,t.number,t.title,t.version,${pendingReworkSQL} AS queued_rework,s.id AS attempt_id,(SELECT retry_at FROM native_task_attempts WHERE id=s.id) AS retry_at,
       json_extract(s.result_json,'$.credentialWait') AS credential_wait_json,${taskStateSQL} AS state,${eligibilitySQL} AS waiting_reason,
       COALESCE(t.scheduling_blocker_json,CASE WHEN (${taskStateSQL}) IN ('blocked','failed') THEN json_object('reason',s.error,'attempt_id',s.id,'required_intervention','Resolve the condition, then Unblock; runner retirement is required before dispatch.') END) AS blocker_json,${repositoryBindingSQL} AS repositoryBinding,${laneSQL} AS lane,
-      CASE WHEN t.recovered_review_json IS NOT NULL THEN json_object('state',${recoveredState},'source','operator_recovery','reviewUrl',json_extract(t.recovered_review_json,'$.url')) WHEN ${publication('state')} IS NOT NULL THEN
+      CASE WHEN t.recovered_review_json IS NOT NULL THEN json_object('state',${recoveredState},'source',CASE WHEN json_extract(t.recovered_review_json,'$.provider')='github' THEN 'publisher_recovery' ELSE 'operator_recovery' END,'reviewUrl',json_extract(t.recovered_review_json,'$.url')) WHEN ${publication('state')} IS NOT NULL THEN
         json_object('state',${publication('state')},'reason',${publication('reason')},
           'attemptId',s.id,'detail',${publication('detail')},'observation',json(${publication('observation')}),'legacyEvidence',CASE WHEN ${publication('reason')}='${uiEvidenceRequired}' AND ${publication('detail')} IS NULL THEN json(${legacyUiEvidenceSQL}) END) END AS publication_json,
       COALESCE(s.execution_started_at,s.created_at,t.updated_at) AS updated_at,t.rowid AS ordinal

@@ -1,9 +1,10 @@
+import {recoverableStoppedPoll} from './stopped-repository-poll.mjs';
 import {recordRuntimeNote,recoveryBudgetNote} from './task-notes.mjs';
 // Only explicit transport/service failures with shutdown evidence permit a new
 // execution. Authentication, authority, model blockers and ambiguous outcomes
 // require intervention. Never infer retry safety from free capacity alone.
 const transientReasons=new Set([
-  'task_notes_unavailable','cabinitron_parent_lookup_failed',
+  'task_attachments_unavailable','planner_attachment_upload_failed','task_notes_unavailable','cabinitron_parent_lookup_failed',
   'credential_broker_unavailable','container_result_timeout','container_process_exited','container_receipt_missing',
   ...['startup','request','response','result','launch','proxy','proxy_startup'].flatMap(phase=>
     ['capacity','unavailable','timeout','connection'].map(category=>`container_${phase}_${category}`)),
@@ -39,9 +40,10 @@ export function transientReceipt(receipt) {
 // attest to the stopped process, broker-issued expiry and repository cleanup.
 export function leaseRetryBoundary(receipt){
   const r=receipt.result, evidence=r?.credentialRecovery;
-  if(receipt.state!=='blocked'||receipt.reason!=='container_process_exited'||r?.containerStopped!==true||
-    r.credentialCheckin!=='unconfirmed'||r.containerPoll?.exit!=='process_exited'||
+  if(receipt.state!=='blocked'||!recoverableStoppedPoll(receipt.reason,r?.containerPoll)||r?.containerStopped!==true||
+    r.credentialCheckin!=='unconfirmed'||
     !Number.isSafeInteger(evidence?.leaseExpiresAtMs)||evidence.leaseExpiresAtMs<=0)return null;
+  if(receipt.reason==='container_result_timeout'&&r.deadlineImplementationVerified!==true)return null;
   if(!Number.isSafeInteger(evidence.capabilityExpiresAtMs)||evidence.capabilityExpiresAtMs<=0)return null;
   const closed=evidence.artifactsGrant==='closed'&&r.artifactsCredentialRevocation==='confirmed';
   const unused=evidence.artifactsGrant==='none'&&r.artifactsCredentialRevocation==null;

@@ -41,7 +41,7 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   const mf = new Miniflare(convertV4MiniflareOptions({
     compatibilityDate: "2026-08-30", cf: false, log: new Log(LogLevel.WARN),
     workers: [
-      { name: "control-plane", compatibilityFlags: ["rpc"], modules: controlPlaneModules, modulesRoot: root, d1Databases: { DB: "round-trip" }, bindings: { PUBLIC_BASE_URL:"http://control-plane", STANDALONE_CODEX_ENABLED: "true", NATIVE_CODEX_CAPACITY: "1", REPOSITORY_ADMIN_EMAILS: "tester@from-trees.com" }, serviceBindings: { CODEX_RUNTIME: "repository-fixture" },
+      { name: "control-plane", r2Buckets: ["TASK_ATTACHMENTS"], compatibilityFlags: ["rpc"], modules: controlPlaneModules, modulesRoot: root, d1Databases: { DB: "round-trip" }, bindings: { PUBLIC_BASE_URL:"http://control-plane", STANDALONE_CODEX_ENABLED: "true", NATIVE_CODEX_CAPACITY: "1", REPOSITORY_ADMIN_EMAILS: "tester@from-trees.com" }, serviceBindings: { CODEX_RUNTIME: "repository-fixture" },
         queueProducers: { DISPATCH_QUEUE: "repository-dispatch" },
         queueConsumers: { "repository-dispatch": { maxBatchTimeout: 0, retryDelay: 0 } },
         workflows: { REPOSITORY_EXECUTION: { name: "test-repository-execution", className: "RepositoryExecution" } } },
@@ -202,6 +202,41 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   await page.getByRole("button",{name:"Save task",exact:true}).click();
   await page.getByRole("heading",{name:/^#[0-9]+ Prepare task context$/}).waitFor();
   const parentId=new URL(page.url()).pathname.split('/')[2];
+  const fileUrl='https://localhost/api/tasks/'+parentId+'/attachments';
+  const fileInput=page.getByLabel('Add reference files',{exact:false});
+  const reference=Buffer.from([137,80,78,71,13,10,26,10,0,255]);
+  await fileInput.setInputFiles({name:'reference.png',mimeType:'image/png',buffer:reference});
+  const fileLink=page.getByRole('link',{name:'reference.png',exact:true});
+  await fileLink.waitFor();
+  const download=await ui.fetch(new URL(await fileLink.getAttribute('href'),'https://localhost'));
+  assert.deepEqual(Buffer.from(await download.arrayBuffer()),reference);
+  assert.match(download.headers.get('content-disposition'),/^attachment/);
+  const upload=body=>ui.fetch(fileUrl+'?name=limit.bin',{method:'POST',headers:{origin:'https://localhost'},body});
+  assert.equal((await upload(Buffer.alloc(15*1024*1024))).status,201);
+  assert.equal((await upload(Buffer.alloc(15*1024*1024))).status,201);
+  assert.equal((await upload(Buffer.alloc(15*1024*1024+1))).status,413);
+  assert.equal((await unauthorizedUi.fetch(fileUrl)).status,401);
+  assert.equal((await ui.fetch(fileUrl+'?name=bad',{method:'POST',headers:{origin:'https://example.invalid'},body:'x'})).status,403);
+  const fileList=await (await ui.fetch(fileUrl)).json();
+  assert.equal(fileList.files.length,2);
+  // A live planning grant belongs to exactly one task and expires when that planning run ends.
+  const planId=crypto.randomUUID(),grant=crypto.randomUUID()+crypto.randomUUID();
+  await db.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor) VALUES (?,'Plan with a diagram','running','codex')").bind(planId).run();
+  await db.prepare("INSERT INTO native_planning_runs(id,task_id,context_json,attachment_token) VALUES (?,?,'{}',?)").bind(planId,parentId,grant).run();
+  await db.prepare('UPDATE native_tasks SET planning_run_id=? WHERE id=?').bind(planId,parentId).run();
+  const plannerUrl='https://control-plane/v1/tasks/'+parentId+'/attachments';
+  const planner={method:'POST',headers:{authorization:'Bearer '+grant},body:'Review the attached drawing.'};
+  assert.equal((await mcp.fetch(plannerUrl+'?name=plan.txt',planner)).status,201);
+  assert.equal((await mcp.fetch(plannerUrl.replace(parentId,priorityIds[0])+'?name=plan.txt',planner)).status,403);
+  const fromPlanner=(await (await ui.fetch(fileUrl)).json()).files.find(f=>f.name==='plan.txt');
+  assert.equal(fromPlanner.author,'planner:'+planId);
+  await db.prepare("UPDATE standalone_tasks SET state='completed' WHERE id=?").bind(planId).run();
+  assert.equal((await mcp.fetch(plannerUrl,{headers:planner.headers})).status,401);
+  await db.prepare('UPDATE native_tasks SET planning_run_id=NULL WHERE id=?').bind(parentId).run();
+  await db.prepare('DELETE FROM native_planning_runs WHERE id=?').bind(planId).run();
+  await page.reload();
+  await fileLink.waitFor();
+
   assert.equal(JSON.parse((await db.prepare("SELECT data_json FROM native_tasks WHERE id=?").bind(parentId).first()).data_json).project,"Metis");
   await page.getByRole('textbox',{name:'Comment',exact:true}).fill('Human resolution: use fixture v2. <script>window.notesInjected=true</script> **Markdown**');
   await page.getByRole('button',{name:'Post comment',exact:true}).click();
@@ -572,10 +607,13 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   if(!await reviewInput.isVisible())await page.getByText('Attach recovered Cabinitron review',{exact:true}).click();
   await reviewInput.fill('c'.repeat(32));
   await page.getByLabel('Reviewed commit',{exact:true}).fill('b'.repeat(40));
+  await page.getByLabel('Additional reviewed files',{exact:false}).fill('help/article.md\nsrc/shared.ts');
   await page.getByRole('button',{name:'Verify and attach review'}).click();
   await page.getByRole('link',{name:'Open Cabinitron review'}).waitFor();
   await page.reload();
   assert.equal(await page.getByRole('link',{name:'Open Cabinitron review'}).getAttribute('href'),'https://cabinitron.com/reviews?diff='+'c'.repeat(32));
+  await page.getByText('help/article.md',{exact:true}).waitFor();
+  await page.getByText('src/shared.ts',{exact:true}).waitFor();
   assert.equal((await db.prepare('SELECT state FROM standalone_tasks WHERE id=?').bind(recoveredAttempt).first()).state,'blocked');
 
   const heldTask=crypto.randomUUID(),heldAttempt=crypto.randomUUID();

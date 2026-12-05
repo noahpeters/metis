@@ -85,7 +85,7 @@ jobs:
         run: terraform -chdir=infra/production fmt -check
       - name: Initialize Terraform
         run: terraform -chdir=infra/production init
-      - name: Discover existing Access applications
+      - name: Discover existing Access applications and attachment storage
         run: node infra/production/import-existing-access.mjs
       - name: Validate infrastructure
         run: terraform -chdir=infra/production validate

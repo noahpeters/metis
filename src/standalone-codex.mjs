@@ -1,3 +1,4 @@
+import {attachmentAccess,plannerAttachmentAccess} from './task-attachments.mjs';
 import {provisionTaskNotes,recordRuntimeNote} from './task-notes.mjs';
 import {persistNativeReceipt,planNativeRpcRecovery,transientReceipt,leaseRetryBoundary} from './native-recovery.mjs';
 import {publicRepositoryResult} from './repository-adapters/progress.mjs';
@@ -55,6 +56,11 @@ export async function executeStandaloneCodex(env,id,attempts=1,repositoryTask=nu
       if(!slice.meta.changes)return true;
     }
     const notes=native?await provisionTaskNotes(env,id):undefined;
+    let attachments;
+    if(env.TASK_ATTACHMENTS){
+      if(notes)attachments=attachmentAccess(env,notes.taskId,notes.token);
+      else if(row.verification==='intake_plan_v1')attachments=await plannerAttachmentAccess(env,id);
+    }
     let githubReferences;
     if(native?.reference_plan_id){
       const snapshot=await env.DB.prepare('SELECT references_json FROM native_planning_runs WHERE id=? AND task_id=?')
@@ -62,7 +68,7 @@ export async function executeStandaloneCodex(env,id,attempts=1,repositoryTask=nu
       githubReferences=JSON.parse(snapshot.references_json).references;
       if(!githubReferences?.length)throw Error('Planning references missing');
     }
-    let receipt=await env.CODEX_RUNTIME.execute({taskId:id,instructions:row.instructions,verification:row.verification,...(githubReferences&&{githubReferences}),...(native?.execution_plan&&{executionPlan:native.execution_plan}),...(repositoryTask??{}),...(notes?{notes}:{})});
+    let receipt=await env.CODEX_RUNTIME.execute({taskId:id,instructions:row.instructions,verification:row.verification,...(githubReferences&&{githubReferences}),...(native?.execution_plan&&{executionPlan:native.execution_plan}),...(repositoryTask??{}),...(attachments?{attachments}:{}),...(notes?{notes}:{})});
     if(native&&repositoryTask?.executionSlice!=null) {
       const current=await env.DB.prepare('SELECT rpc_execution_slice FROM native_task_attempts WHERE id=?').bind(id).first();
       if(current?.rpc_execution_slice>repositoryTask.executionSlice)return true;
@@ -83,6 +89,14 @@ export async function executeStandaloneCodex(env,id,attempts=1,repositoryTask=nu
     }
     if (!receipt || !['completed','blocked','failed'].includes(receipt.state)) throw new Error('Invalid cloud runtime receipt');
     if(native&&repositoryTask&&['blocked','failed'].includes(receipt.state))receipt=await recoverCompletedPackage(env.DB,id,repositoryTask,receipt);
+    // A missing result can coincide with publication. Only retry a timed-out
+    // lease after the durable ledger identifies this slice as still implementing.
+    if(receipt?.reason==='container_result_timeout'&&receipt.result?.credentialRecovery){
+      const implementing=await env.DB.prepare(`SELECT 1 FROM repository_records WHERE key=?
+        AND json_extract(value,'$.state')='running' AND json_extract(value,'$.slice')=?
+        AND json_type(value,'$.intent') IS NULL`).bind('execution:'+id,repositoryTask?.executionSlice??null).first();
+      receipt={...receipt,result:{...receipt.result,deadlineImplementationVerified:Boolean(implementing)}};
+    }
     // Includes a cached legacy receipt if a delivery straddled deployment.
     const state=repositoryTask&&receipt.reason==='execution_timeout'&&receipt.result?.containerStopped===true?'failed':receipt.state;
     let result=receipt.result;

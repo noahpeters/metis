@@ -67,7 +67,7 @@ Tasks without that field retain the standalone execution behavior.
 - **Ready** shows approved tasks awaiting eligibility and transient retry waits. Cards show the waiting reason.
 - **Running** shows queued and running attempts, including recoverable publication work.
 - **Needs Human** shows blocked or failed attempts and publication prerequisites requiring intervention.
-- **Completed** shows implementations with a successfully published PR or diff review. Review requests, failed checks, human merge, and pending, failed, unknown or unconfigured deployment keep the task here. Review problems and their required actions remain available in task details. Métis never merges reviews automatically.
+- **Completed** shows implementations with a successfully published PR or diff review. Open reviews remain visible until the provider confirms integration. Landed GitHub and Cabinitron changes leave the board and its counts, including recovered reviews. The task record continues to track deployment. Review problems and their required actions remain available in task details. Métis never merges reviews automatically.
 
 Cards and task rows open the same task drawer. Métis continues refreshing review,
 checks, integration and deployment through configured repository tracking, at most
@@ -75,7 +75,7 @@ once per review every ten minutes. A new receipt positively confirming successfu
 required deployment of the exact nonempty integration revision automatically
 archives the task. Merge alone cannot archive it. For GitHub repositories, configure
 required deployment workflows and grant the installed GitHub App Actions read
-access. Unknown or missing deployment evidence keeps the task in Completed.
+access. Unknown or missing deployment evidence keeps the landed task available in Tasks for release follow-up.
 
 Automatic archival retains task, attempt, review, deployment and audit history,
 records the confirming publication evidence, and removes the task from active
@@ -205,10 +205,10 @@ checkin or pending artifact credential revocation. Unknown reason codes require
 intervention. An execution timeout is not permission to restart an entire task;
 repository continuation uses its checkpointed slice identity and cleanup evidence.
 
-A sliced repository attempt whose process exited can receive one automatic retry
+A sliced repository attempt whose process exited or whose accepted result poll reached its deadline can receive one automatic retry
 per recovery window when its final broker return is unconfirmed. The supervisor
 must confirm shutdown and record both the broker lease expiry and signed repository
-capability expiry. Any Artifacts grant must also have confirmed closure. Dispatch
+capability expiry. After a poll deadline, the durable execution record must still identify that slice as implementing. Any Artifacts grant must also have confirmed closure. Dispatch
 waits until both expiries have passed, within the existing recovery budget.
 The retry has a new attempt identity and requests a fresh validated credential.
 The original unconfirmed return stays in its receipt. Missing evidence or a

@@ -1,3 +1,4 @@
+import {taskAttachments} from './task-attachments.mjs';
 import {dashboardForIdentity} from './dashboard.mjs';
 import { WorkerEntrypoint, WorkflowEntrypoint } from 'cloudflare:workers';
 import worker from './index.mjs';
@@ -23,6 +24,8 @@ export default class MetisControlPlane extends WorkerEntrypoint {
   async repositoryAdministration(email, method, body, taskChoices, discovery) {
     return rpcResult(await repositoryAdministration(email, method, body, this.env, taskChoices, discovery));
   }
+
+  taskFiles(email,request) { return taskAttachments(email,request,this.env); }
 
   async nativeTasks(email, method, path, body, repositoryBinding, query = null, archival = 'unarchived', queue = {}) {
     return rpcResult(await nativeTasksForIdentity(email, method, path, body, this.env, repositoryBinding, {...queue,query,archival}));

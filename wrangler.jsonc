@@ -13,6 +13,7 @@
       "migrations_dir": "migrations"
     }
   ],
+  "r2_buckets": [{"binding": "TASK_ATTACHMENTS", "bucket_name": "metis-task-attachments"}],
   "queues": {
     "producers": [
       {
