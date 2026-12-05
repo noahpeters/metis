@@ -56,6 +56,10 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
                 repositories:results.map(row=>({...JSON.parse(row.settings_json),version:row.version,adapter:"github",configured:true})),
               };
             }
+            inspectRecoveredReview(input) {
+              if (input.id!=='c'.repeat(32)||input.head!=='b'.repeat(40)||!input.pathsHash)throw Error('Unexpected review');
+              return {state:'in_review'};
+            }
             validateRepositoryRegistration() { return {ok:true}; }
             discoverRepositoryTrackingOptions({repository}) {
               return repository==='example/missing'
@@ -539,6 +543,26 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   assert.equal((await db.prepare("SELECT count(*) AS n FROM native_task_attempts WHERE task_id=?").bind(boardTask).first()).n,1);
   const audit=await db.prepare("SELECT actor,created_at FROM native_task_history WHERE task_id=? AND kind='unblocked'").bind(boardTask).first();
   assert.equal(audit.actor,'tester@from-trees.com');assert.ok(audit.created_at);
+
+  const recoveredTask=crypto.randomUUID(),recoveredAttempt=crypto.randomUUID();
+  const recoveredSource={repository:'from-trees/cabinitron',adapter:'artifacts',ref:'main'},base='a'.repeat(40);
+  await db.batch([
+    db.prepare("INSERT INTO native_tasks(id,title,instructions,data_json,phase,created_by) VALUES (?,'Recovered design tools','Verify review',?,'ready',?)").bind(recoveredTask,JSON.stringify({repositoryBinding:'cabinitron'}),email),
+    db.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor,result_json) VALUES (?,'Saved task','blocked','codex',?)").bind(recoveredAttempt,JSON.stringify({containerStopped:true,credentialCheckin:'unconfirmed'})),
+    db.prepare("INSERT INTO native_task_attempts(id,task_id,requested_by) VALUES (?,?,?)").bind(recoveredAttempt,recoveredTask,email),
+    db.prepare("INSERT INTO repository_records(key,value) VALUES (?,?)").bind('execution:'+recoveredAttempt,JSON.stringify({snapshot:{source:recoveredSource,revision:base},previousCheckpoint:{source:recoveredSource,baseRevision:base,changes:[{path:'server/mcp.ts'}]}}))
+  ]);
+  await page.goto('https://localhost/tasks/'+recoveredTask);
+  const reviewInput=page.getByLabel('Native review ID',{exact:true});
+  await page.getByText('Attach recovered Cabinitron review',{exact:true}).waitFor();
+  if(!await reviewInput.isVisible())await page.getByText('Attach recovered Cabinitron review',{exact:true}).click();
+  await reviewInput.fill('c'.repeat(32));
+  await page.getByLabel('Reviewed commit',{exact:true}).fill('b'.repeat(40));
+  await page.getByRole('button',{name:'Verify and attach review'}).click();
+  await page.getByRole('link',{name:'Open Cabinitron review'}).waitFor();
+  await page.reload();
+  assert.equal(await page.getByRole('link',{name:'Open Cabinitron review'}).getAttribute('href'),'https://cabinitron.com/reviews?diff='+'c'.repeat(32));
+  assert.equal((await db.prepare('SELECT state FROM standalone_tasks WHERE id=?').bind(recoveredAttempt).first()).state,'blocked');
 
   const heldTask=crypto.randomUUID(),heldAttempt=crypto.randomUUID();
   await db.batch([

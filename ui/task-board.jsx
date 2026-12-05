@@ -81,6 +81,7 @@ export function TaskBoard({ onOpenTask, refreshKey }) {
                 <span>{card.queued_rework?'Queued rework · '+card.state:card.state}{card.waiting_reason ? ' · '+waitingReasonLabel(card.waiting_reason, 'Waiting: ') : ''}</span>
                 {card.credential_observation && <span>{credentialLabel(card.credential_observation)}{card.credential_observation.waitMs != null && ` Credential wait ${Math.round(card.credential_observation.waitMs / 1000)}s; phase recorded ${Math.max(0, Math.round((Date.now() - card.credential_observation.updatedAt) / 1000))}s ago.`}</span>}
                 {!card.credential_observation && card.last_credential_wait && <span>{credentialLabel(card.last_credential_wait)} Last checkout {Math.round(card.last_credential_wait.waitMs / 1000)}s.{card.retry_at && ` Retry eligible after ${new Date(card.retry_at * 1000).toLocaleString()}.`}</span>}
+                {card.publication?.source === 'operator_recovery' && <span>Cabinitron review · {card.publication.state.replaceAll('_',' ')}</span>}
                 {card.publication?.state === 'recovering' && <span>Automatic review publication recovery</span>}
                 {card.publication?.detail?.requiredAction &&
                   <span>{card.publication.detail.message} {card.publication.detail.requiredAction}</span>}

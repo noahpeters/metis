@@ -1,0 +1,112 @@
+import {cabinitronRepository} from './repository-adapters/ui-evidence.mjs';
+
+const revision=/^[a-f0-9]{40}$/;
+const reviewId=/^[a-f0-9]{32}$/;
+const origin='https://cabinitron.com';
+const fail=(message,status)=>Response.json({error:{message}},{status});
+const boundedPaths=paths=>Array.isArray(paths)&&paths.length>0&&paths.length<=5000&&paths.every(p=>typeof p==='string'&&p.length>0&&p.length<=4096);
+
+async function pathDigest(paths){
+  const bytes=new TextEncoder().encode(JSON.stringify([...paths].sort()));
+  const digest=await crypto.subtle.digest('SHA-256',bytes);
+  return Array.from(new Uint8Array(digest),byte=>byte.toString(16).padStart(2,'0')).join('');
+}
+
+// This RPC can only read a native diff and Cabinitron's own production observation.
+export async function inspectRecoveredReview(service,{id,head,base,taskId,pathsHash}){
+  if(!reviewId.test(id)||!revision.test(head)||!revision.test(base)||!/^[a-f0-9]{64}$/.test(pathsHash))throw Error('Invalid review identity');
+  async function read(path){
+    const response=await service.fetch(new Request('https://review.internal/reviews/'+path,{headers:{'X-Review-Actor':'service:metis'},signal:AbortSignal.timeout(12000)}));
+    if(!response.ok)throw Error('Native review lookup unavailable');
+    return response.json();
+  }
+  const {revision:row,check,passed,release}=await read(id);
+  const files=row?.files?.map(file=>typeof file==='string'?file:file.path);
+  if(row?.id!==id||row.head!==head||row.base!==base||!boundedPaths(files)||
+    await pathDigest(files)!==pathsHash||
+    !row.description?.includes('https://metis.from-trees.com/tasks/'+taskId))return {state:'mismatch'};
+
+  const exact=check?.output?.commit===head&&check.output.base===base&&check.output.ref==='refs/heads/'+row.branch;
+  if(['closed','superseded'].includes(row.status))return {state:'closed'};
+  if(exact&&check.output.status==='failed')return {state:'checks_failed'};
+  if(row.status!=='landed'||!row.approvedBy||!passed||!exact||check.status!=='complete'||check.output.status!=='passed')return {state:'in_review'};
+  if(release?.status==='deployed'&&typeof release.version==='string'&&release.version)return {state:'deployed',deployedRevision:head};
+  // Batches deploy their integration commit. Verify that the same commit is on
+  // main, contains the reviewed head, and was successfully released by Cabinitron.
+  const snapshot=await read('state');
+  const main=snapshot?.main,age=Date.now()-Date.parse(snapshot?.checkedAt);
+  if(revision.test(main)&&age>=0&&age<120000&&!snapshot.repositoryError&&!snapshot.productionError&&!snapshot.releaseError&&
+    snapshot.observedHeads?.includes(head)&&snapshot.included?.[main]?.includes(head)&&
+    snapshot.release?.status==='deployed'&&typeof snapshot.release.version==='string'&&snapshot.release.version&&
+    snapshot.workers?.length&&snapshot.workers.every(worker=>Array.isArray(worker.versions)&&worker.versions.length&&
+      worker.versions.every(version=>version.head===main&&typeof version.id==='string'&&version.id.length>0&&Number.isFinite(version.percentage)&&version.percentage>0)&&
+      worker.versions.reduce((total,version)=>total+version.percentage,0)===100)){
+    return {state:'deployed',deployedRevision:main};
+  }
+  return {state:'awaiting_deployment'};
+}
+
+const latest="(SELECT a.id FROM native_task_attempts a WHERE a.task_id=t.id ORDER BY a.created_at DESC,a.rowid DESC LIMIT 1)";
+const eligible=`t.archived_at IS NULL AND t.phase='ready' AND t.scheduling_blocker_json IS NULL
+  AND json_extract(t.data_json,'$.repositoryBinding')='cabinitron' AND s.state IN ('blocked','failed')
+  AND (json_extract(s.result_json,'$.containerStopped')=1 OR json_extract(s.result_json,'$.runnerRetired')=1)
+  AND t.manual_unblocked_attempt_id IS NOT s.id
+  AND NOT EXISTS(SELECT 1 FROM native_task_attempts a WHERE a.id=s.id AND a.retry_at IS NOT NULL)
+  AND NOT EXISTS(SELECT 1 FROM native_rework_requests q WHERE q.task_id=t.id AND q.state='queued')`;
+async function checkpoint(db,taskId,attemptId){
+  const row=await db.prepare(`SELECT json_extract(r.value,'$.snapshot.revision') AS base,
+    json_extract(r.value,'$.snapshot.source.repository') AS repository,json_extract(r.value,'$.snapshot.source.adapter') AS adapter,
+    json_extract(r.value,'$.snapshot.source.ref') AS ref,
+    COALESCE(json_extract(r.value,'$.changeSet'),json_extract(r.value,'$.previousCheckpoint')) AS changes
+    FROM native_tasks t JOIN standalone_tasks s ON s.id=${latest} JOIN repository_records r ON r.key='execution:'||s.id
+    WHERE t.id=? AND s.id=? AND ${eligible}`).bind(taskId,attemptId).first();
+  if(row?.repository!==cabinitronRepository||row.adapter!=='artifacts'||row.ref!=='main'||!revision.test(row.base))return null;
+  const manifest=JSON.parse(row.changes);
+  if(manifest?.baseRevision!==row.base||manifest.source?.repository!==row.repository||manifest.source.adapter!=='artifacts'||manifest.source.ref!=='main')return null;
+  const paths=manifest.changes?.map(change=>change.path);
+  return boundedPaths(paths)?{base:row.base,pathsHash:await pathDigest(paths)}:null;
+}
+
+export async function attachRecoveredReview(env,task,input,actor){
+  const {review_id:id,review_head:head,attempt_id:attemptId}=input;
+  if(typeof id!=='string'||!reviewId.test(id)||typeof head!=='string'||!revision.test(head)||typeof attemptId!=='string')return fail('Enter the native review ID and its full revision.',400);
+  const existing=JSON.parse(task.recovered_review_json??'null');
+  if(existing?.id===id&&existing.head===head&&existing.attemptId===attemptId)return Response.json({id:task.id});
+  if(existing?.state==='deployed'||task.version!==input.version)return fail('Refresh this task before attaching a review.',409);
+  const source=await checkpoint(env.DB,task.id,attemptId);
+  if(!source)return fail('Recovery requires the latest stopped Cabinitron attempt and its saved change manifest.',409);
+  let observation;
+  try{observation=await env.CODEX_RUNTIME.inspectRecoveredReview({taskId:task.id,id,head,...source});}
+  catch{return fail('Cabinitron could not verify this review. Try again when the review service is available.',503);}
+  if(!['in_review','awaiting_deployment','deployed'].includes(observation.state))return fail('The native review must match the task link, base, changed paths and submitted revision, with no failed or closed review.',409);
+  const receipt={id,head,...source,attemptId,actor,url:origin+'/reviews?diff='+id,...observation};
+  const result=await env.DB.batch([
+    env.DB.prepare(`UPDATE OR IGNORE native_tasks SET recovered_review_json=?,review_checked_at=unixepoch(),version=version+1,updated_at=unixepoch()
+      WHERE id IN (SELECT t.id FROM native_tasks t JOIN standalone_tasks s ON s.id=${latest}
+      WHERE t.id=? AND t.version=? AND s.id=? AND ${eligible})`).bind(JSON.stringify(receipt),task.id,input.version,attemptId),
+    env.DB.prepare("INSERT INTO native_task_history(task_id,attempt_id,kind,actor,evidence_json) SELECT ?,?,'recovered_review_attached',?,? WHERE changes()=1")
+      .bind(task.id,attemptId,actor,JSON.stringify(receipt))
+  ]);
+  return result[0].meta.changes?Response.json({id:task.id}):fail('The task changed or this review is already attached elsewhere.',409);
+}
+
+export async function refreshRecoveredReviews(env){
+  const {results}=await env.DB.prepare(`SELECT id,recovered_review_json FROM native_tasks WHERE recovered_review_json IS NOT NULL
+    AND json_extract(recovered_review_json,'$.state')!='deployed' AND review_checked_at<=unixepoch()-60 ORDER BY review_checked_at,id LIMIT 5`).all();
+  for(const row of results){
+    const old=row.recovered_review_json,receipt=JSON.parse(old);
+    // Reserve a polling turn even on outages so one unreachable review cannot starve the rest.
+    const claimed=await env.DB.prepare('UPDATE native_tasks SET review_checked_at=unixepoch() WHERE id=? AND recovered_review_json=? AND review_checked_at<=unixepoch()-60').bind(row.id,old).run();
+    if(!claimed.meta.changes)continue;
+    let observation;
+    try{observation=await env.CODEX_RUNTIME.inspectRecoveredReview({taskId:row.id,id:receipt.id,head:receipt.head,base:receipt.base,pathsHash:receipt.pathsHash});}
+    catch{continue;}
+    if(observation.state===receipt.state)continue;
+    const updated={...receipt,...observation};
+    await env.DB.batch([
+      env.DB.prepare('UPDATE native_tasks SET recovered_review_json=?,version=version+1,updated_at=unixepoch() WHERE id=? AND recovered_review_json=?').bind(JSON.stringify(updated),row.id,old),
+      env.DB.prepare("INSERT INTO native_task_history(task_id,attempt_id,kind,actor,evidence_json) SELECT ?,?,'recovered_review_observed','scheduler',? WHERE changes()=1")
+        .bind(row.id,receipt.attemptId,JSON.stringify(updated))
+    ]);
+  }
+}

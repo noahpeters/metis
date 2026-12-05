@@ -1,5 +1,6 @@
 import {authenticateNoteWorker,taskNotes} from './task-notes.mjs';
 import {chatgptMcp} from './chatgpt-mcp.mjs';
+import {refreshRecoveredReviews} from './recovered-cabinitron-review.mjs';
 import { scheduleBoardObservations } from './native-task-board.mjs';
 import { executeNativeAttempt, flushNativeOutbox, reconcileNativeRunnerStops, reconcileStandaloneReleaseSlots, expireUnstartedForceRuns, reconcileNativeTasks } from './native-tasks.mjs';
 import { executeRepositoryPublication, flushRepositoryPublications } from './repository-publication.mjs';
@@ -73,6 +74,7 @@ export default {
       ['Unstarted force runs', expireUnstartedForceRuns],
       ['Native runner reconciliation', reconcileNativeRunnerStops],
       ['Standalone runner reconciliation', reconcileStandaloneReleaseSlots],
+      ['Recovered review observation', refreshRecoveredReviews],
       ['Native scheduler', reconcileNativeTasks],
       ['Native task', flushNativeOutbox],
       ['Repository observation scheduling', scheduleBoardObservations],
