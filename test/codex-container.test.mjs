@@ -106,6 +106,26 @@ test('repository event streaming rejects credential echoes and keeps a per-recor
   }
 });
 
+test('read-only planning can work past 90 seconds and still stops at its planning deadline',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {promise:started,resolve:ready}=Promise.withResolvers();
+  let kills=0;
+  const spawnProcess=()=>{
+    const child=new EventEmitter();
+    child.stdout=new PassThrough();child.stderr=new PassThrough();child.stdin=new PassThrough();
+    child.kill=()=>{kills++;child.emit('close',-1);return true;};
+    ready();return child;
+  };
+  const pending=runCodex({taskId:'planner',instructions:'Plan the change',verification:'intake_plan_v1'},auth,{spawnProcess});
+  await started;
+  t.mock.timers.tick(90001);
+  assert.equal(kills,0);
+  t.mock.timers.tick(150000);
+  const receipt=await pending;
+  assert.equal(kills,1);
+  assert.equal(receipt.reason,'execution_timeout');
+});
+
 test('execution limits retain the first fixed failure category and clean up subscription auth',async t=>{
   for(const first of ['timeout','output'])await t.test(first,async t=>{
     t.mock.timers.enable({apis:['setTimeout']});

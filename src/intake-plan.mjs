@@ -1,3 +1,7 @@
+// Keep enough time after the planning turn to persist attachments and return its final credential.
+export const intakeTurnMs = 4 * 60_000;
+export const intakeRequestMs = intakeTurnMs + 60_000;
+
 // Shared between the read-only planner and the control plane. Only these fields
 // may enter the persistent comment or the implementation prompt.
 export const intakeSchema={
