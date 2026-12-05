@@ -261,17 +261,20 @@ provider error bodies and model prompts are not logged.
 
 ## Package registry access
 
-The canonical Métis GitHub and Cabinitron Artifacts bindings give Codex shell
-commands access to `registry.npmjs.org` through the pinned CLI's network proxy.
-Task inputs and repository registrations cannot edit this policy. The allowlist
-excludes the container's own endpoints and other public hosts.
+Every GitHub and Cloudflare Artifacts implementation repository receives access to
+`registry.npmjs.org` through the pinned CLI's network proxy. Registration needs no
+package setting. Read-only diagnostics and standalone jobs retain their own profiles.
 
-Checkpoints retain manifest and lockfile edits. Before verification, run
-`npm ci` in Métis or `pnpm install --frozen-lockfile` in Cabinitron to recreate
-ignored dependencies from the checkout or restored lockfile. The runner image
-includes the pnpm version pinned by Cabinitron. Cabinitron's workspace also has
-the pinned source commit as a local Git baseline for `pnpm test:changed`. This
-checkout has no provider remote or Git credentials.
+Each fresh implementation workspace installs root npm or pnpm dependencies after
+restoring its source and any saved edits. npm uses `ci` with a lockfile and
+`install --no-package-lock` without one. pnpm uses its frozen lockfile when
+available. Repositories without a Node manifest skip this step. Workspaces that
+declare a different package manager can run their own setup using the same registry.
+The installer runs under the same registry-only shell policy with a private,
+credential-free home. An unsuccessful install is reported to the agent so it can
+diagnose the problem and retry. Newly generated node_modules files are excluded
+from source checkpoints. Cabinitron and FTOPS retain their existing local Git
+baseline for repository checks.
 
 ## UI capture, media and rework
 

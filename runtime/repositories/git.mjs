@@ -156,7 +156,7 @@ export class GitRepository {
     const before=await this.files(snapshot);
     return this.repository(snapshot.revision,async root=>{
       await this.run(['-C',root,'read-tree',snapshot.revision]);
-      const paths=(await this.run(['--git-dir='+root,'--work-tree='+workspace,'ls-files','--cached','--others','--exclude-standard','-z'])).toString().split('\0').filter(Boolean);check(paths.length<=this.maxFiles,'repository_file_limit');
+      const paths=(await this.run(['--git-dir='+root,'--work-tree='+workspace,'ls-files','--cached','--others','--exclude-standard','--exclude=node_modules/','-z'])).toString().split('\0').filter(Boolean);check(paths.length<=this.maxFiles,'repository_file_limit');
       const originals=new Map(before.map(f=>[f.path,f])),changes=[];let total=0;
       for(const path of [...new Set([...originals.keys(),...paths])].sort()){
         const prior=originals.get(path);if(!prior&&excludePaths.includes(path))continue;

@@ -186,7 +186,9 @@ test('Cabinitron enrollment admits machine publication and only the isolated pub
  f.env.REPOSITORY_PROVIDERS_JSON=JSON.stringify({...JSON.parse(f.env.REPOSITORY_PROVIDERS_JSON),cabinitron_alias:{
    source,remote,origin:'https://reviews.example',store:f.config.store,session:'fixture',
  }});
- assert.equal((await prepareRepositoryExecution(f.env,'cabinitron_alias',admitted)).packageRegistry,undefined);
+ const alias=await prepareRepositoryExecution(f.env,'cabinitron_alias',admitted);
+ assert.equal(alias.packageRegistry,'npm');
+ assert.equal(alias.localBaseline,undefined);
  const authority={source,remote},assignment={...claims,binding:'cabinitron',source,repositoryAuthority:authority};
  const execution=await prepareRepositoryExecution(f.env,'cabinitron',assignment);
  assert.equal(execution.reviewOrigin,'https://cabinitron.com');
@@ -371,19 +373,15 @@ test('only the FTOPS implementation binding receives its local migration baselin
  assert.equal((await prepareRepositoryExecution(f.env,'ftops',{...task,readOnlyDiagnostic:true})).localBaseline,undefined);
 });
 
-for(const [binding,repository] of [['ftops','noahpeters/ftops'],['credential-broker','from-trees/credential-broker'],['metis','noahpeters/metis'],['h2','noahpeters/H2']])test(binding+' npm registry access is selected by the approved repository and binding, outside task data',async t=>{
- const f=fixture(t),source={adapter:'github',repository,ref:'main'};
- const enrolled={...f.config,source,remote:'https://github.com/'+repository+'.git'};
- const task={...claims,packageRegistry:'npm'};
- f.env.REPOSITORY_PROVIDERS_JSON=JSON.stringify({[binding]:enrolled,example:f.config,alias:enrolled});
- assert.equal((await prepareRepositoryExecution(f.env,binding,task)).packageRegistry,'npm');
- assert.equal((await prepareRepositoryExecution(f.env,'example',task)).packageRegistry,undefined);
- assert.equal((await prepareRepositoryExecution(f.env,'alias',task)).packageRegistry,undefined);
- f.env.REPOSITORY_PROVIDERS_JSON=JSON.stringify({[binding]:f.config});
- assert.equal((await prepareRepositoryExecution(f.env,binding,task)).packageRegistry,undefined);
- f.env.REPOSITORY_PROVIDERS_JSON=JSON.stringify({[binding]:{...enrolled,readOnlyDiagnostic:true}});
- const diagnostic=await prepareRepositoryExecution(f.env,binding,{...task,readOnlyDiagnostic:true});
+test('new implementation repositories inherit npm access and diagnostics retain their execution profile',async t=>{
+ const f=fixture(t);
+ // An arbitrary new binding exercises the default without a repository-specific enrollment.
+ f.env.REPOSITORY_PROVIDERS_JSON=JSON.stringify({new_project:f.config,diagnostic:{...f.config,readOnlyDiagnostic:true}});
+ const implementation=await prepareRepositoryExecution(f.env,'new_project',claims);
+ assert.equal(implementation.packageRegistry,'npm');
+ const diagnostic=await prepareRepositoryExecution(f.env,'diagnostic',{...claims,readOnlyDiagnostic:true,packageRegistry:'npm'});
  assert.equal(diagnostic.packageRegistry,undefined);
+ await assert.rejects(prepareRepositoryExecution(f.env,'not_registered',claims));
 });
 
 test('read-only worker confirms the recorded PR, target, checks, and exact deployment without a runner',async t=>{

@@ -163,7 +163,7 @@ export const npmRegistrySandboxOverrides=Object.freeze([
   'permissions.metis-npm={ extends = ":workspace", network = { enabled = true, mode = "full", allow_local_binding = false, allow_upstream_proxy = false, enable_socks5 = false, domains = { "registry.npmjs.org" = "allow" } } }',
 ]);
 
-export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=90000,idleTimeoutMs,workspacePath,onProgress,onCredentialSnapshot,captureCommandOutput=false,packageRegistry,notesFetch=fetch}={}) {
+export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=90000,idleTimeoutMs,workspacePath,onProgress,onCredentialSnapshot,captureCommandOutput=false,packageRegistry,pnpmStore,notesFetch=fetch}={}) {
   let auth;
   try {auth=validateSubscriptionAuth(rawAuth);} catch {return {state:'blocked',reason:'subscription_auth_required'};}
   const root=await mkdtemp('/tmp/metis-codex-');
@@ -217,6 +217,10 @@ export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=90000,
     }
     if(task.repositoryBinding&&packageRegistry==='npm'){
       environment.npm_config_cache=join(root,'npm-cache');
+      if(pnpmStore){
+        environment.pnpm_config_store_dir=pnpmStore;
+        args.push('-c','shell_environment_policy.set.pnpm_config_store_dir='+JSON.stringify(pnpmStore));
+      }
       args.push(...npmRegistrySandboxOverrides.flatMap(value=>['-c',value]),
         '-c','projects.'+JSON.stringify(workspace)+'.trust_level="untrusted"');
     }else args.push('--sandbox','workspace-write');
