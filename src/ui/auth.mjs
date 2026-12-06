@@ -3,13 +3,17 @@ export function emailAllowed(email, domain = "from-trees.com") {
   return normalized.endsWith(`@${domain}`) && normalized.slice(0, -(domain.length + 1)).length > 0;
 }
 
-export async function authenticate(request, env) {
-  if (env.ENVIRONMENT === "local" && env.LOCAL_AUTH_ENABLED === "true") {
-    if (!env.LOCAL_AUTH_EMAIL || !emailAllowed(env.LOCAL_AUTH_EMAIL)) throw new Error("Invalid local identity configuration");
-    return { email: env.LOCAL_AUTH_EMAIL.toLowerCase(), subject: "local-development" };
-  }
-  if (env.LOCAL_AUTH_ENABLED === "true") throw new Error("Local authentication is forbidden outside local development");
-  const email = request.headers.get("Cf-Access-Authenticated-User-Email");
-  if (!emailAllowed(email)) throw new Error("Identity is not authorized");
-  return { email: email.toLowerCase(), subject: "cloudflare-access" };
+// The verified Custos address and existing Métis account can be different.
+export function mappedAccount(env, subject) {
+  if (typeof subject !== 'string' || !subject) return null;
+  const accounts = JSON.parse(env.CUSTOS_IDENTITIES ?? '{}');
+  const account = Object.hasOwn(accounts, subject) && accounts[subject];
+  if (!account || typeof account.custosEmail !== 'string' || !account.custosEmail ||
+      typeof account.email !== 'string' || !emailAllowed(account.email)) return null;
+  return { subject, email: account.email.trim().toLowerCase(), custosEmail: account.custosEmail };
+}
+
+export function identity(env, subject, verifiedEmail) {
+  const account = mappedAccount(env, subject);
+  return account && account.custosEmail === verifiedEmail ? account : null;
 }

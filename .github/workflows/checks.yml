@@ -81,12 +81,20 @@ jobs:
       - uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: 1.16.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Validate the isolated legacy gate retirement configuration
+        run: |
+          terraform -chdir=infra/retire-access fmt -check
+          terraform -chdir=infra/retire-access init -lockfile=readonly
+          terraform -chdir=infra/retire-access validate
       - name: Terraform format
         run: terraform -chdir=infra/production fmt -check
       - name: Initialize Terraform
         run: terraform -chdir=infra/production init
-      - name: Discover existing Access applications and attachment storage
-        run: node infra/production/import-existing-access.mjs
+      - name: Discover existing attachment storage
+        run: node infra/production/import-attachment-bucket.mjs
       - name: Validate infrastructure
         run: terraform -chdir=infra/production validate
       - name: Read-only production plan

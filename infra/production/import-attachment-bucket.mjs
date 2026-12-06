@@ -19,3 +19,9 @@ export async function importAttachmentBucket(accountId, apiToken, {request = fet
   const imported = run('terraform', tf(['import', '-input=false', address, `${accountId}/${bucket}/default`]), {stdio: 'inherit'});
   if (imported.status !== 0) throw Error('Could not import the verified task attachment bucket into release state.');
 }
+
+if (import.meta.main) {
+  const {TF_VAR_cloudflare_account_id: account, TF_VAR_cloudflare_api_token: token} = process.env;
+  if (!account || !token) throw Error('Missing production account or API credential');
+  await importAttachmentBucket(account, token);
+}

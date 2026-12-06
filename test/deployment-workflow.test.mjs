@@ -42,9 +42,17 @@ test("control-plane deployments retain dashboard-managed encrypted secrets", () 
   assert.match(config, /"keep_vars": true/);
 });
 
-test("Access discovery uses the provider-v5 account-qualified import ID", () => {
-  const source = readFileSync("infra/production/import-existing-access.mjs", "utf8");
-  assert.match(source, /`accounts\/\$\{accountId\}\/\$\{matches\[0\]\.id\}`/);
+test("cutover checks both isolated Access destinations and runs after UI deployment", async () => {
+  const {owned} = await import('../infra/retire-access/retire.mjs');
+  const expected = {id: 'fixture', name: 'Metis MCP', domain: 'metis-mcp.from-trees.com'};
+  const app = {...expected, type: 'self_hosted', destinations: [{type: 'public', uri: expected.domain}]};
+  assert.ok(owned(app, expected));
+  assert.equal(owned({...app, id: 'other'}, expected), false);
+  assert.equal(owned({...app, self_hosted_domains: ['other.example']}, expected), false);
+  assert.equal(owned({...app, destinations: [...app.destinations, {type: 'public', uri: '*.from-trees.com'}]}, expected), false);
+  const workflow = readFileSync('.github/workflows/ci.yml', 'utf8');
+  assert.ok(workflow.indexOf('scripts/check-custos.mjs registration') < workflow.indexOf('npm run deploy:ui:production'));
+  assert.ok(workflow.indexOf('npm run deploy:ui:production') < workflow.indexOf('infra/retire-access/retire.mjs'));
 });
 
 test('fresh release state imports the existing attachment bucket and accepts only a verified missing bucket for creation',async()=>{

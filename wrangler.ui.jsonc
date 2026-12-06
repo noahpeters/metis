@@ -10,6 +10,7 @@
     { "pattern": "metis-mcp.from-trees.com", "custom_domain": true }
   ],
   "assets": { "directory": "./ui-assets", "binding": "ASSETS", "run_worker_first": true },
+  "secrets": { "required": ["CUSTOS_CLIENT_SECRET", "CUSTOS_IDENTITIES", "CUSTOS_INTROSPECTION_SECRET"] },
   "services": [{ "binding": "CONTROL_PLANE", "service": "metis-control-plane" }],
   "vars": { "ENVIRONMENT": "production", "LOCAL_AUTH_ENABLED": "false" }
 }

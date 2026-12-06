@@ -16,25 +16,9 @@ Human review, merge, and deployment continue through the existing workflow.
 
 ## Configure the direct connection
 
-The reviewed production workflow provisions the dedicated Cloudflare Access
-application on **metis-mcp.from-trees.com** through Terraform. It enables
-[Managed OAuth](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/managed-oauth/),
-restricts client redirects to ChatGPT and authorizes the operator declared in
-`infra/production/main.tf`. After apply, GitHub Actions passes the issuer, app
-audience and operator to Wrangler for the **metis-ui** Worker. Repository
-management additionally requires membership in **REPOSITORY_ADMIN_EMAILS** on
-the control plane.
+Métis publishes its OAuth protected-resource metadata on **metis-mcp.from-trees.com**. Connect **https://metis-mcp.from-trees.com/mcp** in ChatGPT with the registered public client **metis-chatgpt**. Sign in at **signin.from-trees.com** and authorize the **metis:operate** scope. Reconnect an existing installation after the issuer changes.
 
-After the merge deployment and discovery check pass, connect
-**https://metis-mcp.from-trees.com/mcp** as a custom MCP server using OAuth.
-OpenAI documents custom-server setup on ChatGPT web. Verify that the installed
-integration can be selected and tools can be called from ordinary ChatGPT on
-iPhone before using that workflow with task data.
-
-Access issues and validates the client's OAuth access token. The Worker verifies
-the resulting signed Access assertion against the configured issuer and audience,
-checks the operator identity, then calls the private service binding. Each action
-uses the operator identity and the same versions and eligibility rules as the UI.
+Custos checks whether the signed-in person may delegate the operator tools. For each MCP call, Métis introspects the token with Custos and resolves the consenting subject to the existing Métis operator. Repository management additionally requires membership in **REPOSITORY_ADMIN_EMAILS** on the control plane. See [Métis enrollment and cutover](custos.md).
 
 Verify with a synthetic task in a test environment. Fetch available tools, create
 a Draft task, read its stable task link, and inspect its attempt list for zero

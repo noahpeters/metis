@@ -1,6 +1,6 @@
 # Native task workspace
 
-Métis owns and runs tasks through the Cloudflare Access-protected **Tasks** page.
+Métis owns and runs tasks through the Custos-protected **Tasks** page.
 Use **Filter by repository binding** to see the latest tasks for a repository
 alias or standalone work. Historical task bindings remain available.
 
@@ -289,7 +289,7 @@ Content-Type: application/json
 ```
 
 The automation must resolve the recorded condition first and use its verified
-allowed organization identity through the existing Access-protected API. Trusted
+allowed organization identity through the existing Custos-protected API. Trusted
 internal services may use the existing `CONTROL_PLANE.nativeTasks(email, 'POST',
 '/api/tasks/'+id+'/unblock', body)` binding with the authenticated actor identity;
 never trust an actor email supplied by an unverified external caller. No new
@@ -429,7 +429,7 @@ when timestamps coincide or comments arrive concurrently. Follow `next` until
 null. Task detail and MCP `get_task` advertise the retrieval mechanism.
 
 Human MCP exposes `list_task_notes` and `append_task_note` through the existing
-Access-protected endpoint. Native workers receive an automatically provisioned,
+Custos-protected endpoint. Native workers receive an automatically provisioned,
 private per-attempt bearer and the existing `PUBLIC_BASE_URL` endpoint
 `/v1/task-notes/mcp`. No additional API key, operator login or interactive approval
 is needed. The bearer authorizes only note listing/appending for that attempt's
