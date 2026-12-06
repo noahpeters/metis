@@ -2421,7 +2421,13 @@ test('a retired ambiguous attempt attaches a rebased review only with its own ve
   const attach=()=>f.action(task,'attach-review',{attempt_id:attempt,review_id:'d'.repeat(32),review_head:'c'.repeat(40),review_base:base});
   assert.equal((await attach()).status,409);
   add.run('checkpoint:'+attempt+':2',JSON.stringify({status:'saved',executionSlice:2}));
+  f.sql.exec("CREATE TRIGGER interrupt_attachment BEFORE UPDATE OF recovered_review_json ON native_tasks BEGIN SELECT RAISE(ABORT,'interrupted attachment'); END;");
+  await assert.rejects(attach,/interrupted attachment/);
+  assert.equal(f.sql.prepare("SELECT count(*) AS n FROM native_task_history WHERE task_id=? AND kind='recovered_review_attached'").get(task).n,0);
+  f.sql.exec('DROP TRIGGER interrupt_attachment');
   assert.equal((await attach()).status,200);
+  assert.equal((await attach()).status,200);
+  assert.equal(f.sql.prepare("SELECT count(*) AS n FROM native_task_history WHERE task_id=? AND kind='recovered_review_attached'").get(task).n,1);
   assert.equal((await f.get(task)).task.recovered_review.checkpointAttemptId,attempt);
 });
 
