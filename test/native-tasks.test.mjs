@@ -3026,6 +3026,23 @@ test('verified conflict resolution closes queued work during a release without c
   const board=await (await f.request('GET','/board')).json();assert.ok(board.cards.some(c=>c.id===q.id&&c.lane==='completed'));
 });
 
+test('a deployed conflict-only review clears its own terminal blocker and archives after exact evidence',async t=>{
+  const {observeQueuedConflictResolutions}=await import('../src/native-rework.mjs');
+  const f=fixture(t),q=await submittedReworkTask(f),busy=await f.create();
+  await f.action(busy,'ready');await f.action(busy,'start',{attempt_id:crypto.randomUUID()});
+  await f.action(q.id,'rework',q.request);
+  const merge='c'.repeat(40);
+  const observe=revision=>f.sql.prepare("UPDATE standalone_tasks SET result_json=json_set(result_json,'$.repository.publication.observation',json(?)) WHERE id=?")
+    .run(JSON.stringify({review:{id:q.target.review.id,revision:q.target.review.revision,state:'integrated'},integration:{state:'integrated',revision:merge},deployment:{state:'succeeded',revision}}),q.attempt_id);
+  observe('b'.repeat(40));
+  f.sql.prepare("UPDATE standalone_tasks SET state='completed' WHERE id IN (SELECT id FROM native_task_attempts WHERE task_id=?)").run(busy);
+  await reconcileNativeTasks(f.env);assert.equal((await f.get(q.id)).task.state,'blocked');
+  await observeQueuedConflictResolutions(f.env);assert.equal((await f.get(q.id)).task.archived,false);
+  observe(merge);await observeQueuedConflictResolutions(f.env);
+  const detail=await f.get(q.id);
+  assert.equal(detail.rework_requests[0].state,'resolved');assert.equal(detail.task.archived,true);assert.equal(detail.attempts.length,1);
+});
+
 test('conflict recognition migration preserves existing queued and dispatched requests and their history',t=>{
   let expected;
   const f=fixture(t,{beforeConflictResolutionMigration(sql){
