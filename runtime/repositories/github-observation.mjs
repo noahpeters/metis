@@ -1,7 +1,7 @@
 import {unknownObservation} from './http.mjs';
 import {check} from './errors.mjs';
 
-export async function observeGithubReview(api,publication,{repository,requiredChecks=[],requiredDeploymentWorkflows=[],verifyTarget=false}){
+export async function observeGithubReview(api,publication,{repository,requiredChecks=[],requiredDeploymentWorkflows=[],verifyTarget=false,taskProof}){
   const observation=unknownObservation(publication);
   check(/^[1-9]\d*$/.test(String(publication.review.id)),'invalid_review_id');
   const base='/repos/'+repository;
@@ -10,6 +10,12 @@ export async function observeGithubReview(api,publication,{repository,requiredCh
     row.base?.ref===publication.targetRef&&row.base?.repo?.full_name===repository&&row.head?.repo?.full_name===repository&&
     ['open','closed'].includes(row.state)&&typeof row.merged==='boolean','provider_review_mismatch');
   const submitted=publication.review.revision;
+  if(taskProof){
+    const lines=typeof row.body==='string'?row.body.split(/\r?\n/):[];
+    check(row.draft===false&&row.head?.sha===submitted&&
+      lines.includes('Métis task: https://metis.from-trees.com/tasks/'+taskProof.taskId)&&
+      lines.includes('Métis brief SHA-256: '+taskProof.briefSha256),'provider_review_mismatch');
+  }
   if(row.head.sha!==submitted){
     // Human conflict resolution can advance the same PR before it merges.
     // Require proof that the PR on the enrolled target retained our commit.
