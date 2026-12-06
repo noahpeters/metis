@@ -4,8 +4,8 @@
 const path='http://container/artifacts-credential';
 export const artifactsDeliveryHeader='x-metis-artifacts-delivery';
 
-export function startArtifactsDelivery(container,{broker,request}) {
-  const key=crypto.randomUUID(),headers={[artifactsDeliveryHeader]:key};
+export function startArtifactsDelivery(container,{broker,request},resumeKey) {
+  const key=resumeKey??crypto.randomUUID(),headers={[artifactsDeliveryHeader]:key};
   let stopped=false,closed=false,pending,lastClose;
   async function release() {
     closed=true;
@@ -21,6 +21,7 @@ export function startArtifactsDelivery(container,{broker,request}) {
     let result;
     if(operation==='close')result=await release();
     else if(stopped||closed)result={kind:'closed'};
+    else if(resumeKey)result={kind:'unavailable'}; // Recovery can acknowledge a close, but cannot mint a grant.
     else {
       try{result=await broker.issue(request);}catch{result={kind:'unavailable'};}
     }
@@ -31,10 +32,10 @@ export function startArtifactsDelivery(container,{broker,request}) {
   const timer=setInterval(()=>{
     if(!pending&&!stopped)pending=exchange().catch(()=>{}).finally(()=>{pending=null;});
   },350);
-  return {headers,async finish(){
+  async function pause(){
     stopped=true;
     clearInterval(timer);
     await pending;
-    return release();
-  }};
+  }
+  return {headers,pause,async finish(){await pause();return release();}};
 }

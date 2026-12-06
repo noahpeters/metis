@@ -1,5 +1,5 @@
 import {intakeRequestMs} from '../../src/intake-plan.mjs';
-import {startArtifactsDelivery} from './artifacts-delivery.mjs';
+import {artifactsDeliveryHeader,startArtifactsDelivery} from './artifacts-delivery.mjs';
 import {recoverableStoppedPoll} from '../../src/stopped-repository-poll.mjs';
 import {repositoryRequestTimeoutMs} from '../repositories/deadline.mjs';
 // Never persist an exception's text: startup errors may include credentials.
@@ -55,9 +55,9 @@ export async function stopContainerAndConfirm(container,{delay=ms=>new Promise(r
 // The launch is sent exactly once. If its reply goes missing, only read
 // status. Never use the SDK's auto-starting fetch for status requests.
 export async function pollRepositoryExecution(fetch,task,headers,timeoutMs,{
-  wait=ms=>new Promise(resolve=>setTimeout(resolve,ms)),now=Date.now,evidence={},
+  wait=ms=>new Promise(resolve=>setTimeout(resolve,ms)),now=Date.now,evidence={},resumeDeadline,
 }={}) {
-  const startedAtMs=now(),deadline=startedAtMs+timeoutMs;
+  const startedAtMs=now(),deadline=resumeDeadline??startedAtMs+timeoutMs;
   Object.assign(evidence,{
     executionSlice:task.executionSlice??null,startedAtMs,deadlineAtMs:deadline,budgetMs:timeoutMs,
     pollCount:0,consecutiveFailures:0,
@@ -71,7 +71,7 @@ export async function pollRepositoryExecution(fetch,task,headers,timeoutMs,{
     ...init,signal:AbortSignal.timeout(Math.max(1,Math.min(8000,deadline-now()))),
   }));
   let launchFailure,accepted=false;
-  try {
+  if(resumeDeadline===undefined)try {
     const reply=await request('/execute',{method:'POST',headers:{
       'content-type':'application/json','x-metis-execution-mode':'poll',...headers,
     },body:JSON.stringify(task)});
@@ -89,7 +89,7 @@ export async function pollRepositoryExecution(fetch,task,headers,timeoutMs,{
   }
   if(launchFailure)evidence.launchFailure=launchFailure;
   let failures=0,earlyExitFailures=0,reason='container_result_transport';
-  while(now()<deadline) {
+  while(now()<deadline||(resumeDeadline!==undefined&&evidence.pollCount===0)) {
     evidence.pollCount++;
     evidence.lastPollAtMs=now();
     evidence.lastPollStatus=null;
@@ -167,7 +167,55 @@ export async function confirmCredentialReturn(broker,requestId,grant,credential)
   return false;
 }
 
-export async function executeContainerTask(container,task,auth,repositoryConfig,{broker,grant,artifacts}={}) {
+export async function reconnectContainerTask(container,task,handle,{broker,artifactsBroker,recovery}){
+  if(!handle||handle.taskId!==task.taskId||handle.slice!==task.executionSlice||Date.now()>=handle.expiresAt)return null;
+  const {runnerKey,requestId,slot,leaseId,deliveryKey}=handle;
+  const grant={slot,leaseId};
+  if(!broker||(deliveryKey&&!artifactsBroker))return null;
+  const fetch=request=>{
+    const headers=new Headers(request.headers);
+    headers.set('x-metis-runner-key',runnerKey);
+    return container.fetchRunning(new Request(request,{headers}));
+  };
+  let receipt=handle.receipt, credential, delivery;
+  try{
+    if(container.ctx.container?.running===true){
+      // Authenticate the live process before operating on its credentials or lifecycle.
+      const status=await fetch(new Request('http://container/execution-result',{headers:{'x-metis-attempt':task.taskId},signal:AbortSignal.timeout(5000)}));
+      if(status.status===200){
+        const envelope=await status.json();receipt=envelope.receipt;credential=envelope.credential;
+      }else{
+        await status.body?.cancel();
+        if(status.status!==202||receipt||Date.now()>=handle.deadlineAtMs)return null;
+        if(deliveryKey)delivery=startArtifactsDelivery({containerFetch:fetch},{broker:artifactsBroker,request:{taskId:requestId}},deliveryKey);
+        const evidence={};
+        const envelope=await pollRepositoryExecution(fetch,task,{},0,{evidence,resumeDeadline:Math.min(handle.deadlineAtMs,handle.expiresAt)});
+        if(evidence.exit!=='receipt')return null;
+        receipt=envelope.receipt;credential=envelope.credential;
+      }
+    }
+    if(!receipt||!['completed','continuing','blocked','failed'].includes(receipt.state)||Date.now()>=handle.expiresAt)return null;
+    await recovery.stage(receipt);
+    if(!validCredential(credential)&&container.ctx.container?.running===true)credential=await readFinalCredential(fetch,task.taskId);
+    const returned=await confirmCredentialReturn(broker,requestId,grant,credential);
+    let revoked;
+    if(deliveryKey){
+      const close=delivery?await delivery.finish():await artifactsBroker.close(requestId);
+      revoked=close?.kind==='closed'?'confirmed':'pending';
+    }
+    // Keep the authenticated process available for another final-cache read
+    // if the broker is temporarily unreachable. The handle has a hard expiry.
+    if(!returned||revoked==='pending')return null;
+    const stopped=container.ctx.container?.running===false?{forced:false}:await stopContainerAndConfirm(container);
+    const result={...receipt.result,containerStopped:true,containerStopForced:stopped.forced,credentialCheckin:'confirmed',
+      ...(revoked&&{artifactsCredentialRevocation:revoked})};
+    if(result.operation==='codex_exec')result.authSource='credential_broker';
+    return {...receipt,result};
+  }catch{return null;}
+  finally{await delivery?.pause();}
+}
+
+export async function executeContainerTask(container,task,auth,repositoryConfig,{broker,grant,artifacts,recovery}={}) {
   let phase='startup';let receipt;let finalCredential;let lastSequence=0;let credentialReturned=false;
   let pollTimer,pendingUpdate,delivery,artifactsRevocation,pollEvidence;
   const poll=repositoryConfig&&typeof container.fetchRunning==='function';
@@ -207,6 +255,10 @@ export async function executeContainerTask(container,task,auth,repositoryConfig,
     const timeoutMs=repositoryConfig?repositoryRequestTimeoutMs(repositoryConfig,task.executionSlice!=null):standaloneTimeoutMs;
     let value;
     if(poll) {
+      if(recovery&&grant&&task.executionSlice!=null){
+        await recovery.save({runnerKey,grant,deadlineAtMs:Date.now()+timeoutMs,capabilityExpiresAtMs:repositoryConfig.capabilityExpiresAtMs,
+          deliveryKey:delivery?.headers[artifactsDeliveryHeader]??null});
+      }
       pollEvidence={};
       value=await pollRepositoryExecution(fetch,task,delivery?.headers,timeoutMs,{evidence:pollEvidence});
       phase='response';
@@ -219,6 +271,7 @@ export async function executeContainerTask(container,task,auth,repositoryConfig,
     if(value&&broker){
       receipt=value.receipt;
       if(validCredential(value.credential))finalCredential=value.credential;
+      if(recovery&&pollEvidence?.exit==='receipt'&&receipt)await recovery.stage(receipt);
     }else if(value)receipt=value.receipt??value;
   } catch(error) {receipt={state:'blocked',reason:`container_${phase}_${category(error)}`};}
   finally {

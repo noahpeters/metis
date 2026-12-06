@@ -1025,6 +1025,37 @@ test('Workflow admission transport failures back off without persistent blocking
   assert.equal((await f.get(id)).task.state,'completed');
 });
 
+test('an ambiguous lookup while the accepted slice is reporting progress polls the same attempt',async t=>{
+  const f=fixture(t),id=await f.create();
+  f.sql.prepare('UPDATE native_tasks SET data_json=? WHERE id=?').run(JSON.stringify({repositoryBinding:'example'}),id);
+  f.env.CODEX_RUNTIME.repositoryCapabilities=async()=>({configured:true});
+  await f.action(id,'ready');await reconcileNativeTasks(f.env);
+  const run=(await f.get(id)).attempts[0].id,execute=f.env.CODEX_RUNTIME.execute;
+  const add=f.sql.prepare('INSERT INTO repository_records(key,value,updated_at) VALUES(?,?,unixepoch()-?)');
+  add.run('execution:'+run,JSON.stringify({state:'running',slice:0}),20);
+  add.run('progress:'+run,JSON.stringify({commandCount:23}),1);
+  f.env.CODEX_RUNTIME.execute=async()=>({state:'blocked',reason:'execution_acceptance_ambiguous'});
+  await executeNativeAttempt(f.env,run,1,0);
+  let detail=await f.get(id);assert.equal(detail.task.state,'running');assert.equal(detail.task.waiting_reason,'receipt_retry');
+  assert.equal(detail.attempts.length,1);
+  f.sql.prepare('UPDATE native_task_attempts SET rpc_retry_at=0 WHERE id=?').run(run);
+  f.env.CODEX_RUNTIME.execute=execute;await executeNativeAttempt(f.env,run,1,0);
+  detail=await f.get(id);assert.equal(detail.task.state,'completed');assert.equal(detail.attempts.length,1);
+});
+
+test('a previous slice heartbeat cannot turn an ambiguous acceptance into a live execution',async t=>{
+  const f=fixture(t),id=await f.create();
+  f.sql.prepare('UPDATE native_tasks SET data_json=? WHERE id=?').run(JSON.stringify({repositoryBinding:'example'}),id);
+  f.env.CODEX_RUNTIME.repositoryCapabilities=async()=>({configured:true});
+  await f.action(id,'ready');await reconcileNativeTasks(f.env);
+  const run=(await f.get(id)).attempts[0].id;
+  f.sql.prepare("INSERT INTO repository_records(key,value,updated_at) VALUES(?,?,unixepoch())").run('execution:'+run,JSON.stringify({state:'running',slice:0}));
+  f.sql.prepare("INSERT INTO repository_records(key,value,updated_at) VALUES(?,'{}',unixepoch()-10)").run('progress:'+run);
+  f.env.CODEX_RUNTIME.execute=async()=>({state:'blocked',reason:'execution_acceptance_ambiguous'});
+  await executeNativeAttempt(f.env,run,1,0);
+  assert.equal((await f.get(id)).task.state,'blocked');
+});
+
 test('Workflow infrastructure failure recovers the same slice via the outbox',async t=>{
   const {runRepositoryExecution}=await import('../src/repository-execution-workflow.mjs');
   const f=fixture(t),id=await f.create();
