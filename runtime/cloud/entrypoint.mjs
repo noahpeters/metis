@@ -1,3 +1,4 @@
+import {intakeRequestMs} from '../../src/intake-plan.mjs';
 import {checkoutCredential,credentialObservationKey,executionCredentialRequests} from './credential-checkout.mjs';
 import {safeCredentialObservation} from '../../src/credential-observation.mjs';
 import {WorkerEntrypoint} from 'cloudflare:workers';
@@ -59,7 +60,8 @@ export class CodexContainer extends Container {
       }
       if(!repositoryConfig)return {state:'blocked',reason:'repository_binding_not_configured'};
     }
-    this.sleepAfter=repositoryConfig?repositorySleepAfter(repositoryConfig,task.executionSlice!=null):'3m';
+    const standaloneSleep=task.verification==='intake_plan_v1'?`${Math.ceil(intakeRequestMs/60000)+1}m`:'3m';
+    this.sleepAfter=repositoryConfig?repositorySleepAfter(repositoryConfig,task.executionSlice!=null):standaloneSleep;
     return executeOnce(this.ctx.storage,task,async()=>{
       const artifactsBroker=this.env.ARTIFACTS_BROKER;
       const {requestId,artifactsRequest}=await executionCredentialRequests(task,repositoryConfig);

@@ -1,6 +1,6 @@
 import {prepareAttachments,publishPlannerFiles} from './attachment-files.mjs';
 import {readWorkerNotes,postWorkerBlocker,workerNoteContext} from './task-notes.mjs';
-import {intakeSchema,intakeInstructions,readIntakePlan} from '../../src/intake-plan.mjs';
+import {intakeTurnMs,intakeSchema,intakeInstructions,readIntakePlan} from '../../src/intake-plan.mjs';
 import {executionAgentPrompt} from './note-instructions.mjs';
 import {spawn} from 'node:child_process';
 import {createHash,randomBytes,randomInt} from 'node:crypto';
@@ -165,7 +165,7 @@ export const npmRegistrySandboxOverrides=Object.freeze([
   'permissions.metis-npm={ extends = ":workspace", network = { enabled = true, mode = "full", allow_local_binding = false, allow_upstream_proxy = false, enable_socks5 = false, domains = { "registry.npmjs.org" = "allow" } } }',
 ]);
 
-export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=90000,idleTimeoutMs,workspacePath,onProgress,onCredentialSnapshot,captureCommandOutput=false,packageRegistry,pnpmStore,notesFetch=fetch}={}) {
+export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=task.verification==='intake_plan_v1'?intakeTurnMs:90000,idleTimeoutMs,workspacePath,onProgress,onCredentialSnapshot,captureCommandOutput=false,packageRegistry,pnpmStore,notesFetch=fetch}={}) {
   let auth;
   try {auth=validateSubscriptionAuth(rawAuth);} catch {return {state:'blocked',reason:'subscription_auth_required'};}
   const root=await mkdtemp('/tmp/metis-codex-');
