@@ -9,7 +9,7 @@ export const planningRequired=env=>env.NATIVE_TASK_PLANNING==='required';
 export const planGate=env=>planningRequired(env)?'t.execution_plan IS NOT NULL':'1';
 const eligible=`t.phase='ready' AND t.archived_at IS NULL AND t.recovered_review_json IS NULL
   AND t.scheduling_blocker_json IS NULL
-  AND (NOT EXISTS(SELECT 1 FROM native_manual_starts m WHERE m.task_id=t.id AND m.state='pending') OR ${dependenciesCompleteSQL})
+  AND ${dependenciesCompleteSQL}
   AND t.execution_plan IS NULL AND t.planning_run_id IS NULL
   AND (t.planning_retry_at IS NULL OR t.planning_retry_at<=unixepoch())
   AND (${pendingReworkSQL} OR s.id IS NULL OR (s.state IN ('blocked','failed')
@@ -163,7 +163,7 @@ export async function requestManualPlanning(env,task,requestId,email,force){
   const run=await env.DB.prepare('SELECT planning_run_id AS id FROM native_tasks WHERE id=?').bind(task.id).first();
   if(run?.id){
     // Duplicate notifications are safe: executePlanning claims a delivery lease.
-    await env.DISPATCH_QUEUE.send({type:'native_planning',taskId:run.id}).catch(()=>{});
+    await env.PLANNING_QUEUE.send({type:'native_planning',taskId:run.id}).catch(()=>{});
   }
   return true;
 }
