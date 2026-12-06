@@ -8,7 +8,7 @@ const fail=(message,status)=>Response.json({error:{message}},{status});
 const boundedPaths=paths=>Array.isArray(paths)&&paths.length>0&&paths.length<=5000&&paths.every(p=>typeof p==='string'&&p.length>0&&p.length<=4096);
 
 const pathDigest=paths=>textDigest(JSON.stringify([...paths].sort()));
-async function textDigest(text){
+export async function textDigest(text){
   const bytes=new TextEncoder().encode(text);
   const digest=await crypto.subtle.digest('SHA-256',bytes);
   return Array.from(new Uint8Array(digest),byte=>byte.toString(16).padStart(2,'0')).join('');

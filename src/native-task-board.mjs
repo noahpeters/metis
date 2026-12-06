@@ -15,7 +15,8 @@ export const deployedSQL = `(${integratedSQL}
 
 // A dependency uses only its latest attempt and the repository lifecycle.
 const recoveredState="json_extract(t.recovered_review_json,'$.state')";
-const recoveredDeployed=`(${recoveredState}='deployed' AND json_extract(t.recovered_review_json,'$.attemptId')=s.id AND length(json_extract(t.recovered_review_json,'$.deployedRevision'))=40)`;
+const planningRecovery="(json_extract(t.recovered_review_json,'$.source')='planning_operator' AND s.id IS NULL)";
+const recoveredDeployed=`(${recoveredState}='deployed' AND (json_extract(t.recovered_review_json,'$.attemptId')=s.id OR ${planningRecovery}) AND length(json_extract(t.recovered_review_json,'$.deployedRevision'))=40)`;
 export const completedTaskSQL = `(COALESCE(${recoveredDeployed},0) OR (s.state='completed' AND NOT EXISTS (SELECT 1 FROM native_rework_requests q WHERE q.task_id=t.id AND q.state='queued') AND
   ((${repositoryBindingSQL} IS NULL AND json_extract(s.result_json,'$.repository') IS NULL)
     OR (${hasReviewSQL} AND ${deployedSQL}))))`;
@@ -23,7 +24,7 @@ export const dependencySatisfiedSQL = `(${completedTaskSQL} OR EXISTS (
   SELECT 1 FROM native_child_diff_parents p WHERE p.task_id=d.task_id AND p.dependency_id=d.dependency_id))`;
 export const dependenciesCompleteSQL = `NOT EXISTS (SELECT 1 FROM native_task_dependencies d
   WHERE d.task_id=t.id AND NOT EXISTS (SELECT 1 FROM native_tasks t
-    JOIN standalone_tasks s ON s.id=${latestAttemptSQL}
+    LEFT JOIN standalone_tasks s ON s.id=${latestAttemptSQL}
     WHERE t.id=d.dependency_id AND ${dependencySatisfiedSQL}))`;
 export const pendingReworkSQL="EXISTS (SELECT 1 FROM native_rework_requests q WHERE q.task_id=t.id AND q.state='queued')";
 export const taskStateSQL = `CASE
@@ -99,7 +100,7 @@ const laneSQL = `CASE
   WHEN (${taskStateSQL})='plan_ready' THEN 'plan_ready'
   WHEN t.planning_run_id IS NOT NULL THEN 'planning'
   WHEN ${recoveredState} IN ('deployed','awaiting_deployment') THEN NULL
-  WHEN ${recoveredState} IN ('mismatch','checks_failed','closed') THEN 'attention'
+  WHEN ${recoveredState} IN ('mismatch','checks_failed','deployment_failed','closed') THEN 'attention'
   WHEN t.recovered_review_json IS NOT NULL THEN 'implementing'
   WHEN (${taskStateSQL}) IN ('ready','retry_wait','queued_rework') THEN 'ready'
   WHEN s.state='completed' AND ${repositoryBindingSQL} IS NULL AND json_extract(s.result_json,'$.repository') IS NULL THEN 'completed'
@@ -119,7 +120,7 @@ export async function taskBoard(db, limit, env={}) {
     SELECT t.id,t.number,t.title,t.version,${pendingReworkSQL} AS queued_rework,s.id AS attempt_id,(SELECT retry_at FROM native_task_attempts WHERE id=s.id) AS retry_at,
       json_extract(s.result_json,'$.credentialWait') AS credential_wait_json,${taskStateSQL} AS state,${eligibilitySQL} AS waiting_reason,
       COALESCE(t.scheduling_blocker_json,CASE WHEN (${taskStateSQL}) IN ('blocked','failed') THEN json_object('reason',s.error,'attempt_id',s.id,'required_intervention','Resolve the condition, then Unblock; runner retirement is required before dispatch.') END) AS blocker_json,${repositoryBindingSQL} AS repositoryBinding,${laneSQL} AS lane,
-      CASE WHEN t.recovered_review_json IS NOT NULL THEN json_object('state',${recoveredState},'source',CASE WHEN json_extract(t.recovered_review_json,'$.provider')='github' THEN 'publisher_recovery' ELSE 'operator_recovery' END,'reviewUrl',json_extract(t.recovered_review_json,'$.url')) WHEN ${publication('state')} IS NOT NULL THEN
+      CASE WHEN t.recovered_review_json IS NOT NULL THEN json_object('state',${recoveredState},'source',CASE WHEN json_extract(t.recovered_review_json,'$.source')='planning_operator' THEN 'operator_recovery' WHEN json_extract(t.recovered_review_json,'$.provider')='github' THEN 'publisher_recovery' ELSE 'operator_recovery' END,'reviewUrl',json_extract(t.recovered_review_json,'$.url')) WHEN ${publication('state')} IS NOT NULL THEN
         json_object('state',${publication('state')},'reason',${publication('reason')},
           'attemptId',s.id,'detail',${publication('detail')},'observation',json(${publication('observation')}),'legacyEvidence',CASE WHEN ${publication('reason')}='${uiEvidenceRequired}' AND ${publication('detail')} IS NULL THEN json(${legacyUiEvidenceSQL}) END) END AS publication_json,
       COALESCE(s.execution_started_at,s.created_at,t.updated_at) AS updated_at,t.rowid AS ordinal

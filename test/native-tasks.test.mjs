@@ -2996,3 +2996,38 @@ test('a held checkpoint restores directly into its verified child review only fo
   assert.equal(detail.task.state,'in_review');
   assert.equal(detail.attempts.length,1);
 });
+
+test('operator attaches an exact GitHub review after planning without dispatch, and exact deployment releases its dependent',async t=>{
+  const {refreshPlanningGithubReviews}=await import('../src/planning-github-review.mjs');
+  const f=fixture(t),task=await f.create(),child=await f.create(),plan=crypto.randomUUID();
+  await f.action(child,'dependencies',{dependencies:[task]});
+  const settings={binding:'design',repository:'example/design',ref:'main',requiredChecks:['verify'],requiredDeploymentWorkflows:['CI']};
+  f.sql.prepare("INSERT INTO repository_registrations(binding,settings_json,updated_by) VALUES('design',?,'operator')").run(JSON.stringify(settings));
+  f.sql.prepare("UPDATE native_tasks SET phase='ready',data_json=?,scheduling_blocker_json=? WHERE id=?")
+    .run(JSON.stringify({repositoryBinding:'design'}),JSON.stringify({tag:'blocked: planning',reason:'old failure'}),task);
+  f.sql.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor,result_json) VALUES(?,'plan','blocked','codex','{\"containerStopped\":true}')").run(plan);
+  f.sql.prepare("INSERT INTO native_planning_runs(id,task_id,context_json) VALUES(?,?,'{}')").run(plan,task);
+  const input={review_number:40,review_head:'a'.repeat(40)},attach=()=>f.action(task,'attach-github-review',input);
+  let observed={state:'mismatch'};
+  f.env.CODEX_RUNTIME.inspectPlanningGithubReview=async(binding,p)=>{
+    assert.equal(binding,'design');assert.equal(p.taskId,task);assert.equal(p.head,input.review_head);
+    assert.equal(p.briefSha256,(await f.get(task)).task.brief_sha256??p.briefSha256);
+    assert.equal(p.url,'https://github.com/example/design/pull/40');return observed;
+  };
+  assert.equal((await attach()).status,409);
+  observed={state:'in_review',checks:'passed'};
+  f.sql.prepare('UPDATE native_tasks SET planning_run_id=? WHERE id=?').run(plan,task);
+  assert.equal((await attach()).status,409);
+  f.sql.prepare('UPDATE native_tasks SET planning_run_id=NULL WHERE id=?').run(task);
+  assert.equal((await attach()).status,200);assert.equal((await attach()).status,200);
+  const detail=await f.get(task);assert.equal(detail.task.state,'in_review');assert.equal(detail.attempts.length,0);
+  assert.equal(detail.task.recovered_review.planningRunId,plan);
+  assert.equal(JSON.parse(detail.history.at(-1).evidence_json).previousBlocker.reason,'old failure');
+  assert.equal((await f.get(child)).dependencies[0].satisfied,0);
+  observed={state:'deployed',deployedRevision:'b'.repeat(40)};
+  f.sql.prepare('UPDATE native_tasks SET review_checked_at=0 WHERE id=?').run(task);
+  await refreshPlanningGithubReviews(f.env);
+  assert.equal((await f.get(task)).task.state,'completed');
+  assert.equal((await f.get(child)).dependencies[0].satisfied,1);
+  assert.equal(f.env.DISPATCH_QUEUE.sent.length,0);
+});

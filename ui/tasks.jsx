@@ -225,6 +225,16 @@ function TaskOverview({ detail, busy, archiveAction, onEdit, onRevise, onForceRu
         {!!task.recovered_review.confirmedExtraPaths?.length && <div>Additional paths confirmed by {task.recovered_review.actor}<ul>{task.recovered_review.confirmedExtraPaths.map(path=><li key={path}><code>{path}</code></li>)}</ul></div>}
         {task.recovered_review.deployedRevision && <p>Deployed commit {task.recovered_review.deployedRevision}</p>}
       </Section>}
+      {!task.archived_at && !latest && task.blocker?.tag==='blocked: planning' && task.data.repositoryBinding &&
+        task.data.repositoryBinding!=='cabinitron' && <Section title="Attach existing GitHub pull request" collapsible>
+          <p>Include these two lines in the pull request description to identify the task and its current instructions.</p>
+          <code>Métis task: https://metis.from-trees.com/tasks/{task.id}</code>
+          <code>Métis brief SHA-256: {task.brief_sha256}</code>
+          <TextInput label="GitHub pull request number" value={reviewId} onChange={e=>setReviewId(e.target.value.trim())} maxLength={10}/>
+          <TextInput label="Reviewed GitHub commit" value={head} onChange={e=>setHead(e.target.value.trim())} maxLength={40}/>
+          <Button isDisabled={busy||!/^[1-9]\d{0,9}$/.test(reviewId)||!/^[a-f0-9]{40}$/.test(head)}
+            onPress={()=>act('attach-github-review',{review_number:Number(reviewId),review_head:head})}>Verify and attach pull request</Button>
+        </Section>}
       {(!task.archived_at||heldRecovery) && task.data.repositoryBinding==='cabinitron' &&
         (heldRecovery||['blocked','failed','in_review'].includes(task.state)||
           (latest?.id===task.manual_unblocked_attempt_id&&['ready','planning','plan_ready'].includes(task.state))) &&

@@ -1,5 +1,6 @@
+import {attachPlanningGithubReview} from './planning-github-review.mjs';
 import {planningRequired,planGate,requestManualPlanning} from './native-planning.mjs';
-import {attachRecoveredReview} from './recovered-cabinitron-review.mjs';
+import {attachRecoveredReview,textDigest} from './recovered-cabinitron-review.mjs';
 import {pendingReworkSQL,reworkReplay,enqueueRework,dispatchRework} from './native-rework.mjs';
 import {observeCredentials} from './credential-observation.mjs';
 import {priorityFilter,matchingQueueSQL,movePriority} from './native-task-priority.mjs';
@@ -91,6 +92,9 @@ export async function nativeTasksForIdentity(email,method,path,body,env,reposito
     const dependencies=await env.DB.prepare(`SELECT t.id,t.number,t.title,t.archived_at,t.archived_by,COALESCE(${dependencySatisfiedSQL},0) AS satisfied,
       (SELECT p.review_id FROM native_child_diff_parents p WHERE p.task_id=d.task_id AND p.dependency_id=t.id) AS parent_review_id,${taskStateSQL} AS state FROM native_task_dependencies d JOIN native_tasks t ON t.id=d.dependency_id LEFT JOIN standalone_tasks s ON s.id=${latestSQL} WHERE d.task_id=? ORDER BY t.title`).bind(id).all();
     const attempts=await env.DB.prepare(attemptsSQL+' WHERE a.task_id=? ORDER BY a.created_at DESC,a.rowid DESC').bind(id).all();
+    if(!attempts.results.length&&JSON.parse(row.scheduling_blocker_json??'null')?.tag==='blocked: planning'){
+      row.brief_sha256=await textDigest(row.instructions);
+    }
     const history=await env.DB.prepare('SELECT * FROM native_task_history WHERE task_id=? ORDER BY sequence').bind(id).all();
     const events=await env.DB.prepare('SELECT e.* FROM standalone_task_events e JOIN native_task_attempts a ON a.id=e.task_id WHERE a.task_id=? ORDER BY e.sequence').bind(id).all();
     const rework=await env.DB.prepare('SELECT * FROM native_rework_requests WHERE task_id=? ORDER BY created_at DESC,rowid DESC').bind(id).all();
@@ -147,6 +151,7 @@ export async function nativeTasksForIdentity(email,method,path,body,env,reposito
   }
   if(task.archived_at!==null&&action!=='observe'&&!(action==='attach-review'&&body.restore_with_review===true))return fail('Task is archived; restore it before changing or executing it. Restoring Ready tasks permits automatic dispatch.',409);
   if(action==='attach-review')return attachRecoveredReview(env,task,body,email);
+  if(action==='attach-github-review')return attachPlanningGithubReview(env,task,body,email);
   if(task.recovered_review_json&&['unblock','start','force-run','rework'].includes(action))return fail('This task is tracking a recovered review.',409);
   if(action==='unblock') {
     // Legacy callers may omit version; the snapshot is still checked atomically.

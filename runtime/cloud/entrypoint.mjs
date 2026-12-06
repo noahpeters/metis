@@ -121,6 +121,7 @@ export default class CodexRuntime extends WorkerEntrypoint {
   }
   inspectRecoveredReview(input){return this.env.REPOSITORY_SERVICE.inspectRecoveredReview(input);}
   observeRecordedGithubReview(binding,input){return this.env.REPOSITORY_SERVICE.observeRecordedGithubReview(binding,input);}
+  inspectPlanningGithubReview(binding,input){return this.env.REPOSITORY_SERVICE.inspectPlanningGithubReview(binding,input);}
   repositoryReworkStatus(binding,input){return this.env.REPOSITORY_SERVICE.reworkStatus(binding,input);}
   async repositoryCapabilities(binding) {
     try{
