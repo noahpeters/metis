@@ -254,7 +254,7 @@ export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=task.v
       args.push(...npmRegistrySandboxOverrides.flatMap(value=>['-c',value]),
         '-c','projects.'+JSON.stringify(workspace)+'.trust_level="untrusted"');
     }else args.push('--sandbox',planning?'read-only':'workspace-write');
-    if(planning||task.repositoryBinding||task.notes){const schema=join(root,'outcome.schema.json');await writeFile(schema,JSON.stringify(planning?intakeSchema:{type:'object',properties:{status:{type:'string',enum:['completed','blocked'],description:'Choose blocked if work is incomplete or project instructions require unresolved human input or approval.'},summary:{type:'string'},blockers:{type:'array',items:{type:'string'}}},required:['status','summary','blockers'],additionalProperties:false}),{mode:0o600});args.push('--output-schema',schema);}
+    if(planning||task.repositoryBinding||task.notes){const schema=join(root,'outcome.schema.json');await writeFile(schema,JSON.stringify(planning?intakeSchema:{type:'object',properties:{status:{type:'string',enum:['completed','blocked'],description:'Choose blocked if work is incomplete or project instructions require unresolved human input or approval.'},summary:{type:'string'},blockers:{type:'array',description:'Return an empty list for completed implementation. List unresolved requirements here only with blocked status. Put any pending publication or deployment handoff in the summary.',items:{type:'string'}}},required:['status','summary','blockers'],additionalProperties:false}),{mode:0o600});args.push('--output-schema',schema);}
     args.push('-');
     let output='';let diagnostic='';let bytes=0;let terminationReason=null;
     const progress=createExecutionProgress(credentialValues,Date.now,{captureCommandOutput});
@@ -343,11 +343,11 @@ export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=task.v
       try{agentOutcome=JSON.parse(evidence.finalMessage);}catch{return {state:'blocked',reason:'repository_outcome_invalid'};}
       if(!agentOutcome||typeof agentOutcome!=='object'||Object.keys(agentOutcome).some(k=>!['status','summary','blockers'].includes(k))||Buffer.byteLength(JSON.stringify(agentOutcome))>32000||!['completed','blocked'].includes(agentOutcome.status)||typeof agentOutcome.summary!=='string'||!agentOutcome.summary.trim()||!Array.isArray(agentOutcome.blockers)||agentOutcome.blockers.length>20||agentOutcome.blockers.some(item=>typeof item!=='string'||!item.trim()||item.length>1000))return {state:'blocked',reason:'repository_outcome_invalid'};
       evidence.finalMessage=agentOutcome.summary;
-      if(agentOutcome.status==='blocked'&&task.notes){
+      const inconsistent=agentOutcome.status==='completed'&&agentOutcome.blockers.length>0;
+      if((agentOutcome.status==='blocked'||inconsistent)&&task.notes){
         noteWriteFallback=await postWorkerBlocker(task.notes,agentOutcome,createHash('sha256').update(JSON.stringify([task.notes.attemptId,task.executionSlice??0,'blocker'])).digest('hex').slice(0,32).replace(/(.{8})(.{4})(.{4})(.{4})(.{12})/,'$1-$2-$3-$4-$5'),notesFetch);
       }
-      if(agentOutcome.status==='blocked')return {state:'blocked',reason:task.repositoryBinding?'repository_agent_blocked':'task_agent_blocked',result:{...(notesRead?{notesRead}:{}),...(noteWriteFallback?.posted===false?{noteWriteFallback}:{}),operation:'codex_exec',taskId:task.taskId,billingMode:'included_subscription',startedAt,completedAt:new Date().toISOString(),exitCode,...evidence,executionProgress:progress.snapshot().executionProgress,blockers:agentOutcome.blockers.length?agentOutcome.blockers:[agentOutcome.summary]}};
-      if(agentOutcome.blockers.length)return {state:'blocked',reason:'repository_outcome_inconsistent'};
+      if(agentOutcome.status==='blocked'||inconsistent)return {state:'blocked',reason:inconsistent?'repository_outcome_inconsistent':task.repositoryBinding?'repository_agent_blocked':'task_agent_blocked',result:{...(notesRead?{notesRead}:{}),...(noteWriteFallback?.posted===false?{noteWriteFallback}:{}),operation:'codex_exec',taskId:task.taskId,billingMode:'included_subscription',startedAt,completedAt:new Date().toISOString(),exitCode,...evidence,executionProgress:progress.snapshot().executionProgress,blockers:agentOutcome.blockers.length?agentOutcome.blockers:[agentOutcome.summary]}};
       if(evidence.commandCount<1)return {state:'blocked',reason:'repository_no_successful_verification_command'};
     }
     let verification=null;

@@ -74,6 +74,11 @@ test('repository execution requires a structured outcome and preserves explicit 
   let schemaObserved=false;const spawn=(bin,args,options)=>{assert.ok(args.includes('--output-schema'));schemaObserved=true;return fakeSpawn({stream:stream('completed')})(bin,args,options);};
   const good=await runCodex({taskId:'repository',repositoryBinding:'example',instructions:'work'},auth,{spawnProcess:spawn});assert.equal(good.state,'completed');assert.equal(good.result.agentOutcome.status,'completed');assert.ok(schemaObserved);
   const blocked=await runCodex({taskId:'repository',repositoryBinding:'example',instructions:'work'},auth,{spawnProcess:fakeSpawn({stream:stream('blocked')})});assert.equal(blocked.state,'blocked');assert.equal(blocked.reason,'repository_agent_blocked');assert.equal(blocked.result.threadId,'codex-thread');assert.equal(blocked.result.commandCount,0);assert.equal(blocked.result.blockers.length,1);
+  const conflict=stream('completed').map(e=>e.item?.type==='agent_message'
+    ? {...e,item:{...e.item,text:JSON.stringify({status:'completed',summary:'Saved changes',blockers:['Verification still pending']})}} : e);
+  const inconsistent=await runCodex({taskId:'repository',repositoryBinding:'example',instructions:'work'},auth,{spawnProcess:fakeSpawn({stream:conflict})});
+  assert.equal(inconsistent.state,'blocked');assert.equal(inconsistent.reason,'repository_outcome_inconsistent');
+  assert.deepEqual(inconsistent.result.blockers,['Verification still pending']);assert.equal(inconsistent.result.finalMessage,'Saved changes');
   const malformed=await runCodex({taskId:'repository',repositoryBinding:'example',instructions:'work'},auth,{spawnProcess:fakeSpawn()});assert.equal(malformed.state,'blocked');assert.equal(malformed.reason,'repository_outcome_invalid');
 });
 
