@@ -53,9 +53,12 @@ Apply the migration before deploying code that reads numbers.
    Unblocking an unknown runner does not authorize overlapping execution: the
    runtime must first confirm retirement. Runner reconciliation runs each minute.
 7. Published, updateable changes retain explicit rework and publication actions.
-   Ordinary completed executions cannot be rerun. **Force Immediate Run** remains
-   an explicitly confirmed compatibility action with a three-runner ceiling;
-   it checks dependencies, persistent blockers and ambiguous runner reservations.
+   Ordinary completed executions cannot be rerun. **Force Immediate Run** starts an independent
+   Workflow immediately. Up to three forced tasks can plan or implement alongside
+   the scheduled planner and implementer. Each retains its slot from planning
+   through implementation. A fourth request reports that all three runners are
+   occupied. The shared deployment hold, dependencies and verified runner
+   retirement apply to forced starts.
 
 Task data is not silently injected into the model prompt. A configured
 `repositoryBinding` now explicitly selects repository preparation and review
