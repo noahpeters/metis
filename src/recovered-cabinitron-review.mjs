@@ -177,15 +177,21 @@ export async function attachRecoveredReview(env,task,input,actor){
   catch{return fail('Cabinitron could not verify this review. Try again when the review service is available.',503);}
   if(!['in_review','awaiting_deployment','deployed'].includes(observation.state))return fail('The native review must match the task link, base, changed paths and submitted revision, with no failed or closed review.',409);
   const receipt={id,head,...expected,...provenance,...(confirmedExtraPaths.length&&{confirmedExtraPaths}),attemptId,actor,url:origin+'/reviews?diff='+id,...observation};
+  // D1 checks the eligibility predicate once at the top level. Nesting it in
+  // an UPDATE also expands task triggers and exceeds D1's expression-depth limit.
+  // Both statements share one transaction, including the durable operator history.
+  const evidence=JSON.stringify(receipt);
   const result=await env.DB.batch([
-    env.DB.prepare(`UPDATE OR IGNORE native_tasks SET archived_at=NULL,archived_by=NULL,recovered_review_json=?,review_checked_at=unixepoch(),
+    env.DB.prepare(`INSERT INTO native_task_history(task_id,attempt_id,kind,actor,evidence_json)
+      SELECT t.id,s.id,'recovered_review_attached',?,? FROM native_tasks t JOIN standalone_tasks s ON s.id=${latest}
+      WHERE t.id=? AND t.version=? AND s.id=? AND ${allowed}
+      AND NOT EXISTS(SELECT 1 FROM native_tasks other WHERE other.id<>t.id AND json_extract(other.recovered_review_json,'$.id')=?)`)
+      .bind(actor,evidence,task.id,input.version,attemptId,id),
+    env.DB.prepare(`UPDATE native_tasks SET archived_at=NULL,archived_by=NULL,recovered_review_json=?,review_checked_at=unixepoch(),
       planning_run_id=NULL,planning_retry_at=NULL,scheduling_blocker_json=NULL,scheduling_wait=NULL,version=version+1,updated_at=unixepoch()
-      WHERE id IN (SELECT t.id FROM native_tasks t JOIN standalone_tasks s ON s.id=${latest}
-      WHERE t.id=? AND t.version=? AND s.id=? AND ${allowed})`).bind(JSON.stringify(receipt),task.id,input.version,attemptId),
-    env.DB.prepare("INSERT INTO native_task_history(task_id,attempt_id,kind,actor,evidence_json) SELECT ?,?,'recovered_review_attached',?,? WHERE changes()=1")
-      .bind(task.id,attemptId,actor,JSON.stringify(receipt))
+      WHERE id=? AND changes()=1`).bind(evidence,task.id)
   ]);
-  return result[0].meta.changes?Response.json({id:task.id}):fail('The task changed or this review is already attached elsewhere.',409);
+  return result[1].meta.changes?Response.json({id:task.id}):fail('The task changed or this review is already attached elsewhere.',409);
 }
 
 export async function refreshRecoveredReviews(env){
