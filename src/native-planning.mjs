@@ -18,6 +18,19 @@ const candidateFrom=`FROM native_tasks t LEFT JOIN standalone_tasks s ON s.id=${
 const slotFree=`NOT EXISTS(SELECT 1 FROM standalone_tasks r WHERE r.verification='intake_plan_v1'
   AND (r.state IN ('queued','running') OR EXISTS(SELECT 1 FROM runtime_active_slices a WHERE a.attempt_id=r.id)))`;
 
+// Resolve explicit task references within this repository before the read-only
+// planner runs. Mentioning a task supplies context without adding a dependency.
+async function referencedTasks(db,row){
+  const matches=row.brief.matchAll(/\b(?:task|m[ée]tis)\s+#([1-9]\d*)\b/gi);
+  const numbers=[...new Set(Array.from(matches,m=>Number(m[1])).filter(Number.isSafeInteger))].slice(0,12);
+  if(!numbers.length)return [];
+  const {results}=await db.prepare(`SELECT id,number,title,substr(instructions,1,2000) AS brief
+    FROM native_tasks WHERE number IN (SELECT value FROM json_each(?)) AND id!=?
+    AND json_extract(data_json,'$.repositoryBinding')=json_extract(?,'$.repositoryBinding')
+    ORDER BY number`).bind(JSON.stringify(numbers),row.id,row.data_json).all();
+  return results;
+}
+
 async function claimPlanner(env,taskId=null){
   const db=env.DB;
   const row=await db.prepare(`SELECT t.*,COALESCE((SELECT execution_instructions FROM native_rework_requests
@@ -39,6 +52,7 @@ async function claimPlanner(env,taskId=null){
   const agentNotes=await db.prepare("SELECT substr(body,1,1600) AS body FROM native_task_notes WHERE task_id=? AND author_type='agent' ORDER BY sequence DESC LIMIT 5").bind(row.id).all();
   const planningBlocker=await db.prepare("SELECT body FROM native_task_notes WHERE task_id=? AND author_id='intake-planner' ORDER BY sequence DESC LIMIT 1").bind(row.id).first();
   const context={previousPlan:previous?.body??null,previousPlanningDecision:planningBlocker?.body??null,previousImplementation:prior,title:row.title,data:JSON.parse(row.data_json),dependencies:dependencies.results,
+    referencedTasks:await referencedTasks(db,row),
     recentImplementationNotes:agentNotes.results.reverse().map(n=>n.body),
     recentHumanComments:comments.results.reverse().map(n=>n.body.slice(0,2000))};
   const id=crypto.randomUUID();
@@ -63,7 +77,12 @@ async function settle(env,row){
   // execution receipt has no intake decision. Retry once after verified cleanup.
   const legacyReceipt=approved && !Object.hasOwn(result,'intake') && typeof result.finalMessage==='string';
   const retryLegacy=legacyReceipt && row.failures===0;
-  if(!decision&&now-(row.failure_since??now)<recoveryPolicy(env).budget&&(retryLegacy||transientReceipt({reason,result}))){
+  // Intake is read-only. Give a timed-out first pass one fresh attempt only
+  // when the stopped runner returned its credential without executing commands.
+  const retryTimeout=reason==='execution_timeout'&&row.failures===0&&result?.containerStopped===true&&
+    result.credentialCheckin==='confirmed'&&result.commandCount===0&&
+    (result.artifactsCredentialRevocation==null||result.artifactsCredentialRevocation==='confirmed');
+  if(!decision&&now-(row.failure_since??now)<recoveryPolicy(env).budget&&(retryLegacy||retryTimeout||transientReceipt({reason,result}))){
     await env.DB.prepare(`UPDATE native_tasks SET planning_run_id=NULL,planning_failures=planning_failures+1,planning_failure_since=COALESCE(planning_failure_since,unixepoch()),
       planning_retry_at=unixepoch()+?,scheduling_wait='service_retry',version=version+1 WHERE id=? AND planning_run_id=?`)
       .bind(recoveryDelay(env,row.failures),taskId,id).run();

@@ -2481,6 +2481,23 @@ test('intake finishes on the planning queue while a delivery on the implementati
   }finally{resume.resolve();await implementing;}
 });
 
+test('planning resolves explicitly numbered tasks in the same repository without scheduling dependencies',async t=>{
+  const f=fixture(t);f.env.NATIVE_TASK_PLANNING='required';
+  const other=await f.create('Other repository'),related=await f.create('Related brief'),issue=await f.create('GitHub issue number');
+  const number=id=>f.sql.prepare('SELECT number FROM native_tasks WHERE id=?').get(id).number;
+  const brief='Use task #'+number(related)+' and Métis #'+number(related)+'. Compare task #'+number(other)+' and GitHub issue #'+number(issue)+'.';
+  const id=await f.create(brief);
+  for(const [task,binding] of [[related,'cabinitron'],[issue,'cabinitron'],[other,'h2'],[id,'cabinitron']]){
+    f.sql.prepare('UPDATE native_tasks SET data_json=? WHERE id=?').run(JSON.stringify({repositoryBinding:binding}),task);
+  }
+  f.sql.prepare('UPDATE native_tasks SET instructions=? WHERE id=?').run(brief,id);
+  await f.action(id,'ready');
+  const {reconcilePlanning}=await import('../src/native-planning.mjs');await reconcilePlanning(f.env);
+  const context=JSON.parse(f.sql.prepare('SELECT context_json FROM native_planning_runs WHERE task_id=?').get(id).context_json);
+  assert.deepEqual(context.referencedTasks.map(row=>[row.id,row.number]),[[related,number(related)]]);
+  assert.ok(context.referencedTasks[0].brief);assert.deepEqual(context.dependencies,[]);
+});
+
 test('intake posts one plan, permits concurrent implementation and planning, and replans clarified work',async t=>{
   const {reconcilePlanning,executePlanning}=await import('../src/native-planning.mjs');
   const f=fixture(t);f.env.NATIVE_TASK_PLANNING='required';f.env.REPOSITORY_EXECUTION={create:async()=>{}};
@@ -2567,6 +2584,28 @@ test('an unusable plan blocks intake, while a transient broker wait frees the pl
   await executePlanning(f.env,second.id);
   assert.deepEqual((await f.get(second.task_id)).task.tags,['blocked: planning']);
   assert.equal((await f.get(second.task_id)).attempts.length,0);
+});
+
+test('only a clean read-only planner timeout receives a single fresh attempt',async t=>{
+  const {reconcilePlanning,executePlanning}=await import('../src/native-planning.mjs');
+  for(const [overrides,canRetry] of [[{},true],[{credentialCheckin:'unconfirmed'},false],[{containerStopped:false},false],
+    [{commandCount:1},false],[{artifactsCredentialRevocation:'pending'},false]]){
+    const f=fixture(t);f.env.NATIVE_TASK_PLANNING='required';
+    const id=await f.create('Plan the saved design material order');await f.action(id,'ready');
+    f.env.CODEX_RUNTIME.execute=async()=>({state:'failed',reason:'execution_timeout',result:{
+      containerStopped:true,credentialCheckin:'confirmed',commandCount:0,...overrides}});
+    const deliver=async()=>{
+      await reconcilePlanning(f.env);
+      const run=f.sql.prepare('SELECT planning_run_id FROM native_tasks WHERE id=?').get(id).planning_run_id;
+      assert.ok(run);await executePlanning(f.env,run);
+    };
+    await deliver();
+    assert.equal((await f.get(id)).task.state,canRetry?'ready':'blocked');
+    if(canRetry){
+      f.sql.prepare('UPDATE native_tasks SET planning_retry_at=0 WHERE id=?').run(id);
+      await deliver();assert.equal((await f.get(id)).task.state,'blocked');
+    }
+  }
 });
 
 test('an ordinary completed receipt on a planning run gets one fresh planner after verified cleanup',async t=>{
