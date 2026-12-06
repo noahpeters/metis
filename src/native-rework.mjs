@@ -5,6 +5,54 @@ const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const response=(body,status=202)=>new Response(JSON.stringify(body),{status,headers:{'content-type':'application/json','cache-control':'no-store'}});
 const fail=(message,status=409)=>response({error:{message}},status);
 export {pendingReworkSQL};
+const headChanged='Review head or target changed. Reconcile the existing review before Unblock.';
+const conflictOnly=q=>q.reason==='resolve_conflicts'&&/^(?:please )?(?:resolve|fix)(?: (?:all|the))? (?:merge )?conflicts(?: and (?:run|rerun) (?:the )?(?:checks|tests))?[.!]?$/i.test(q.instructions.trim());
+const eligibleConflict=`q.state='queued' AND q.reason='resolve_conflicts' AND t.archived_at IS NULL AND t.phase='ready'
+  AND t.planning_run_id IS NULL AND t.recovered_review_json IS NULL
+  AND q.execution_instructions=t.instructions||char(10)||char(10)||'Rework (resolve_conflicts): '||q.instructions
+  AND (t.scheduling_blocker_json IS NULL OR (json_extract(t.scheduling_blocker_json,'$.reason')='${headChanged}'
+    AND EXISTS(SELECT 1 FROM native_task_history h WHERE h.task_id=t.id AND h.kind='rework_blocked'
+      AND h.actor='scheduler' AND h.evidence_json=t.scheduling_blocker_json)))
+  AND s.id=q.target_attempt_id AND s.state='completed' AND json_extract(s.result_json,'$.repository.publication.receipt')=json(q.target_json)
+  AND json_extract(s.result_json,'$.repository.publication.state')='published'
+  AND (json_extract(s.result_json,'$.containerStopped')=1 OR json_extract(s.result_json,'$.runnerRetired')=1)`;
+const conflictRows=`FROM native_rework_requests q JOIN native_tasks t ON t.id=q.task_id
+  JOIN standalone_tasks s ON s.id=${latestAttemptSQL}`;
+
+async function recordConflictResolution(env,task,q,proof){
+  const target=JSON.parse(q.target_json),encoded=JSON.stringify(proof);
+  if(proof.url!==target.review.url||proof.number!==target.review.id||proof.originalHead!==target.review.revision||
+    proof.repository!==target.repository||proof.targetRef!==target.targetRef||!Array.isArray(proof.requiredChecks)||
+    !proof.requiredChecks.length||![proof.head,proof.base].every(value=>/^[a-f0-9]{40}$/.test(value)))return false;
+  const [result]=await env.DB.batch([
+    env.DB.prepare(`UPDATE native_rework_requests SET state='resolved',resolution_json=? WHERE id IN
+      (SELECT q.id ${conflictRows} WHERE q.id=? AND t.version=? AND q.target_json=? AND ${eligibleConflict})`)
+      .bind(encoded,q.id,task.version,q.target_json),
+    env.DB.prepare(`UPDATE native_tasks SET scheduling_blocker_json=NULL,scheduling_wait=NULL,scheduling_retry_at=NULL,
+      scheduling_failures=0,scheduling_failure_since=NULL,version=version+1,updated_at=unixepoch() WHERE id=? AND changes()=1`).bind(q.task_id),
+    env.DB.prepare(`INSERT INTO native_task_history(task_id,attempt_id,kind,actor,evidence_json)
+      SELECT ?,?,'rework_resolved','github-observation',json_object('request_id',?,'resolution',json(?)) WHERE changes()=1`)
+      .bind(q.task_id,q.target_attempt_id,q.id,encoded),
+  ]);
+  return Boolean(result.meta.changes);
+}
+
+// Review reads do not need a runner or a deployment slot. The same conditional
+// write competes with dispatch, so an already dispatched request cannot close.
+export async function observeQueuedConflictResolutions(env){
+  const {results}=await env.DB.prepare(`SELECT q.*,t.version,json_extract(t.data_json,'$.repositoryBinding') AS binding
+    ${conflictRows} WHERE ${eligibleConflict} AND COALESCE(q.resolution_checked_at,0)<=unixepoch()-60
+    ORDER BY COALESCE(q.resolution_checked_at,0),q.created_at LIMIT 5`).all();
+  for(const q of results){
+    const claimed=await env.DB.prepare("UPDATE native_rework_requests SET resolution_checked_at=unixepoch() WHERE id=? AND state='queued' AND COALESCE(resolution_checked_at,0)<=unixepoch()-60").bind(q.id).run();
+    if(!claimed.meta.changes||!conflictOnly(q))continue;
+    try{
+      const status=await env.CODEX_RUNTIME.repositoryReworkStatus(q.binding,{taskId:q.task_id,publication:JSON.parse(q.target_json),
+        repositoryAuthority:JSON.parse(q.repository_authority_json??'null'),verifyConflictResolution:true});
+      if(status?.resolution)await recordConflictResolution(env,q,q,status.resolution);
+    }catch{continue;}
+  }
+}
 export async function reworkReplay(env,id,body,email) {
   if(!uuid.test(body.attempt_id??''))return null;
   const q=await env.DB.prepare('SELECT * FROM native_rework_requests WHERE id=?').bind(body.attempt_id).first();
@@ -55,8 +103,11 @@ export async function dispatchRework(env,task) {
   const capability=await env.CODEX_RUNTIME?.repositoryCapabilities(binding);
   if(!capability?.configured)throw Error('Repository binding/runtime unavailable; restore access.');
   if(!capability.canRework)return {blocker:'Provider cannot update this review. Restore support for same-review updates before Unblock.'};
-  const status=await env.CODEX_RUNTIME.repositoryReworkStatus(binding,{taskId:task.id,publication:target,repositoryAuthority:JSON.parse(q.repository_authority_json??'null')});
+  const status=await env.CODEX_RUNTIME.repositoryReworkStatus(binding,{taskId:task.id,publication:target,repositoryAuthority:JSON.parse(q.repository_authority_json??'null'),
+    ...(conflictOnly(q)&&{verifyConflictResolution:true})});
   if(!status?.ok) {
+    if(status?.resolution&&conflictOnly(q))return {resolved:await recordConflictResolution(env,task,q,status.resolution)};
+    if(status?.wait==='review_checks')return {wait:'review_checks'};
     if(status?.blocker)return {blocker:status.blocker};
     throw Error('Review status unavailable; restore repository read access.');
   }

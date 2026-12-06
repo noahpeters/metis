@@ -28,7 +28,8 @@ test('Worker Git proxy uses a supported redirect mode and refuses upstream redir
   {type:'ESModule',path:root+'src/github-installation.mjs'},
   {type:'ESModule',path:root+'runtime/repositories/cabinitron-review.mjs'},
   {type:'ESModule',path:root+'src/repository-adapters/ui-evidence.mjs'},
-  ...['deadline','errors','http','github-observation'].map(name=>({type:'ESModule',path:root+'runtime/repositories/'+name+'.mjs'}))
+  {type:'ESModule',path:root+'src/repository-adapters/branch.mjs'},
+  ...['deadline','errors','http','github-observation','conflict-resolution'].map(name=>({type:'ESModule',path:root+'runtime/repositories/'+name+'.mjs'}))
  ]}));
  t.after(()=>mf.dispose());
  const response=await mf.dispatchFetch('http://test/');assert.equal(response.status,200);assert.equal(await response.text(),'test advertisement');
@@ -78,7 +79,8 @@ test('Worker broker locks, saves and reads D1 through a private authenticated se
   {type:'ESModule',path:root+'src/github-installation.mjs'},
   {type:'ESModule',path:root+'runtime/repositories/cabinitron-review.mjs'},
   {type:'ESModule',path:root+'src/repository-adapters/ui-evidence.mjs'},
-  ...['deadline','errors','http','github-observation'].map(name=>({type:'ESModule',path:root+'runtime/repositories/'+name+'.mjs'}))
+  {type:'ESModule',path:root+'src/repository-adapters/branch.mjs'},
+  ...['deadline','errors','http','github-observation','conflict-resolution'].map(name=>({type:'ESModule',path:root+'runtime/repositories/'+name+'.mjs'}))
   ]},
   {name:'store',d1Databases:{DB:'store-test'},bindings:{REPOSITORY_STORE_TOKEN:'test-bridge'},modules:[
    {type:'ESModule',path:root+'store-test.mjs',contents:`import {repositoryStore} from './src/repository-store.mjs';export default {fetch(request,env){return repositoryStore(request,env);}};`},

@@ -13,7 +13,7 @@ export async function observeGithubReview(api,publication,{repository,requiredCh
   if(row.head.sha!==submitted){
     // Human conflict resolution can advance the same PR before it merges.
     // Require proof that the PR on the enrolled target retained our commit.
-    const openDescendant=verifyTarget&&row.state==='open'&&row.merged===false&&
+    const openDescendant=row.html_url===publication.review.url&&row.state==='open'&&row.merged===false&&
       typeof publication.review.branch==='string'&&row.head?.ref===publication.review.branch;
     check((row.merged||openDescendant) && String(row.number)===publication.review.id &&
       row.base?.ref===publication.targetRef && row.base?.repo?.full_name===repository &&

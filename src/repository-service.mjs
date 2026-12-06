@@ -1,4 +1,5 @@
 import {JsonApi} from '../runtime/repositories/http.mjs';
+import {verifiedConflictResolution} from '../runtime/repositories/conflict-resolution.mjs';
 import {observeGithubReview} from '../runtime/repositories/github-observation.mjs';
 import {githubHeaders, repositoryInstallation, githubTrackingOptions, discoveryPermissions, missingPublishingPermissions, writePermissions, githubAppCredentials, publicGithubTrackingOptions} from './github-installation.mjs';
 import {bindingPattern,loadRegistration,listRegistrations,parseRegistration,parseRepositoryDiscovery} from './repository-registration.mjs';
@@ -341,7 +342,7 @@ export async function observeRecordedGithubReview(env,binding,{taskId,publicatio
 }
 
 // Read-only provider probe; no execution runner or subscription credential is needed.
-export async function repositoryReworkStatus(env,binding,{taskId,publication,repositoryAuthority},fetchImpl=fetch) {
+export async function repositoryReworkStatus(env,binding,{taskId,publication,repositoryAuthority,verifyConflictResolution=false},fetchImpl=fetch) {
   let auth,config;
   try {
     config=repositoryBinding(env,binding);
@@ -359,6 +360,11 @@ export async function repositoryReworkStatus(env,binding,{taskId,publication,rep
     if(String(row.number)!==reviewId||!['open','closed'].includes(row.state)||typeof row.merged!=='boolean')return {ok:false};
     if(row.merged)return {ok:false,blocker:'Review is merged. Create a new task for follow-up work.'};
     if(row.state==='closed')return {ok:false,blocker:'Review is closed. Ask the owner to reopen it, then Unblock.'};
+    if(verifyConflictResolution&&publication.changeId===taskId){
+      const api=new JsonApi({origin:'https://api.github.com',headers:async()=>githubHeaders('Bearer '+auth.token),fetchImpl});
+      const evidence=await verifiedConflictResolution(api,config,publication,row);
+      if(evidence)return {ok:false,...evidence};
+    }
     if(row.head?.sha!==publication.review.revision||row.base?.ref!==publication.targetRef||row.head?.repo?.full_name!==publication.repository||row.base?.repo?.full_name!==publication.repository)
       return {ok:false,blocker:'Review head or target changed. Reconcile the existing review before Unblock.'};
     return {ok:true};

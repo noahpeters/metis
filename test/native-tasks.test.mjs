@@ -13,11 +13,12 @@ import {proxyApi} from '../src/ui/api.mjs';
 import {executeRepositoryPublication,flushRepositoryPublications} from '../src/repository-publication.mjs';
 import {scheduleBoardObservations} from '../src/native-task-board.mjs';
 import {planNativeRpcRecovery} from '../src/native-recovery.mjs';
-function fixture(t,{beforeSchedulingMigration,beforeDeploymentMigration,beforeReleaseGuardMigration,databasePath,restored=false}={}){
+function fixture(t,{beforeSchedulingMigration,beforeDeploymentMigration,beforeReleaseGuardMigration,beforeConflictResolutionMigration,databasePath,restored=false}={}){
   const sql=new DatabaseSync(databasePath??':memory:');t.after(()=>{if(sql.isOpen)sql.close();});
-  if(!restored)for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_notes.sql','0034_task_archival.sql','0035_task_priority.sql','0036_queued_rework.sql','0038_deployment_archival.sql','0039_runtime_release_guard.sql','0040_recovered_native_reviews.sql','0041_native_child_diff_parents.sql','0042_native_task_planning.sql','0043_planning_references.sql','0045_manual_planning_start.sql']) {
+  if(!restored)for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_notes.sql','0034_task_archival.sql','0035_task_priority.sql','0036_queued_rework.sql','0038_deployment_archival.sql','0039_runtime_release_guard.sql','0040_recovered_native_reviews.sql','0041_native_child_diff_parents.sql','0042_native_task_planning.sql','0043_planning_references.sql','0045_manual_planning_start.sql','0046_verified_conflict_resolution.sql']) {
     if(file==='0031_native_scheduling.sql')beforeSchedulingMigration?.(sql);
     if(file==='0038_deployment_archival.sql')beforeDeploymentMigration?.(sql);
+    if(file==='0046_verified_conflict_resolution.sql')beforeConflictResolutionMigration?.(sql);
     if(file==='0039_runtime_release_guard.sql')beforeReleaseGuardMigration?.(sql);
     sql.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
   }
@@ -2995,4 +2996,55 @@ test('a held checkpoint restores directly into its verified child review only fo
   assert.equal(detail.task.recovered_review.restoredFromArchive,true);
   assert.equal(detail.task.state,'in_review');
   assert.equal(detail.attempts.length,1);
+});
+
+test('verified conflict resolution closes queued work during a release without creating another attempt',async t=>{
+  const {observeQueuedConflictResolutions}=await import('../src/native-rework.mjs');
+  const f=fixture(t),q=await submittedReworkTask(f),busy=await f.create('occupant');
+  await f.action(busy,'ready');await f.action(busy,'start',{attempt_id:crypto.randomUUID()});
+  assert.equal((await f.action(q.id,'rework',q.request)).status,202);
+  f.sql.prepare("UPDATE native_tasks SET execution_plan='Resolve the conflicts' WHERE id=?").run(q.id);
+  const request=q.request,head='b'.repeat(40),base='c'.repeat(40);
+  const proof={repository:q.target.repository,targetRef:'main',url:q.target.review.url,number:q.target.review.id,
+    originalHead:q.target.review.revision,head,base,requiredChecks:['verify'],observedAt:new Date().toISOString()};
+  let result={wait:'review_checks'};
+  f.env.CODEX_RUNTIME.repositoryReworkStatus=async(binding,input)=>{
+    assert.equal(binding,'example');assert.equal(input.verifyConflictResolution,true);return result;
+  };
+  const poll=async()=>{f.sql.prepare('UPDATE native_rework_requests SET resolution_checked_at=NULL WHERE id=?').run(request.attempt_id);await observeQueuedConflictResolutions(f.env);};
+  await poll();
+  assert.equal((await f.get(q.id)).task.state,'plan_ready');
+  result={resolution:{...proof,originalHead:head}};await poll();
+  assert.equal((await f.get(q.id)).rework_requests[0].state,'queued');
+  result={resolution:proof};await poll();await poll();
+  const d=await f.get(q.id);assert.equal(d.task.state,'completed');assert.equal(d.attempts.length,1);
+  assert.deepEqual(d.attempts[0].result.repository.publication.receipt,q.target);
+  assert.equal(d.rework_requests[0].state,'resolved');assert.equal(d.rework_requests[0].dispatched_at,null);
+  assert.deepEqual(JSON.parse(d.rework_requests[0].resolution_json),proof);
+  assert.equal(d.history.filter(h=>h.kind==='rework_resolved').length,1);
+  assert.equal((await (await f.action(q.id,'rework',request)).json()).rework_state,'resolved');
+  const board=await (await f.request('GET','/board')).json();assert.ok(board.cards.some(c=>c.id===q.id&&c.lane==='completed'));
+});
+
+test('conflict recognition migration preserves existing queued and dispatched requests and their history',t=>{
+  let expected;
+  const f=fixture(t,{beforeConflictResolutionMigration(sql){
+    for(const state of ['queued','dispatched']){
+      const task=crypto.randomUUID(),attempt=crypto.randomUUID();
+      sql.prepare("INSERT INTO native_tasks(id,title,instructions,data_json,created_by) VALUES(?,'T','Original','{}','operator')").run(task);
+      sql.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor) VALUES(?,'Original','completed','codex')").run(attempt);
+      sql.prepare("INSERT INTO native_task_attempts(id,task_id,requested_by) VALUES(?,?,'operator')").run(attempt,task);
+      sql.prepare("INSERT INTO native_rework_requests(id,task_id,target_attempt_id,target_json,reason,instructions,execution_instructions,requested_by,state,created_at,dispatched_at) VALUES(?,?,?,'{}','resolve_conflicts','resolve conflicts','original request','operator',?,100,?)")
+        .run(crypto.randomUUID(),task,attempt,state,state==='dispatched'?102:null);
+    }
+    expected=sql.prepare('SELECT * FROM native_rework_requests ORDER BY rowid').all();
+  }});
+  const rows=f.sql.prepare('SELECT * FROM native_rework_requests ORDER BY rowid').all();
+  for(const [index,{resolution_json,resolution_checked_at,...old}] of rows.entries()){
+    assert.deepEqual(old,{...expected[index]});assert.equal(resolution_checked_at,null);assert.equal(resolution_json,null);
+  }
+  assert.equal(rows.length,2);
+  assert.deepEqual(f.sql.prepare('PRAGMA foreign_key_check').all(),[]);
+  const objects=f.sql.prepare("SELECT name FROM sqlite_schema WHERE name IN ('native_task_deployment_archive','native_child_diff_parents','invalidate_rework_plan','native_rework_pending')").all();
+  assert.equal(objects.length,4);
 });

@@ -5,7 +5,7 @@ import {repositoryAdministration} from '../src/repository-admin.mjs';
 import {repositoryCatalog,validateRepositoryRegistration,discoverRepositoryTrackingOptions,repositoryRegistrationEnv,repositoryServiceFetch,issueRepositoryCapability,verifyRepositoryCapability,prepareRepositoryExecution,providerAuthorization,providerObservationAuthorization,repositoryCapabilities} from '../src/repository-service.mjs';
 import {repositoryStore} from '../src/repository-store.mjs';import {HttpRepositoryStore} from '../runtime/repositories/store.mjs';
 const claims={source:{adapter:'github',repository:'example/project',ref:'main'},binding:'example',taskId:'1'.repeat(36),logicalTaskId:'2'.repeat(36),executionId:'1'.repeat(36)};
-function fixture(t){const sql=new DatabaseSync(':memory:');t.after(()=>sql.close());for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0025_repository_object_grants.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_notes.sql','0034_task_archival.sql','0035_task_priority.sql','0036_queued_rework.sql','0038_deployment_archival.sql','0039_runtime_release_guard.sql','0040_recovered_native_reviews.sql','0041_native_child_diff_parents.sql','0042_native_task_planning.sql','0043_planning_references.sql','0045_manual_planning_start.sql'])sql.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
+function fixture(t){const sql=new DatabaseSync(':memory:');t.after(()=>sql.close());for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0025_repository_object_grants.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_notes.sql','0034_task_archival.sql','0035_task_priority.sql','0036_queued_rework.sql','0038_deployment_archival.sql','0039_runtime_release_guard.sql','0040_recovered_native_reviews.sql','0041_native_child_diff_parents.sql','0042_native_task_planning.sql','0043_planning_references.sql','0045_manual_planning_start.sql','0046_verified_conflict_resolution.sql'])sql.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
  const DB={prepare(query){let values=[];return {bind(...args){values=args;return this;},async first(){return sql.prepare(query).get(...values)??null;},async run(){return {meta:{changes:Number(sql.prepare(query).run(...values).changes)}};},async all(){return {results:sql.prepare(query).all(...values)};}};},async batch(items){return Promise.all(items.map(s=>s.run()));}};
  const config={source:{adapter:'github',repository:'example/project',ref:'main'},remote:'https://github.com/example/project.git',token:'publisher-secret',readToken:'reader-secret',session:'operator-cookie',authorization:'provider-write-auth',store:{origin:'https://control.example/store',token:'private-store-secret'},capture:{output:'capture.png'},artifactsMedia:{apiToken:'media-secret'}};
  const env={DB,PUBLIC_BASE_URL:'http://localhost',REPOSITORY_CAPABILITY_KEY:'x'.repeat(32),REPOSITORY_PUBLIC_ORIGIN:'https://broker.example',REPOSITORY_PROVIDERS_JSON:JSON.stringify({example:config})};
@@ -460,4 +460,33 @@ test('rework dispatch probe reads the pinned review and rejects terminal reviews
   row={...row,state:'open',merged:false,head:{...row.head,sha:'b'.repeat(40)}};assert.match((await repositoryReworkStatus(f.env,'example',input,fetchImpl)).blocker,/head or target changed/);
   assert.ok(calls.every(call=>call.method==='GET'&&call.url==='https://api.github.com/repos/example/project/pulls/158'));
   assert.deepEqual(await repositoryReworkStatus(f.env,'example',input,async()=>{throw Error('offline');}),{ok:false});
+});
+
+test('a clean conflict resolution pins the original PR, both ancestors, exact checks and final branch tips',async()=>{
+  const {verifiedConflictResolution}=await import('../runtime/repositories/conflict-resolution.mjs');
+  const {reviewBranchFor}=await import('../src/repository-adapters/branch.mjs');
+  const original='a'.repeat(40),head='b'.repeat(40),base='c'.repeat(40),task=crypto.randomUUID();
+  const repository='example/project',url='https://github.com/'+repository+'/pull/43',branch=await reviewBranchFor(task);
+  const pub={changeId:task,review:{id:'43',url,revision:original}},config={source:{repository,ref:'main'},requiredChecks:['verify']};
+  const row={number:43,html_url:url,state:'open',merged:false,draft:false,mergeable:true,
+    base:{sha:base,ref:'main',repo:{full_name:repository}},head:{sha:head,ref:branch,repo:{full_name:repository}}};
+  let missingAncestor=null,conclusion='success',target=base,finalRow=row;
+  const api={async request(path){
+    if(path.includes('/compare/')){
+      const ancestor=path.split('/compare/')[1].split('...')[0];
+      assert.ok([base,original].includes(ancestor));return {status:ancestor===missingAncestor?'diverged':'ahead',merge_base_commit:{sha:ancestor}};
+    }
+    if(path.includes('/check-runs'))return {total_count:1,check_runs:[{head_sha:head,name:'verify',status:'completed',conclusion}]};
+    if(path.includes('/status?'))return {sha:head,total_count:0,statuses:[]};
+    if(path.endsWith('/pulls/43'))return finalRow;
+    assert.ok(path.endsWith('/git/ref/heads/main'));return {ref:'refs/heads/main',object:{type:'commit',sha:target}};
+  }};
+  const check=(r=row)=>verifiedConflictResolution(api,config,pub,r);
+  assert.equal((await check()).resolution.head,head);
+  for(missingAncestor of [original,base])assert.equal(await check(),null);
+  missingAncestor=null;
+  for(conclusion of ['failure','skipped','neutral'])assert.equal(await check(),null);
+  conclusion='success';target=head;assert.deepEqual(await check(),{wait:'review_checks'});
+  target=base;finalRow={...row,head:{...row.head,sha:original}};assert.deepEqual(await check(),{wait:'review_checks'});
+  for(const other of [{draft:true},{mergeable:false},{number:44},{head:{...row.head,ref:'other'}},{base:{...row.base,ref:'staging'}}])assert.equal(await check({...row,...other}),null);
 });
