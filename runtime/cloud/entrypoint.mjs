@@ -3,8 +3,8 @@ import {checkoutCredential,credentialObservationKey,executionCredentialRequests}
 import {safeCredentialObservation} from '../../src/credential-observation.mjs';
 import {WorkerEntrypoint} from 'cloudflare:workers';
 import {Container} from '@cloudflare/containers';
-import {executeOnce, retireStoppedRunner, runnerRetirement} from './execution-ledger.mjs';
-import {confirmCredentialReturn,executeContainerTask} from './container-task.mjs';
+import {executeOnce, expireRunnerHandle, hasAcceptedRunner, retireStoppedRunner, runnerRecovery, runnerRetirement} from './execution-ledger.mjs';
+import {confirmCredentialReturn,executeContainerTask,reconnectContainerTask} from './container-task.mjs';
 import {repositorySleepAfter} from '../repositories/deadline.mjs';
 
 export class CodexContainer extends Container {
@@ -48,9 +48,32 @@ export class CodexContainer extends Container {
     try {return await executeContainerTask(this,task,auth,repositoryConfig,checkout);}
     finally {this.runnerActive=false;}
   }
+  async forgetExpiredRunner(payload){
+    await this.ctx.blockConcurrencyWhile(()=>expireRunnerHandle(this.ctx.storage,payload));
+  }
   async #runTask(task) {
     const broker=this.env.CREDENTIAL_BROKER;
     if (!broker && !task.executionId) return {state:'blocked',reason:'credential_broker_unconfigured'};
+    const lock=fn=>this.ctx.blockConcurrencyWhile(fn);
+    const recovery=task.repositoryBinding&&task.executionSlice!=null?runnerRecovery(this.ctx.storage,task,lock,
+      (expiresAt,payload)=>this.schedule(new Date(Math.ceil(expiresAt/1000)*1000),'forgetExpiredRunner',payload)):null;
+    const reconnect=async()=>{
+      const h=await recovery?.read();
+      if(!h)return null;
+      this.runnerActive=true;
+      try{
+        const receipt=await reconnectContainerTask(this,task,h,{broker,artifactsBroker:this.env.ARTIFACTS_BROKER,recovery});
+        // Keep retrying the existing RPC inside its normal remediation budget.
+        if(!receipt&&await recovery.read())throw Error('existing_runner_receipt_pending');
+        return receipt;
+      }
+      finally{this.runnerActive=false;}
+    };
+    // A replay needs no new repository capability, checkout or launch. In
+    // particular the original parent revision may have landed in the meantime.
+    if(await hasAcceptedRunner(this.ctx.storage,task)){
+      return executeOnce(this.ctx.storage,task,()=>{throw Error('accepted_runner_missing');},lock,reconnect);
+    }
     let repositoryConfig;
     if(task.repositoryBinding) {
       try {repositoryConfig=await this.env.REPOSITORY_SERVICE?.executionConfig(task.repositoryBinding,task);}
@@ -70,9 +93,9 @@ export class CodexContainer extends Container {
       if(task.executionId)return this.#runContainer(task,'',repositoryConfig,{artifacts});
       const {grant,reason,waitMs,timing}=await checkoutCredential(broker,requestId,this.ctx.storage);
       if(reason)return {state:'blocked',reason,credentialWait:timing,result:{containerStopped:true,credentialWait:{outcome:reason,waitMs}}};
-      const receipt = await this.#runContainer(task,grant.auth,repositoryConfig,{broker,grant:{...grant,requestId},artifacts});
+      const receipt = await this.#runContainer(task,grant.auth,repositoryConfig,{broker,grant:{...grant,requestId},artifacts,recovery});
       return {...receipt,credentialWait:timing,result:{...receipt.result,credentialWait:{outcome:'granted',waitMs}}};
-    },fn=>this.ctx.blockConcurrencyWhile(fn));
+    },lock,reconnect);
   }
 }
 export default class CodexRuntime extends WorkerEntrypoint {
