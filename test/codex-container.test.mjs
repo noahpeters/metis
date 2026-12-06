@@ -312,8 +312,15 @@ test('intake planner accepts a structured no-command decision from a read-only s
   const task={taskId:'intake',instructions:'Change Contact us to Get in touch',verification:'intake_plan_v1'};
   const result=await runCodex(task,auth,{spawnProcess:fakeSpawn({stream,planning:true})});
   assert.equal(result.state,'completed');assert.deepEqual(result.result.intake,plan);assert.equal(result.result.commandCount,0);
-  stream.splice(1,0,events[1]);
-  assert.equal((await runCodex(task,auth,{spawnProcess:fakeSpawn({stream,planning:true})})).reason,'intake_plan_invalid');
+  for(const event of [events[1],{type:'item.completed',item:{type:'command_execution',status:'failed',exit_code:1}},
+    {type:'item.started',item:{type:'command_execution',id:'unfinished'}}]){
+    const withCommand=[stream[0],event,...stream.slice(1)];
+    assert.equal((await runCodex(task,auth,{spawnProcess:fakeSpawn({stream:withCommand,planning:true})})).reason,'intake_shell_command_observed');
+  }
+  for(const [message,reason] of [['invalid JSON','intake_response_not_json'],['{}','intake_decision_invalid']]){
+    const invalid=[events[0],{type:'item.completed',item:{type:'agent_message',text:message}},events.at(-1)];
+    assert.equal((await runCodex(task,auth,{spawnProcess:fakeSpawn({stream:invalid,planning:true})})).reason,reason);
+  }
 });
 
 test('only intake enables live public web research and implementation can open the pinned files',async()=>{

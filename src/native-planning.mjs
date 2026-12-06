@@ -81,6 +81,7 @@ async function settle(env,row){
   // when the stopped runner returned its credential without executing commands.
   const retryTimeout=reason==='execution_timeout'&&row.failures===0&&result?.containerStopped===true&&
     result.credentialCheckin==='confirmed'&&result.commandCount===0&&
+    result.executionProgress?.lastCommand===null&&Array.isArray(result.executionProgress.commands)&&result.executionProgress.commands.length===0&&
     (result.artifactsCredentialRevocation==null||result.artifactsCredentialRevocation==='confirmed');
   if(!decision&&now-(row.failure_since??now)<recoveryPolicy(env).budget&&(retryLegacy||retryTimeout||transientReceipt({reason,result}))){
     await env.DB.prepare(`UPDATE native_tasks SET planning_run_id=NULL,planning_failures=planning_failures+1,planning_failure_since=COALESCE(planning_failure_since,unixepoch()),
@@ -89,7 +90,12 @@ async function settle(env,row){
     return;
   }
   const manifest=sources.map(source=>source.url+' @ '+source.commit+'\n'+source.files.map(file=>'  '+file.path).join('\n')).join('\n');
-  const text=snapshot?.error??decision?.text??('Planning could not produce a verified execution plan. '+(reason??(legacyReceipt?'The runner returned a standard execution receipt without an intake decision':'Invalid or incomplete planner receipt'))+'.');
+  const plannerFailure={
+    intake_shell_command_observed:'The planning runner attempted a shell command. Retry with the supplied references and planning tools.',
+    intake_response_not_json:'The planning runner returned unreadable JSON. Retry the planning pass.',
+    intake_decision_invalid:'The planning response did not meet the execution-plan requirements. Review the outcome, steps, acceptance checks and any unresolved questions.',
+  }[reason];
+  const text=snapshot?.error??decision?.text??plannerFailure??('Planning could not produce a verified execution plan. '+(reason??(legacyReceipt?'The runner returned a standard execution receipt without an intake decision':'Invalid or incomplete planner receipt'))+'.');
   const ready=!snapshot?.error&&decision?.decision==='ready';
   const plan=ready&&manifest?text+'\n\nPinned GitHub sources\n'+manifest:text;
   const blocker=ready?null:JSON.stringify({tag:'blocked: planning',reason:text,required_intervention:'Clarify the brief or resolve the planner failure, then unblock to plan again.'});

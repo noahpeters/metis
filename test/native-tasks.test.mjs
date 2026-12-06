@@ -2589,11 +2589,12 @@ test('an unusable plan blocks intake, while a transient broker wait frees the pl
 test('only a clean read-only planner timeout receives a single fresh attempt',async t=>{
   const {reconcilePlanning,executePlanning}=await import('../src/native-planning.mjs');
   for(const [overrides,canRetry] of [[{},true],[{credentialCheckin:'unconfirmed'},false],[{containerStopped:false},false],
-    [{commandCount:1},false],[{artifactsCredentialRevocation:'pending'},false]]){
+    [{commandCount:1},false],[{executionProgress:undefined},false],[{executionProgress:{lastCommand:{status:'failed'},commands:[{}]}},false],
+    [{artifactsCredentialRevocation:'pending'},false]]){
     const f=fixture(t);f.env.NATIVE_TASK_PLANNING='required';
     const id=await f.create('Plan the saved design material order');await f.action(id,'ready');
     f.env.CODEX_RUNTIME.execute=async()=>({state:'failed',reason:'execution_timeout',result:{
-      containerStopped:true,credentialCheckin:'confirmed',commandCount:0,...overrides}});
+      containerStopped:true,credentialCheckin:'confirmed',commandCount:0,executionProgress:{lastCommand:null,commands:[]},...overrides}});
     const deliver=async()=>{
       await reconcilePlanning(f.env);
       const run=f.sql.prepare('SELECT planning_run_id FROM native_tasks WHERE id=?').get(id).planning_run_id;

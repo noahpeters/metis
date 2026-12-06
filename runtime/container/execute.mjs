@@ -328,9 +328,14 @@ export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=task.v
       return {state:'blocked',reason:`codex_execution_not_verified_exit_${Number.isInteger(exitCode)?exitCode:'unknown'}_${category}`,result:progress.snapshot()};
     }
     if(planning){
+      const activity=progress.snapshot();
+      // commandCount includes only successful commands. Failed or interrupted
+      // shell commands also violate the planner's read-only execution contract.
+      if(activity.executionProgress.lastCommand||evidence.commandCount!==0)return {state:'blocked',reason:'intake_shell_command_observed'};
       let intake;
-      try{intake=JSON.parse(evidence.finalMessage);}catch{}
-      if(evidence.commandCount!==0||!readIntakePlan(intake,task.planningContext?.previousPlan))return {state:'blocked',reason:'intake_plan_invalid'};
+      try{intake=JSON.parse(evidence.finalMessage);}
+      catch{return {state:'blocked',reason:'intake_response_not_json'};}
+      if(!readIntakePlan(intake,task.planningContext?.previousPlan))return {state:'blocked',reason:'intake_decision_invalid'};
       if(files){
         try{await publishPlannerFiles(files.output,task.attachments,credentialValues,notesFetch);}
         catch{return {state:'failed',reason:'planner_attachment_upload_failed'};}
