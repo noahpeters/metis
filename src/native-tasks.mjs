@@ -1,5 +1,6 @@
 import {startExecutionWorkflow} from './workflow-dispatch.mjs';
 import {attachPlanningGithubReview} from './planning-github-review.mjs';
+import {readIntakePlan} from './intake-plan.mjs';
 import {planningRequired,planGate,requestManualPlanning} from './native-planning.mjs';
 import {attachRecoveredReview,textDigest} from './recovered-cabinitron-review.mjs';
 import {pendingReworkSQL,reworkReplay,enqueueRework,dispatchRework} from './native-rework.mjs';
@@ -151,31 +152,36 @@ export async function nativeTasksForIdentity(email,method,path,body,env,reposito
     return replay?.actor===email&&replay.kind===kind?json({id}):fail('Task changed, archival state differs, or background work is active. Refresh; wait for execution/publication and confirmed runner retirement before archiving.',409);
   }
   if(action==='revise-held') {
-    const {instructions,version,request_id:requestId}=body;
+    const {instructions,version,request_id:requestId,plan}=body;
     if(!Number.isInteger(version)||!uuid.test(requestId??'')||
       typeof instructions!=='string'||!instructions.trim()||instructions.length>10000)
       return fail('Enter revised instructions, a task version and a request UUID.');
+    const reviewed=plan===undefined?null:readIntakePlan(plan);
+    if(plan!==undefined&&reviewed?.decision!=='ready')return fail('Enter a reviewed outcome, steps and acceptance checks.');
     const prior=()=>env.DB.prepare("SELECT actor FROM native_task_history WHERE task_id=? AND kind='held_brief_revised' AND json_extract(evidence_json,'$.request_id')=?").bind(id,requestId).first();
     const replay=await prior();
     if(replay)return replay.actor===email?json({id}):fail('Brief revision request conflict',409);
     const [,changed]=await env.DB.batch([
       env.DB.prepare(`INSERT INTO native_task_history(task_id,kind,actor,evidence_json)
-        SELECT t.id,'held_brief_revised',?,json_object('request_id',?,'previous_version',t.version)
+        SELECT t.id,'held_brief_revised',?,json_object('request_id',?,'previous_version',t.version,'plan_replaced',?)
         FROM native_tasks t WHERE t.id=? AND t.version=? AND t.archived_at IS NOT NULL AND t.phase='ready'
-        AND t.execution_plan IS NOT NULL AND t.recovered_review_json IS NULL AND t.planning_run_id IS NULL
+        AND (t.execution_plan IS NOT NULL OR (?=1 AND EXISTS (SELECT 1 FROM native_task_history h WHERE h.task_id=t.id AND h.kind='held_brief_revised')))
+        AND t.recovered_review_json IS NULL AND t.planning_run_id IS NULL
         AND NOT ${pendingReworkSQL}
         AND NOT EXISTS (SELECT 1 FROM native_task_attempts a JOIN standalone_tasks s ON s.id=a.id
           WHERE a.task_id=t.id AND (s.state IN ('queued','running','completed') OR
             (s.state IN ('blocked','failed') AND COALESCE(json_extract(s.result_json,'$.containerStopped'),0)<>1
               AND COALESCE(json_extract(s.result_json,'$.runnerRetired'),0)<>1)))`)
-        .bind(email,requestId,id,version),
-      env.DB.prepare(`UPDATE native_tasks SET instructions=?,execution_plan=NULL,planning_failures=0,
+        .bind(email,requestId,Number(!!reviewed),id,version,Number(!!reviewed)),
+      env.DB.prepare(`UPDATE native_tasks SET instructions=?,execution_plan=?,reference_plan_id=NULL,planning_failures=0,
         planning_failure_since=NULL,planning_retry_at=NULL,scheduling_wait=NULL,scheduling_retry_at=NULL,
         scheduling_failure_since=NULL,scheduling_failures=0,version=version+1,updated_at=unixepoch()
-        WHERE id=? AND changes()=1`).bind(instructions,id),
+        WHERE id=? AND changes()=1`).bind(instructions,reviewed?.text??null,id),
+      ...(reviewed?[env.DB.prepare(`INSERT INTO native_task_notes(task_id,author_id,author_type,request_id,body)
+        SELECT ?,?,'human',?,? WHERE changes()=1`).bind(id,email,requestId,reviewed.text)]:[]),
     ]);
     if(changed.meta.changes||(await prior())?.actor===email)return json({id});
-    return fail('Revision requires an archived task with a saved plan and no live or completed implementation.',409);
+    return fail('Revision requires a held task and no live or completed implementation.',409);
   }
   if(task.archived_at!==null&&action!=='observe'&&!(action==='attach-review'&&body.restore_with_review===true))return fail('Task is archived; restore it before changing or executing it. Restoring Ready tasks permits automatic dispatch.',409);
   if(action==='attach-review')return attachRecoveredReview(env,task,body,email);
