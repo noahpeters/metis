@@ -35,6 +35,29 @@ test('Worker Git proxy uses a supported redirect mode and refuses upstream redir
  assert.equal((await mf.dispatchFetch('http://test/?redirect')).status,502);
 });
 
+test('GitHub review reads run in workerd and reject a redirect without a second request',async t=>{
+ const root=new URL('../',import.meta.url).pathname;
+ const mf=new Miniflare(convertV4MiniflareOptions({compatibilityDate:'2026-08-30',cf:false,modulesRoot:root,modules:[
+  {type:'ESModule',path:root+'read-review-test.mjs',contents:`
+   import {JsonApi} from './runtime/repositories/http.mjs';
+   export default {async fetch(incoming){
+    let calls=0;
+    const api=new JsonApi({origin:'https://api.github.com',fetchImpl:async(url,options)=>{
+      calls++;
+      await fetch('data:text/plain,ok',{redirect:options.redirect});
+      return new URL(incoming.url).searchParams.has('redirect')
+        ?new Response(null,{status:302,headers:{location:'https://elsewhere.example'}}):Response.json({number:207});
+    }});
+    try{return Response.json({review:await api.request('/repos/example/project/pulls/207'),calls});}
+    catch(error){return Response.json({error:error.code,calls});}
+   }}`},
+  ...['http','errors'].map(name=>({type:'ESModule',path:root+'runtime/repositories/'+name+'.mjs'})),
+ ]}));
+ t.after(()=>mf.dispose());
+ assert.deepEqual(await (await mf.dispatchFetch('http://test/')).json(),{review:{number:207},calls:1});
+ assert.deepEqual(await (await mf.dispatchFetch('http://test/?redirect')).json(),{error:'provider_http_302',calls:1});
+});
+
 test('Worker broker locks, saves and reads D1 through a private authenticated service binding',async t=>{
  const root=new URL('../',import.meta.url).pathname;
  const mf=new Miniflare(convertV4MiniflareOptions({compatibilityDate:'2026-08-30',cf:false,modulesRoot:root,workers:[
