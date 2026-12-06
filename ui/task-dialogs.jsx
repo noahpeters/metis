@@ -86,7 +86,7 @@ export function UnblockWithInstructionsDialog({ task, onClose, onSave }) {
 
 export function ForceRunDialog({ onClose, onConfirm, intakeRequired, hasPlan }) {
   return <TaskForm title="Force Immediate Run" submitLabel="Force Immediate Run" onClose={onClose} onSubmit={onConfirm}>
-    {() => <p>{intakeRequired?(hasPlan?'Start implementation now if the worker is available?':'Start intake planning now, then automatically start implementation when planning succeeds? Dependencies, approval and worker availability still apply.'):'Start this task immediately, even if another task is running? Force runs can use up to three runners.'}</p>}
+    {() => <p>{intakeRequired&&!hasPlan?'Start planning now and continue to implementation when the plan is ready?':'Start implementation now?'} Three independent runners are available for forced work. A runtime deployment pauses new starts.</p>}
   </TaskForm>;
 }
 

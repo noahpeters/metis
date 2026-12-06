@@ -212,7 +212,7 @@ function TaskOverview({ detail, busy, archiveAction, onEdit, onRevise, onForceRu
           <Button onPress={onRevise} isDisabled={busy}>Unblock with revised instructions</Button>
         </>}
         {!task.archived_at && !latest && task.phase !== 'cancelled' && <Button onPress={() => act('cancel')} isDisabled={busy}>Cancel task</Button>}
-        {!task.archived_at && ['ready','plan_ready'].includes(task.state) && <Button onPress={onForceRun} isDisabled={busy}>Force Immediate Run</Button>}
+        {!task.archived_at && ['ready','plan_ready','queued_rework'].includes(task.state) && <Button onPress={onForceRun} isDisabled={busy}>Force Immediate Run</Button>}
         {!task.archived_at && ['ready','plan_ready'].includes(task.state) && (!latest || canRetry) && <Button variant="primary"
           onPress={() => act('start', { attempt_id: crypto.randomUUID() })}
           isDisabled={busy || dependencies.some(dep => dep.satisfied === 0)}>
