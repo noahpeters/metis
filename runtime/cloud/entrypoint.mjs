@@ -58,9 +58,13 @@ export class CodexContainer extends Container {
     const recovery=task.repositoryBinding&&task.executionSlice!=null?runnerRecovery(this.ctx.storage,task,lock,
       (expiresAt,payload)=>this.schedule(new Date(Math.ceil(expiresAt/1000)*1000),'forgetExpiredRunner',payload)):null;
     const reconnect=async()=>{
-      const h=await recovery?.read();
+      const h=await lock(async()=>{
+        if(!recovery||await runnerRetirement(this.ctx.storage,task.taskId))return null;
+        const handle=await recovery.read();
+        if(handle)this.runnerActive=true;
+        return handle;
+      });
       if(!h)return null;
-      this.runnerActive=true;
       try{
         const receipt=await reconnectContainerTask(this,task,h,{broker,artifactsBroker:this.env.ARTIFACTS_BROKER,recovery});
         // Keep retrying the existing RPC inside its normal remediation budget.

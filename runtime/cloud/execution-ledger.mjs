@@ -103,10 +103,12 @@ export async function executeOnce(storage,task,run,lock=fn=>fn(),reconnect) {
       receipt={state:'blocked',reason:'execution_transport_ambiguous'};
     }
   }
-  await lock(async()=>{
-    await storage.put(key,{identity,receipt});
-    const h=await storage.get(runnerHandleKey);
-    if(h?.taskId===task.taskId&&h.slice===sliceOf(task))await storage.delete(runnerHandleKey);
-  });
+  const finish=async tx=>{
+    await tx.put(key,{identity,receipt});
+    const h=await tx.get(runnerHandleKey);
+    if(h?.taskId===task.taskId&&h.slice===sliceOf(task))await tx.delete(runnerHandleKey);
+  };
+  // Commit the receipt and erase the handle together before admitting a new slice.
+  await lock(()=>storage.transaction?storage.transaction(finish):finish(storage));
   return receipt;
 }
