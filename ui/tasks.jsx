@@ -186,8 +186,8 @@ export function Tasks({ page = 'tasks' }) {
 
 function TaskOverview({ detail, busy, archiveAction, onEdit, onRevise, onForceRun, act }) {
   const [reviewId,setReviewId]=useState(''),[head,setHead]=useState('');
-  const [extraPaths,setExtraPaths]=useState('');
-  useEffect(()=>{setReviewId('');setHead('');setExtraPaths('');},[detail.task.id,detail.attempts[0]?.id]);
+  const [extraPaths,setExtraPaths]=useState(''),[reviewBase,setReviewBase]=useState('');
+  useEffect(()=>{setReviewId('');setHead('');setExtraPaths('');setReviewBase('');},[detail.task.id,detail.attempts[0]?.id]);
   const { task, attempts, dependencies } = detail;
   const latest = attempts[0];
   const canRetry = ['blocked', 'failed'].includes(latest?.state) && latest?.result?.containerStopped === true;
@@ -230,10 +230,12 @@ function TaskOverview({ detail, busy, archiveAction, onEdit, onRevise, onForceRu
           <p>Use the native review that links to this task and contains its saved changes. Métis checks the revision and tracks deployment.</p>
           <TextInput label="Native review ID" value={reviewId} onChange={e=>{setReviewId(e.target.value.trim());setExtraPaths('');}} maxLength={32}/>
           <TextInput label="Reviewed commit" value={head} onChange={e=>{setHead(e.target.value.trim());setExtraPaths('');}} maxLength={40}/>
+          {['Cloud runtime: repository_checkpoint_conflict','Cloud runtime: repository_checkpoint_merge_conflict'].includes(latest.error) &&
+            <TextInput label="Reviewed main revision for a reconciled checkpoint" value={reviewBase} onChange={e=>setReviewBase(e.target.value.trim())} maxLength={40}/>}
           <TextArea label="Additional reviewed files, if any (one repository-relative path per line)"
             value={extraPaths} onChange={e=>setExtraPaths(e.target.value)} />
           <Button isDisabled={busy||!/^[a-f0-9]{32}$/.test(reviewId)||!/^[a-f0-9]{40}$/.test(head)}
-            onPress={()=>act('attach-review',{attempt_id:latest.id,review_id:reviewId,review_head:head,confirmed_extra_paths:extraPaths.split('\n').filter(Boolean)})}>Verify and attach review</Button>
+            onPress={()=>act('attach-review',{attempt_id:latest.id,review_id:reviewId,review_head:head,...(reviewBase&&{review_base:reviewBase}),confirmed_extra_paths:extraPaths.split('\n').filter(Boolean)})}>Verify and attach review</Button>
         </Section>}
       {latest?.result?.runnerRetired === true && !canRetry && <p {...stylex.props(styles.text)}>
         The runner stopped and its execution slot is free. The attempt outcome is still unknown. Review the attempt before running this work again.

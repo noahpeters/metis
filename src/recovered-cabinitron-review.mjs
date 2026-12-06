@@ -1,3 +1,4 @@
+import {checkpointSelectionSQL} from './execution-recovery.mjs';
 import {cabinitronRepository} from './repository-adapters/ui-evidence.mjs';
 
 const revision=/^[a-f0-9]{40}$/;
@@ -13,7 +14,7 @@ async function pathDigest(paths){
 }
 
 // This RPC can only read a native diff and Cabinitron's own production observation.
-export async function inspectRecoveredReview(service,{id,head,base,taskId,pathsHash}){
+export async function inspectRecoveredReview(service,{id,head,base,taskId,pathsHash,checkpointBase}){
   if(!reviewId.test(id)||!revision.test(head)||!revision.test(base)||!/^[a-f0-9]{64}$/.test(pathsHash))throw Error('Invalid review identity');
   async function read(path){
     const response=await service.fetch(new Request('https://review.internal/reviews/'+path,{headers:{'X-Review-Actor':'service:metis'},signal:AbortSignal.timeout(12000)}));
@@ -25,6 +26,16 @@ export async function inspectRecoveredReview(service,{id,head,base,taskId,pathsH
   if(row?.id!==id||row.head!==head||row.base!==base||!boundedPaths(files)||
     await pathDigest(files)!==pathsHash||
     !row.description?.includes('https://metis.from-trees.com/tasks/'+taskId))return {state:'mismatch'};
+
+  // At attachment time require the exact current main and membership of the
+  // checkpoint in its observed history. mainOrder also contains known second
+  // parents of main commits, which are ancestors of that same main.
+  if(checkpointBase!==undefined){
+    if(!revision.test(checkpointBase)||checkpointBase===base)return {state:'mismatch'};
+    const state=await read('state'),age=Date.now()-Date.parse(state?.checkedAt);
+    if(state?.main!==base||state.repositoryError||!(age>=0&&age<120000)||
+      !Array.isArray(state.mainOrder)||!state.mainOrder.includes(checkpointBase))return {state:'mismatch'};
+  }
 
   const exact=check?.output?.commit===head&&check.output.base===base&&check.output.ref==='refs/heads/'+row.branch;
   if(['closed','superseded'].includes(row.status))return {state:'closed'};
@@ -61,23 +72,38 @@ const eligible=`t.archived_at IS NULL AND t.phase='ready'
   AND (t.manual_unblocked_attempt_id IS NOT s.id OR ${sameBriefRetry})
   AND NOT EXISTS(SELECT 1 FROM native_task_attempts a WHERE a.id=s.id AND a.retry_at IS NOT NULL)
   AND NOT EXISTS(SELECT 1 FROM native_rework_requests q WHERE q.task_id=t.id AND q.state='queued')`;
-async function checkpoint(db,taskId,attemptId){
+// Conflict attempts can stop before writing a new manifest. Reuse the exact
+// selector the runner used at admission, bounded at that attempt.
+const conflictEligible=`t.archived_at IS NULL AND t.phase='ready' AND t.planning_run_id IS NULL
+  AND (t.scheduling_blocker_json IS NULL OR json_extract(t.scheduling_blocker_json,'$.tag')='blocked: planning')
+  AND json_extract(t.data_json,'$.repositoryBinding')='cabinitron' AND s.state='blocked'
+  AND s.error IN ('Cloud runtime: repository_checkpoint_conflict','Cloud runtime: repository_checkpoint_merge_conflict')
+  AND json_extract(s.result_json,'$.containerStopped')=1
+  AND NOT EXISTS (SELECT 1 FROM native_task_attempts a WHERE a.id=s.id AND (a.retry_at IS NOT NULL OR a.rework_reason IS NOT NULL))
+  AND NOT EXISTS (SELECT 1 FROM native_rework_requests q WHERE q.task_id=t.id AND q.state='queued')
+  AND NOT EXISTS (SELECT 1 FROM repository_records latest_source WHERE latest_source.key='execution:'||s.id
+    AND (json_type(latest_source.value,'$.changeSet')='object' OR json_type(latest_source.value,'$.previousCheckpoint')='object'))`;
+async function checkpoint(db,taskId,attemptId,rebased){
+  const candidate=rebased?`(SELECT (${checkpointSelectionSQL()}) FROM native_task_attempts current WHERE current.id=s.id)`:'s.id';
+  const allowed=rebased?conflictEligible:eligible;
   const row=await db.prepare(`SELECT json_extract(r.value,'$.snapshot.revision') AS base,
     json_extract(r.value,'$.snapshot.source.repository') AS repository,json_extract(r.value,'$.snapshot.source.adapter') AS adapter,
     json_extract(r.value,'$.snapshot.source.ref') AS ref,
-    COALESCE(json_extract(r.value,'$.changeSet'),json_extract(r.value,'$.previousCheckpoint')) AS changes
-    FROM native_tasks t JOIN standalone_tasks s ON s.id=${latest} JOIN repository_records r ON r.key='execution:'||s.id
-    WHERE t.id=? AND s.id=? AND ${eligible}`).bind(taskId,attemptId).first();
+    COALESCE(json_extract(r.value,'$.changeSet'),json_extract(r.value,'$.previousCheckpoint')) AS changes,substr(r.key,11) AS sourceAttempt
+    FROM native_tasks t JOIN standalone_tasks s ON s.id=${latest} JOIN repository_records r ON r.key='execution:'||${candidate}
+    WHERE t.id=? AND s.id=? AND ${allowed}`).bind(taskId,attemptId).first();
   if(row?.repository!==cabinitronRepository||row.adapter!=='artifacts'||row.ref!=='main'||!revision.test(row.base))return null;
   const manifest=JSON.parse(row.changes);
   if(manifest?.baseRevision!==row.base||manifest.source?.repository!==row.repository||manifest.source.adapter!=='artifacts'||manifest.source.ref!=='main')return null;
   const paths=manifest.changes?.map(change=>change.path);
-  return boundedPaths(paths)?{base:row.base,paths}:null;
+  return boundedPaths(paths)?{base:row.base,paths,sourceAttempt:row.sourceAttempt}:null;
 }
 
 export async function attachRecoveredReview(env,task,input,actor){
   const {review_id:id,review_head:head,attempt_id:attemptId}=input;
   if(typeof id!=='string'||!reviewId.test(id)||typeof head!=='string'||!revision.test(head)||typeof attemptId!=='string')return fail('Enter the native review ID and its full revision.',400);
+  const rebased=input.review_base!==undefined;
+  if(rebased&&!revision.test(input.review_base))return fail('Enter the full reviewed main revision.',400);
   const extra=input.confirmed_extra_paths===undefined?[]:input.confirmed_extra_paths;
   if(!Array.isArray(extra)||extra.length>0&&!boundedPaths(extra))return fail('Enter a list of additional file paths.',400);
   const invalidPath=path=>path.split('/').some(part=>part===''||part==='.'||part==='..')||/[\\\x00-\x1f]/.test(path);
@@ -85,25 +111,26 @@ export async function attachRecoveredReview(env,task,input,actor){
   const confirmedExtraPaths=[...extra].sort();
   const existing=JSON.parse(task.recovered_review_json??'null');
   if(existing?.id===id&&existing.head===head&&existing.attemptId===attemptId){
-    return JSON.stringify(existing.confirmedExtraPaths??[])===JSON.stringify(confirmedExtraPaths)
+    return (!rebased||existing.base===input.review_base)&&JSON.stringify(existing.confirmedExtraPaths??[])===JSON.stringify(confirmedExtraPaths)
       ? Response.json({id:task.id}):fail('This revision is already attached with a different confirmed file list.',409);
   }
   if(existing?.state==='deployed'||task.version!==input.version)return fail('Refresh this task before attaching a review.',409);
-  const source=await checkpoint(env.DB,task.id,attemptId);
+  const source=await checkpoint(env.DB,task.id,attemptId,rebased);
   if(!source)return fail('Recovery requires the latest stopped Cabinitron attempt and its saved change manifest.',409);
   const paths=[...source.paths,...confirmedExtraPaths];
   if(!boundedPaths(paths)||new Set(paths).size!==paths.length)return fail('Additional paths must be distinct from the saved checkpoint paths.',400);
-  const expected={base:source.base,pathsHash:await pathDigest(paths)};
+  const expected={base:rebased?input.review_base:source.base,pathsHash:await pathDigest(paths)};
+  const provenance=rebased?{checkpointBase:source.base,checkpointAttemptId:source.sourceAttempt}:{};
   let observation;
-  try{observation=await env.CODEX_RUNTIME.inspectRecoveredReview({taskId:task.id,id,head,...expected});}
+  try{observation=await env.CODEX_RUNTIME.inspectRecoveredReview({taskId:task.id,id,head,...expected,...provenance});}
   catch{return fail('Cabinitron could not verify this review. Try again when the review service is available.',503);}
   if(!['in_review','awaiting_deployment','deployed'].includes(observation.state))return fail('The native review must match the task link, base, changed paths and submitted revision, with no failed or closed review.',409);
-  const receipt={id,head,...expected,...(confirmedExtraPaths.length&&{confirmedExtraPaths}),attemptId,actor,url:origin+'/reviews?diff='+id,...observation};
+  const receipt={id,head,...expected,...provenance,...(confirmedExtraPaths.length&&{confirmedExtraPaths}),attemptId,actor,url:origin+'/reviews?diff='+id,...observation};
   const result=await env.DB.batch([
     env.DB.prepare(`UPDATE OR IGNORE native_tasks SET recovered_review_json=?,review_checked_at=unixepoch(),
       planning_run_id=NULL,planning_retry_at=NULL,scheduling_blocker_json=NULL,scheduling_wait=NULL,version=version+1,updated_at=unixepoch()
       WHERE id IN (SELECT t.id FROM native_tasks t JOIN standalone_tasks s ON s.id=${latest}
-      WHERE t.id=? AND t.version=? AND s.id=? AND ${eligible})`).bind(JSON.stringify(receipt),task.id,input.version,attemptId),
+      WHERE t.id=? AND t.version=? AND s.id=? AND ${rebased?conflictEligible:eligible})`).bind(JSON.stringify(receipt),task.id,input.version,attemptId),
     env.DB.prepare("INSERT INTO native_task_history(task_id,attempt_id,kind,actor,evidence_json) SELECT ?,?,'recovered_review_attached',?,? WHERE changes()=1")
       .bind(task.id,attemptId,actor,JSON.stringify(receipt))
   ]);
