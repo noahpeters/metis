@@ -132,6 +132,13 @@ export function Tasks({ page = 'tasks' }) {
           <p>{q.instructions}</p>
           <p>Updates the existing review from attempt {q.target_attempt_id}.</p>
         </Panel>)}
+        {detail.rework_requests?.filter(q=>q.state==='resolved').map(q=>{
+          const proof=JSON.parse(q.resolution_json);
+          return <Panel key={q.id} title="Merge conflicts resolved">
+            <p><a href={proof.url}>Pull request #{proof.number}</a> contains the original change and {proof.targetRef} at {proof.base.slice(0,7)}.</p>
+            <p>GitHub confirmed mergeability and passing checks on {proof.head.slice(0,7)}.</p>
+          </Panel>;
+        })}
         <TaskAttachments key={task.id + '-files'} taskId={task.id} archived={task.archived} />
         <TaskNotes key={task.id} taskId={task.id} />
         <Dependencies key={task.id + ':' + task.version} detail={detail} tasks={snapshot.tasks} busy={busy} act={act} />

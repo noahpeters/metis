@@ -1,4 +1,5 @@
 import {observeGithubReview} from './github-observation.mjs';
+import {reviewBranchFor} from '../../src/repository-adapters/branch.mjs';
 import {JsonApi,unknownObservation} from './http.mjs';
 import {check,sha256,AdapterError} from './store.mjs';
 export class GitHubReviews {
@@ -12,7 +13,12 @@ export class GitHubReviews {
   normalized(row){return {id:String(row.number),url:row.html_url,revision:row.head.sha,state:row.merged?'integrated':row.state==='open'?'open':'closed',canUpdate:row.state==='open'&&!row.merged,updateToken:row.head.sha,branch:row.head.ref};}
   async feedback(row){const reviews=await this.api.pages(this.base+'/pulls/'+row.number+'/comments');const comments=await this.api.pages(this.base+'/issues/'+row.number+'/comments');check(reviews.length+comments.length<=100,'review_feedback_limit');return [...reviews,...comments].map(r=>({id:String(r.id),revision:r.commit_id??row.head.sha,kind:'review_comment',body:r.body??''}));}
   async update({id,head,base,body,key,reconcileOnly=false}){const row=this.verify(await this.read(id),head,base);check(row.state==='open'&&!row.merged,'review_no_longer_updateable');const comments=await this.api.pages(this.base+'/issues/'+id+'/comments');const marker='<!-- '+key+' -->',revisionBody='## Revision `'+head+'`\n\n'+body;const found=comments.find(c=>c.body?.includes(marker));if(found)check(found.body===revisionBody,'review_comment_mismatch');else {check(!reconcileOnly,'review_write_outcome_unknown');await this.api.request(this.base+'/issues/'+id+'/comments',{method:'POST',body:{body:revisionBody}});}return row;}
-  observe(publication){return observeGithubReview(this.api,publication,this);}
+  async observe(publication){
+    const expectedBranch=publication.changeId&&publication.changeId===publication.taskId&&/^metis-review-[a-f0-9]{64}$/.test(publication.idempotencyKey)
+      ?await reviewBranchFor(publication.changeId):undefined;
+    if(!expectedBranch)return observeGithubReview(this.api,publication,this);
+    return observeGithubReview(this.api,{...publication,review:{...publication.review,branch:expectedBranch}},this);
+  }
 }
 export class ArtifactsReviews {
   constructor({origin,session,fetchImpl}){this.origin=new URL(origin).origin;this.api=new JsonApi({origin:this.origin,headers:async()=>({cookie:await session(),origin:this.origin}),fetchImpl});this.supportsUpdate=false;}

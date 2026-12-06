@@ -599,7 +599,7 @@ export async function reconcileNativeTasks(env) {
             env.DB.prepare('UPDATE native_tasks SET scheduling_blocker_json=?,version=version+1 WHERE id=? AND version=?').bind(evidence,task.id,task.version),
             env.DB.prepare("INSERT INTO native_task_history(task_id,kind,actor,evidence_json) SELECT ?,'rework_blocked','scheduler',? WHERE changes()=1").bind(task.id,evidence)
           ]);
-        } else await schedulingWait(env,task,dispatched?.wait??'runner_or_concurrent_admission');
+        } else if(!dispatched?.resolved)await schedulingWait(env,task,dispatched?.wait??'runner_or_concurrent_admission');
       } catch {
         await env.DB.prepare("UPDATE native_tasks SET scheduling_wait='service_retry',scheduling_retry_at=unixepoch()+? WHERE id=? AND version=?").bind(recoveryDelay(env,task.scheduling_failures),task.id,task.version).run();
       }
