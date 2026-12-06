@@ -164,7 +164,7 @@ define('restore_task', 'Restore an archived task preserving its lifecycle state.
   {...edit,request_id:uuid}, ['task_id','version','request_id'], (ctx,args)=>changeTask(ctx,args,'restore'), {...write,idempotentHint:true});
 define('unblock_task', 'Resolve a persistent blocker and return the task to the automatic queue. Supply the observed version and a stable request_id for safe retries. Authorized automation may use this after resolving the recorded condition.', {...edit,request_id:uuid,instructions:text(10_000)}, ['task_id'],
   (ctx,args)=>changeTask(ctx,args,'unblock'), write);
-define('start_task_execution', 'Request immediate admission of Ready work. Persistent blockers require Unblock first. Use only when explicitly requested. Repository work may submit a review. Generate a unique request_id once per attempt and reuse it on retry.',
+define('start_task_execution', 'Request immediate admission of Ready work: start intake planning if no published plan exists, then automatically attempt implementation; otherwise start implementation directly. Returns the actual stage, status and actionable blocker. Persistent blockers require Unblock first. Use only when explicitly requested. Repository work may submit a review. Generate a unique request_id once per attempt and reuse it on retry.',
   attempt, ['task_id', 'version', 'request_id'], (ctx, { request_id, ...args }) => changeTask(ctx, { ...args, attempt_id: request_id }, 'start'),
   { ...externalWrite, idempotentHint: true });
 define('rework_submitted_change', 'Queue durable rework against the existing updateable submitted review; execution waits for capacity and dependencies. Use only when explicitly requested. Generate a unique request_id and reuse it on retry.',

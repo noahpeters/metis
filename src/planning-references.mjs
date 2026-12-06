@@ -28,7 +28,7 @@ export async function readPlanningReferences(urls,{authorize,fetchImpl=fetch}){
       async function get(path,allowMissing=false){
         async function request(){
           if(++requests>maxRequests)throw new SourceError('Too many source entries. Link narrower files or folders.');
-          return fetchImpl(base+path,{headers:githubHeaders(token?'Bearer '+token:null),redirect:'error',signal:AbortSignal.timeout(10000)});
+          return fetchImpl(base+path,{headers:githubHeaders(token?'Bearer '+token:null),redirect:'manual',signal:AbortSignal.timeout(10000)});
         }
         let response=await request();
         if(!token&&[401,403,404,429].includes(response.status)){
@@ -89,7 +89,7 @@ export async function readPlanningReferences(urls,{authorize,fetchImpl=fetch}){
     }catch(error){
       return {error:url+' — '+(error instanceof SourceError?error.message:'GitHub source retrieval failed. Check the link and repository read access, then retry planning.')};
     }finally{
-      if(token)await fetchImpl('https://api.github.com/installation/token',{method:'DELETE',headers:githubHeaders('Bearer '+token),redirect:'error',signal:AbortSignal.timeout(5000)}).catch(()=>{});
+      if(token)await fetchImpl('https://api.github.com/installation/token',{method:'DELETE',headers:githubHeaders('Bearer '+token),redirect:'manual',signal:AbortSignal.timeout(5000)}).catch(()=>{});
     }
   }
   return {references};

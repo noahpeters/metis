@@ -42,8 +42,8 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
     compatibilityDate: "2026-08-30", cf: false, log: new Log(LogLevel.WARN),
     workers: [
       { name: "control-plane", r2Buckets: ["TASK_ATTACHMENTS"], compatibilityFlags: ["rpc"], modules: controlPlaneModules, modulesRoot: root, d1Databases: { DB: "round-trip" }, bindings: { PUBLIC_BASE_URL:"http://control-plane", STANDALONE_CODEX_ENABLED: "true", NATIVE_CODEX_CAPACITY: "1", REPOSITORY_ADMIN_EMAILS: "tester@from-trees.com" }, serviceBindings: { CODEX_RUNTIME: "repository-fixture" },
-        queueProducers: { DISPATCH_QUEUE: "repository-dispatch" },
-        queueConsumers: { "repository-dispatch": { maxBatchTimeout: 0, retryDelay: 0 } },
+        queueProducers: { DISPATCH_QUEUE: "repository-dispatch", PLANNING_QUEUE: "planning-dispatch" },
+        queueConsumers: { "repository-dispatch": { maxBatchTimeout: 0, retryDelay: 0 }, "planning-dispatch": { maxBatchSize: 1, maxBatchTimeout: 0, retryDelay: 0 } },
         workflows: { REPOSITORY_EXECUTION: { name: "test-repository-execution", className: "RepositoryExecution" } } },
       { name: "repository-fixture", compatibilityFlags: ["rpc"], d1Databases: { DB: "round-trip" },
         modules: [{ type: "ESModule", path: "repository-fixture.mjs", contents: `

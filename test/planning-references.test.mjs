@@ -14,6 +14,7 @@ test('read-only retrieval pins the source and resolves a private folder without 
   const paths=[];
   let grants=0,revocations=0;
   const fetchImpl=async(address,options)=>{
+    assert.equal(options.redirect,'manual');
     const request=new URL(address);
     assert.equal(request.origin,'https://api.github.com');
     if(options.method==='DELETE'){

@@ -279,7 +279,8 @@ test('long repository execution extends the request deadline while standalone pr
   await executeContainerTask(controller(),task,'auth',{executionTimeoutMs:600000});
   await executeContainerTask(controller(),task,'auth',{readOnlyDiagnostic:true,executionTimeoutMs:2100000});
   await executeContainerTask(controller(),task,'auth');
-  assert.deepEqual(values,[780000,2280000,120000]);
+  await executeContainerTask(controller(),{...task,verification:'intake_plan_v1'},'auth');
+  assert.deepEqual(values,[780000,2280000,120000,300000]);
 });
 
 test('broker receives a private in-flight credential event and final check-in before shutdown',async()=>{
@@ -366,4 +367,13 @@ test('only a fenced launch with confirmed cleanup is eligible to retry an unknow
     assert.equal(transientReceipt({...receipt,result:{...receipt.result,credentialCheckin:'unconfirmed'}}),false);
     assert.equal(transientReceipt({...receipt,result:{...receipt.result,artifactsCredentialRevocation:'pending'}}),false);
   }
+});
+
+test('failed intake records shutdown only after the stopped container is observed',async()=>{
+  const planner={...task,verification:'intake_plan_v1'};
+  const failed=async()=>Response.json({state:'blocked',reason:'execution_timeout'});
+  const receipt=await executeContainerTask(controller({containerFetch:failed}),planner,'synthetic');
+  assert.equal(receipt.result.containerStopped,true);
+  const unclear=await executeContainerTask(controller({containerFetch:failed,stop:async()=>{throw Error()},destroy:async()=>{throw Error()}}),planner,'synthetic');
+  assert.notEqual(unclear.result?.containerStopped,true);
 });

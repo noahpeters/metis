@@ -171,7 +171,7 @@ export function Tasks({ page = 'tasks' }) {
         } });
         setDialog(null);
       })} />}
-    {dialog?.kind === 'force-run' && <ForceRunDialog intakeRequired={dialog.task.intake_required} onClose={() => setDialog(null)} onConfirm={() => mutate(async () => {
+    {dialog?.kind === 'force-run' && <ForceRunDialog intakeRequired={dialog.task.intake_required} hasPlan={!!dialog.task.execution_plan} onClose={() => setDialog(null)} onConfirm={() => mutate(async () => {
       await request('/' + dialog.task.id + '/force-run', {body:{version:dialog.task.version, attempt_id:dialog.attemptId, confirmed:true}});
       setDialog(null);
     })} />}
@@ -209,11 +209,11 @@ function TaskOverview({ detail, busy, archiveAction, onEdit, onRevise, onForceRu
           <Button onPress={onRevise} isDisabled={busy}>Unblock with revised instructions</Button>
         </>}
         {!task.archived_at && !latest && task.phase !== 'cancelled' && <Button onPress={() => act('cancel')} isDisabled={busy}>Cancel task</Button>}
-        {!task.archived_at && (task.state === 'plan_ready' || (!task.intake_required && task.state === 'ready')) && <Button onPress={onForceRun} isDisabled={busy}>Force Immediate Run</Button>}
-        {!task.archived_at && (task.state === 'plan_ready' || (!task.intake_required && task.state === 'ready')) && (!latest || canRetry) && <Button variant="primary"
+        {!task.archived_at && ['ready','plan_ready'].includes(task.state) && <Button onPress={onForceRun} isDisabled={busy}>Force Immediate Run</Button>}
+        {!task.archived_at && ['ready','plan_ready'].includes(task.state) && (!latest || canRetry) && <Button variant="primary"
           onPress={() => act('start', { attempt_id: crypto.randomUUID() })}
           isDisabled={busy || dependencies.some(dep => dep.satisfied === 0)}>
-          {latest ? 'Retry cloud execution' : task.data.repositoryBinding ? 'Run and submit change' : 'Start cloud execution'}
+          {task.intake_required && !task.execution_plan ? 'Plan and run task' : latest ? 'Retry cloud execution' : task.data.repositoryBinding ? 'Run and submit change' : 'Start cloud execution'}
         </Button>}
       </div>
       {task.recovered_review && <Section title="Recovered review">
