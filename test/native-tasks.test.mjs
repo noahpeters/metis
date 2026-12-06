@@ -2338,6 +2338,58 @@ test('only a completed prior release can hand its unexpired hold to another GitH
   assert.equal(query('SELECT owner FROM runtime_release_hold')[0].owner,'124-1');
 });
 
+test('attaching a reconciled conflict proves the selected checkpoint belongs to current native main',async t=>{
+  const f=fixture(t),task=await f.create('Recover the consumer hardware diff');
+  const prior=crypto.randomUUID(),latest=crypto.randomUUID(),old='a'.repeat(40),base='b'.repeat(40),head='c'.repeat(40),id='d'.repeat(32);
+  const source={adapter:'artifacts',repository:'from-trees/cabinitron',ref:'main'};
+  f.sql.prepare("UPDATE native_tasks SET phase='ready',data_json=? WHERE id=?").run(JSON.stringify({repositoryBinding:'cabinitron'}),task);
+  for(const [attempt,error] of [[prior,'Cloud runtime: execution_timeout'],[latest,'Cloud runtime: repository_checkpoint_merge_conflict']]){
+    f.sql.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor,error,result_json) VALUES(?,'Work','blocked','codex',?,?)").run(attempt,error,JSON.stringify({containerStopped:true}));
+    f.sql.prepare('INSERT INTO native_task_attempts(id,task_id,requested_by) VALUES(?,?,?)').run(attempt,task,'tester@from-trees.com');
+  }
+  f.sql.prepare('INSERT INTO repository_records(key,value) VALUES(?,?)').run('execution:'+prior,JSON.stringify({
+    state:'failed',snapshot:{revision:old,source},changeSet:{baseRevision:old,source,changes:[{path:'src/example.ts'}]}}));
+  const row={id,head,base,branch:'codex/reconciled',files:['src/example.ts'],status:'open',description:'https://metis.from-trees.com/tasks/'+task};
+  const state={main:base,mainOrder:[base],checkedAt:new Date().toISOString()};
+  const {inspectRecoveredReview}=await import('../src/recovered-cabinitron-review.mjs');
+  const parent={id:'1'.repeat(32),head:base,base:'2'.repeat(40),branch:'codex/parent',status:'open'};
+  f.env.CODEX_RUNTIME.inspectRecoveredReview=input=>inspectRecoveredReview({fetch:async request=>
+    Response.json(new URL(request.url).pathname.endsWith('/state')?state:{revision:request.url.endsWith(parent.id)?parent:row})},input);
+  const attach=()=>f.action(task,'attach-review',{attempt_id:latest,review_id:id,review_head:head,review_base:base});
+  assert.equal((await attach()).status,409);
+  state.mainOrder.push(old);state.repositoryError=true;assert.equal((await attach()).status,409);
+  delete state.repositoryError;state.main=old;assert.equal((await attach()).status,409);
+  state.main=base;row.files=[];assert.equal((await attach()).status,409);
+  row.files=['src/example.ts'];row.parentId=parent.id;state.main=parent.base;
+  state.refs={[parent.branch]:old};assert.equal((await attach()).status,409);
+  state.refs[parent.branch]=parent.head;parent.status='stale';assert.equal((await attach()).status,409);
+  parent.status='landed';parent.approvedBy='human reviewer';state.main='3'.repeat(40);
+  state.mainOrder=[state.main,parent.head,parent.base,old];state.observedHeads=[parent.base,parent.head];
+  state.included={[state.main]:[parent.head]};assert.equal((await attach()).status,409);
+  state.observedHeads=[parent.head,old];assert.equal((await attach()).status,409);
+  state.observedHeads=[parent.head];state.included[state.main]=[];assert.equal((await attach()).status,409);
+  state.included[state.main]=[parent.head];assert.equal((await attach()).status,200);
+  const receipt=(await f.get(task)).task.recovered_review;
+  assert.equal(receipt.state,'in_review');assert.equal(receipt.attemptId,latest);
+  assert.equal(receipt.checkpointAttemptId,prior);assert.equal(receipt.checkpointBase,old);assert.equal(receipt.base,base);
+});
+
+test('a retired ambiguous attempt attaches a rebased review only with its own verified late checkpoint',async t=>{
+  const f=fixture(t),task=await f.create('Restore the estimate activity revision'),attempt=crypto.randomUUID();
+  const source={adapter:'artifacts',repository:'from-trees/cabinitron',ref:'main'},old='a'.repeat(40),base='b'.repeat(40);
+  f.sql.prepare("UPDATE native_tasks SET phase='ready',data_json=? WHERE id=?").run(JSON.stringify({repositoryBinding:'cabinitron'}),task);
+  f.sql.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor,error,result_json) VALUES(?,'Work','blocked','codex','Cloud runtime: execution_acceptance_ambiguous',?)").run(attempt,JSON.stringify({runnerRetired:true,containerStopVerifiedBy:'runtime_reconciliation'}));
+  f.sql.prepare('INSERT INTO native_task_attempts(id,task_id,requested_by) VALUES(?,?,?)').run(attempt,task,'operator');
+  const add=f.sql.prepare('INSERT INTO repository_records(key,value) VALUES(?,?)');
+  add.run('execution:'+attempt,JSON.stringify({state:'checkpointed',slice:2,snapshot:{revision:old,source},changeSet:{baseRevision:old,source,changes:[{path:'server/estimate.ts'}]}}));
+  f.env.CODEX_RUNTIME.inspectRecoveredReview=async input=>{assert.equal(input.checkpointBase,old);assert.equal(input.checkpointAttemptId,attempt);return {state:'in_review'};};
+  const attach=()=>f.action(task,'attach-review',{attempt_id:attempt,review_id:'d'.repeat(32),review_head:'c'.repeat(40),review_base:base});
+  assert.equal((await attach()).status,409);
+  add.run('checkpoint:'+attempt+':2',JSON.stringify({status:'saved',executionSlice:2}));
+  assert.equal((await attach()).status,200);
+  assert.equal((await f.get(task)).task.recovered_review.checkpointAttemptId,attempt);
+});
+
 for(const extra of [[],['help/article.md','src/shared.ts']])test('a recovered Cabinitron review with '+extra.length+' confirmed extra paths preserves the failed runner and releases dependencies only on exact deployment',async t=>{
   const f=fixture(t),taskId=await f.create('Recover the plugin catalog'),dependent=await f.create('Follow-up');
   await f.action(dependent,'dependencies',{dependencies:[taskId]});
@@ -2829,4 +2881,47 @@ test('a retired ambiguous GitHub run adopts only its verified publisher review a
   integrated=true;wrong=true;assert.equal((await poll()).state,'in_review');
   wrong=false;const done=await poll();assert.equal(done.state,'completed');assert.equal(done.recovered_review.deployedRevision,merge);
   assert.equal(f.sql.prepare('SELECT result_json FROM standalone_tasks WHERE id=?').get(run).result_json,original);
+});
+
+test('a held checkpoint restores directly into its verified child review only for the current brief and closed leases',async t=>{
+  const f=fixture(t),task=await f.create('Restore the fastener diff'),attempt=crypto.randomUUID();
+  const source={adapter:'artifacts',repository:'from-trees/cabinitron',ref:'main'};
+  const checkpoint='a'.repeat(40),anchor='b'.repeat(40),middle='c'.repeat(40),base='d'.repeat(40),head='e'.repeat(40);
+  const id='1'.repeat(32),parentId='2'.repeat(32),grandId='3'.repeat(32);
+  const brief='Inspect fasteners in a read-only design.';
+  f.sql.prepare("UPDATE native_tasks SET phase='ready',instructions=?,data_json=? WHERE id=?").run(brief,JSON.stringify({repositoryBinding:'cabinitron'}),task);
+  const result={containerStopped:true,credentialCheckin:'confirmed',artifactsCredentialRevocation:'confirmed'};
+  f.sql.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor,error,result_json) VALUES(?,'Old brief','failed','codex','Cloud runtime: execution_timeout',?)").run(attempt,JSON.stringify(result));
+  f.sql.prepare('INSERT INTO native_task_attempts(id,task_id,requested_by) VALUES(?,?,?)').run(attempt,task,'tester');
+  f.sql.prepare('UPDATE native_tasks SET manual_unblocked_attempt_id=? WHERE id=?').run(attempt,task);
+  f.sql.prepare('INSERT INTO repository_records(key,value) VALUES(?,?)').run('execution:'+attempt,JSON.stringify({
+    snapshot:{revision:checkpoint,source},changeSet:{baseRevision:checkpoint,source,changes:[{path:'UI.tsx'}]}}));
+  assert.equal((await f.action(task,'archive',{request_id:crypto.randomUUID()})).status,200);
+  const row={id,head,base,parentId,status:'open',files:['UI.tsx'],description:'https://metis.from-trees.com/tasks/'+task};
+  const parent={id:parentId,head:base,base:middle,parentId:grandId,status:'approved',branch:'parent'};
+  const grand={id:grandId,head:middle,base:anchor,status:'landed',approvedBy:'staff',branch:'grand'};
+  const state={main:'f'.repeat(40),mainOrder:['f'.repeat(40),middle,anchor,checkpoint],checkedAt:new Date().toISOString(),
+    observedHeads:[middle],included:{['f'.repeat(40)]:[middle]},refs:{parent:base}};
+  const {inspectRecoveredReview}=await import('../src/recovered-cabinitron-review.mjs');
+  f.env.CODEX_RUNTIME.inspectRecoveredReview=input=>inspectRecoveredReview({fetch:async request=>{
+    const resource=new URL(request.url).pathname.split('/').pop();
+    return Response.json(resource==='state'?state:{revision:resource===id?row:resource===parentId?parent:grand});
+  }},input);
+  const body={attempt_id:attempt,review_id:id,review_head:head,review_base:base};
+  const attach=()=>f.action(task,'attach-review',{...body,restore_with_review:true});
+  assert.equal((await f.action(task,'attach-review',body)).status,409);
+  assert.equal((await attach()).status,409);
+  row.description+='\nMétis brief SHA-256: '+Buffer.from(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(brief))).toString('hex');
+  grand.head=checkpoint;assert.equal((await attach()).status,409);grand.head=middle;
+  f.sql.prepare('UPDATE standalone_tasks SET result_json=? WHERE id=?').run(JSON.stringify({...result,credentialCheckin:'unconfirmed'}),attempt);
+  assert.equal((await attach()).status,409);
+  assert.ok((await f.get(task)).task.archived_at);
+  f.sql.prepare('UPDATE standalone_tasks SET result_json=? WHERE id=?').run(JSON.stringify(result),attempt);
+  assert.equal((await attach()).status,200);
+  const detail=await f.get(task);
+  assert.equal(detail.task.archived_at,null);
+  assert.equal(detail.task.recovered_review.head,head);
+  assert.equal(detail.task.recovered_review.restoredFromArchive,true);
+  assert.equal(detail.task.state,'in_review');
+  assert.equal(detail.attempts.length,1);
 });

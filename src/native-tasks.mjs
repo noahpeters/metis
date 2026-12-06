@@ -145,7 +145,7 @@ export async function nativeTasksForIdentity(email,method,path,body,env,reposito
     const replay=await env.DB.prepare("SELECT actor,kind FROM native_task_history WHERE task_id=? AND json_extract(evidence_json,'$.request_id')=? AND kind IN ('archived','restored')").bind(id,body.request_id).first();
     return replay?.actor===email&&replay.kind===kind?json({id}):fail('Task changed, archival state differs, or background work is active. Refresh; wait for execution/publication and confirmed runner retirement before archiving.',409);
   }
-  if(task.archived_at!==null&&action!=='observe')return fail('Task is archived; restore it before changing or executing it. Restoring Ready tasks permits automatic dispatch.',409);
+  if(task.archived_at!==null&&action!=='observe'&&!(action==='attach-review'&&body.restore_with_review===true))return fail('Task is archived; restore it before changing or executing it. Restoring Ready tasks permits automatic dispatch.',409);
   if(action==='attach-review')return attachRecoveredReview(env,task,body,email);
   if(task.recovered_review_json&&['unblock','start','force-run','rework'].includes(action))return fail('This task is tracking a recovered review.',409);
   if(action==='unblock') {

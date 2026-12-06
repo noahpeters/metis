@@ -186,10 +186,13 @@ export function Tasks({ page = 'tasks' }) {
 
 function TaskOverview({ detail, busy, archiveAction, onEdit, onRevise, onForceRun, act }) {
   const [reviewId,setReviewId]=useState(''),[head,setHead]=useState('');
-  const [extraPaths,setExtraPaths]=useState('');
-  useEffect(()=>{setReviewId('');setHead('');setExtraPaths('');},[detail.task.id,detail.attempts[0]?.id]);
+  const [extraPaths,setExtraPaths]=useState(''),[reviewBase,setReviewBase]=useState('');
+  useEffect(()=>{setReviewId('');setHead('');setExtraPaths('');setReviewBase('');},[detail.task.id,detail.attempts[0]?.id]);
   const { task, attempts, dependencies } = detail;
   const latest = attempts[0];
+  const heldRecovery=Boolean(task.archived_at && latest?.error==='Cloud runtime: execution_timeout' &&
+    latest.id===task.manual_unblocked_attempt_id && latest.result?.containerStopped &&
+    latest.result?.credentialCheckin==='confirmed' && latest.result?.artifactsCredentialRevocation==='confirmed');
   const canRetry = ['blocked', 'failed'].includes(latest?.state) && latest?.result?.containerStopped === true;
   return <Panel title="Task details">
     <div {...stylex.props(layout.stack, gap.md)}>
@@ -222,18 +225,21 @@ function TaskOverview({ detail, busy, archiveAction, onEdit, onRevise, onForceRu
         {!!task.recovered_review.confirmedExtraPaths?.length && <div>Additional paths confirmed by {task.recovered_review.actor}<ul>{task.recovered_review.confirmedExtraPaths.map(path=><li key={path}><code>{path}</code></li>)}</ul></div>}
         {task.recovered_review.deployedRevision && <p>Deployed commit {task.recovered_review.deployedRevision}</p>}
       </Section>}
-      {!task.archived_at && task.data.repositoryBinding==='cabinitron' &&
-        (['blocked','failed','in_review'].includes(task.state)||
+      {(!task.archived_at||heldRecovery) && task.data.repositoryBinding==='cabinitron' &&
+        (heldRecovery||['blocked','failed','in_review'].includes(task.state)||
           (latest?.id===task.manual_unblocked_attempt_id&&['ready','planning','plan_ready'].includes(task.state))) &&
         ['blocked','failed'].includes(latest?.state) && (latest?.result?.containerStopped||latest?.result?.runnerRetired) &&
         <Section title="Attach recovered Cabinitron review" collapsible>
           <p>Use the native review that links to this task and contains its saved changes. Métis checks the revision and tracks deployment.</p>
           <TextInput label="Native review ID" value={reviewId} onChange={e=>{setReviewId(e.target.value.trim());setExtraPaths('');}} maxLength={32}/>
           <TextInput label="Reviewed commit" value={head} onChange={e=>{setHead(e.target.value.trim());setExtraPaths('');}} maxLength={40}/>
+          {(heldRecovery||['Cloud runtime: repository_checkpoint_conflict','Cloud runtime: repository_checkpoint_merge_conflict','Cloud runtime: execution_acceptance_ambiguous'].includes(latest.error)) &&
+            <TextInput label="Reviewed base revision for a reconciled checkpoint" value={reviewBase} onChange={e=>setReviewBase(e.target.value.trim())} maxLength={40}/>}
+          {heldRecovery && <p>The review description must include “Métis brief SHA-256: ” followed by the SHA-256 of the current instructions in UTF-8. Verification restores this task directly into review.</p>}
           <TextArea label="Additional reviewed files, if any (one repository-relative path per line)"
             value={extraPaths} onChange={e=>setExtraPaths(e.target.value)} />
-          <Button isDisabled={busy||!/^[a-f0-9]{32}$/.test(reviewId)||!/^[a-f0-9]{40}$/.test(head)}
-            onPress={()=>act('attach-review',{attempt_id:latest.id,review_id:reviewId,review_head:head,confirmed_extra_paths:extraPaths.split('\n').filter(Boolean)})}>Verify and attach review</Button>
+          <Button isDisabled={busy||(heldRecovery&&!/^[a-f0-9]{40}$/.test(reviewBase))||!/^[a-f0-9]{32}$/.test(reviewId)||!/^[a-f0-9]{40}$/.test(head)}
+            onPress={()=>act('attach-review',{...(heldRecovery&&{restore_with_review:true}),attempt_id:latest.id,review_id:reviewId,review_head:head,...(reviewBase&&{review_base:reviewBase}),confirmed_extra_paths:extraPaths.split('\n').filter(Boolean)})}>{heldRecovery?'Verify, restore and attach review':'Verify and attach review'}</Button>
         </Section>}
       {latest?.result?.runnerRetired === true && !canRetry && <p {...stylex.props(styles.text)}>
         The runner stopped and its execution slot is free. The attempt outcome is still unknown. Review the attempt before running this work again.
