@@ -13,6 +13,17 @@ async function pathDigest(paths){
   return Array.from(new Uint8Array(digest),byte=>byte.toString(16).padStart(2,'0')).join('');
 }
 
+// Cabinitron expands first-parent mainOrder with reviewed second parents from
+// observedHeads. An entry outside that set is unambiguously on the main line.
+// Require both entries to be unambiguous when comparing two historical bases.
+function verifiedMainBase(state,base,checkpointBase){
+  if(state.main===base)return true;
+  if(state.mainOrder[0]!==state.main||!Array.isArray(state.observedHeads)||
+    state.observedHeads.includes(base)||state.observedHeads.includes(checkpointBase))return false;
+  const index=state.mainOrder.indexOf(base);
+  return index>=0&&state.mainOrder.indexOf(checkpointBase)>index;
+}
+
 // This RPC can only read a native diff and Cabinitron's own production observation.
 export async function inspectRecoveredReview(service,{id,head,base,taskId,pathsHash,checkpointBase}){
   if(!reviewId.test(id)||!revision.test(head)||!revision.test(base)||!/^[a-f0-9]{64}$/.test(pathsHash))throw Error('Invalid review identity');
@@ -35,11 +46,13 @@ export async function inspectRecoveredReview(service,{id,head,base,taskId,pathsH
     const state=await read('state'),age=Date.now()-Date.parse(state?.checkedAt);
     if(!revision.test(state?.main)||state.repositoryError||!(age>=0&&age<120000)||
       !Array.isArray(state.mainOrder)||!state.mainOrder.includes(checkpointBase))return {state:'mismatch'};
-    if(state.main!==base){
+    if(!verifiedMainBase(state,base,checkpointBase)){
       if(!reviewId.test(row.parentId))return {state:'mismatch'};
       const {revision:parent}=await read(row.parentId);
-      if(parent?.id!==row.parentId||parent.head!==base||parent.base!==state.main||
-        !['open','approved'].includes(parent.status)||state.refs?.[parent.branch]!==base)return {state:'mismatch'};
+      if(parent?.id!==row.parentId||parent.head!==base||!verifiedMainBase(state,parent.base,checkpointBase))return {state:'mismatch'};
+      const current=['open','approved'].includes(parent.status)&&state.refs?.[parent.branch]===base;
+      const landed=parent.status==='landed'&&parent.approvedBy&&state.observedHeads?.includes(base)&&state.included?.[state.main]?.includes(base);
+      if(!current&&!landed)return {state:'mismatch'};
     }
   }
 

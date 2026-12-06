@@ -2362,7 +2362,12 @@ test('attaching a reconciled conflict proves the selected checkpoint belongs to 
   row.files=['src/example.ts'];row.parentId=parent.id;state.main=parent.base;
   state.refs={[parent.branch]:old};assert.equal((await attach()).status,409);
   state.refs[parent.branch]=parent.head;parent.status='stale';assert.equal((await attach()).status,409);
-  parent.status='approved';assert.equal((await attach()).status,200);
+  parent.status='landed';parent.approvedBy='human reviewer';state.main='3'.repeat(40);
+  state.mainOrder=[state.main,parent.head,parent.base,old];state.observedHeads=[parent.base,parent.head];
+  state.included={[state.main]:[parent.head]};assert.equal((await attach()).status,409);
+  state.observedHeads=[parent.head,old];assert.equal((await attach()).status,409);
+  state.observedHeads=[parent.head];state.included[state.main]=[];assert.equal((await attach()).status,409);
+  state.included[state.main]=[parent.head];assert.equal((await attach()).status,200);
   const receipt=(await f.get(task)).task.recovered_review;
   assert.equal(receipt.state,'in_review');assert.equal(receipt.attemptId,latest);
   assert.equal(receipt.checkpointAttemptId,prior);assert.equal(receipt.checkpointBase,old);assert.equal(receipt.base,base);
