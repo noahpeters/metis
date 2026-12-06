@@ -14,7 +14,7 @@ import {createExecutionAdapter} from './execution-adapter.mjs';
 import {runCodex} from '../container/execute.mjs';
 import {installRepositoryDependencies} from './dependencies.mjs';
 import {repositoryExecutionTimeoutMs,repositorySliceTimeoutMs} from './deadline.mjs';
-import {safeExecutionProgress,publicRepositoryResult} from '../../src/repository-adapters/progress.mjs';
+import {safeExecutionProgress,publicRepositoryResult,completedVerificationHints} from '../../src/repository-adapters/progress.mjs';
 async function setup(config,workspace,pnpmStore){
   if(!config.setupCommands?.length)return;
   // Package managers write metadata under HOME/XDG_CACHE_HOME even when their
@@ -197,7 +197,7 @@ export async function runRepositoryTask(task,auth,config,{store:providedStore,ex
         if(!config.readOnlyDiagnostic)instructions+='\n\nThe configured Métis publisher opens or updates the review after you return a completed implementation receipt. Leave the verified edits in the workspace and report the changes and checks. Direct GitHub access, pushing a branch, and a .git directory are unnecessary. Report genuine implementation or verification blockers. Never claim publication before the publisher confirms it.';
         if(requiresUiEvidence(config.source))instructions+='\n\nReview publication requires before/after browser screenshots for changes under app/, public/, ui-assets/, or to CSS, HTML, JSX or TSX files. Verify the affected UI. The runner captures evidence in clean checkouts of the pinned base and final changes using the repository capture recipe. Keep the recipe working on both revisions and leave build output outside the change set.';
         if(config.capture&&!requiresUiEvidence(config.source))instructions+='\n\nReview publication uses the configured before/after browser capture. Verify affected workflows and keep the repository capture recipe working on the pinned base and completed change.';
-        if(resumable)instructions+='\n\nThe runner can checkpoint source changes between turns. Break long work into verifiable steps and write changes as you go.';
+        if(resumable)instructions+='\n\nThe runner can checkpoint source changes between turns. Break long work into verifiable steps and write changes as you go. For long verification, split checks into bounded batches and record the command, source fingerprint and result in task comments before the slice ends. Use previous results only when their inputs match.';
         const configuredTimeout=repositoryExecutionTimeoutMs(config);
         let turnBudget=resumable?repositorySliceTimeoutMs:configuredTimeout;
         if(config.packageRegistry==='npm'){
@@ -208,6 +208,7 @@ export async function runRepositoryTask(task,auth,config,{store:providedStore,ex
           if(install)instructions+=' Automatic workspace setup ran '+install.command+(install.ok?' successfully. Dependencies are ready.': ' unsuccessfully. Inspect the manifest and lockfile, run the package manager to diagnose or repair setup, then verify the task.');
         }
         if(previous)instructions+='\n\nContinue the original task from the restored workspace edits. An earlier turn timed out. Inspect the existing work, finish the implementation and verify it in this turn before reporting completion.';
+        if(previous?.verificationHints?.length)instructions+='\n\nEarlier slices observed these verification command categories on this checkpoint: '+previous.verificationHints.join(', ')+'. Read the saved notes for actual results and matching inputs before repeating checks. Command categories alone do not establish that a required check passed.';
         if(checkpointRecovery)instructions+='\n\nThis attempt recovered the original task edits from an earlier attempt onto the current target branch. Inspect the edits, finish any remaining work, and run the full repository verification suite, including its build and browser checks where provided.';
         let receipt=await execute({...task,taskId:executionId,instructions},auth,{workspacePath:workspace,
           timeoutMs:turnBudget,
@@ -244,9 +245,14 @@ export async function runRepositoryTask(task,auth,config,{store:providedStore,ex
             const unchanged=digest===(previous?.digest??null);
             // Allow one retry without source changes, e.g. a slow test or model
             // startup; repeated timeouts at the same source state stop as failed.
-            const state=unchanged&&previous?.unchanged?'failed':'checkpointed';
+            // A newly observed category buys a bounded continuation on an
+            // unchanged, nonempty patch. These diagnostics never authorize publication.
+            const priorHints=unchanged?(previous?.verificationHints??[]):[];
+            const verificationHints=[...new Set([...priorHints,...completedVerificationHints(receipt.result)])];
+            const verificationAdvanced=Boolean(changeSet)&&verificationHints.length>priorHints.length;
+            const state=unchanged&&previous?.unchanged&&!verificationAdvanced?'failed':'checkpointed';
             interruptedExecution={...receipt,state:state==='checkpointed'?'continuing':'failed'};
-            const checkpoint={identity,state,slice,snapshot,changeSet,digest,unchanged,rework,conflictPaths,checkpointRecovery,receipt:interruptedExecution};
+            const checkpoint={identity,state,slice,snapshot,changeSet,digest,unchanged,verificationHints,rework,conflictPaths,checkpointRecovery,receipt:interruptedExecution};
             await store.save(key,checkpoint);
             await started;
             await recordCheckpoint(state==='checkpointed'?'saved':'no_progress');

@@ -1,4 +1,9 @@
-const hints=new Set(['other','python','node','verification_batch','pnpm_lint','pnpm_typecheck','pnpm_test','pnpm_build','pnpm_build_worker']);
+const verifyHints=new Set(['verification_batch',...['npm','pnpm'].flatMap(manager=>['lint','typecheck','test','build','build_worker','verify'].map(check=>manager+'_'+check))]);
+const hints=new Set(['other','python','node',...verifyHints]);
+export function completedVerificationHints(result) {
+  const commands=result?.executionProgress?.commands;
+  return Array.isArray(commands)?[...new Set(commands.filter(c=>c?.status==='completed'&&verifyHints.has(c.hint)).map(c=>c.hint))]:[];
+}
 const events=new Set(['thread.started','turn.started','turn.completed','turn.failed','error',...['item.started','item.updated','item.completed'].flatMap(type=>['command_execution','agent_message','reasoning'].map(item=>type+':'+item))]);
 const duration=value=>Number.isFinite(value)?Math.max(0,Math.min(86400000,Math.round(value))):0;
 // Project only the public diagnostic schema. Never expose arbitrary ledger data.
