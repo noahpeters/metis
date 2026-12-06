@@ -77,9 +77,11 @@ export function ReworkDialog({ onClose, onSave }) {
 
 export function UnblockWithInstructionsDialog({ task, onClose, onSave }) {
   const [instructions, setInstructions] = useState(task.instructions);
-  return <TaskForm title="Unblock with revised instructions" submitLabel="Save instructions and unblock" onClose={onClose}
+  const held=!!task.archived_at;
+  return <TaskForm title={held?'Revise held instructions':'Unblock with revised instructions'}
+    submitLabel={held?'Save and discard old plan':'Save instructions and unblock'} onClose={onClose}
     onSubmit={() => onSave(instructions)}>
-    {() => <TextArea label="Retry instructions" value={instructions} onChange={event => setInstructions(event.target.value)}
+    {() => <TextArea label={held?"Revised instructions":"Retry instructions"} value={instructions} onChange={event => setInstructions(event.target.value)}
       maxLength={10000} required />}
   </TaskForm>;
 }

@@ -1470,6 +1470,30 @@ test('archive/restore round trips all idle lifecycle states, retaining attempts,
   }
 });
 
+test('editing a held brief clears its plan without restoring or dispatching the task',async t=>{
+  const f=fixture(t),id=await f.create('French cleat'),attempt=crypto.randomUUID();
+  await f.action(id,'ready');
+  f.sql.prepare("UPDATE native_tasks SET execution_plan='Stale plan',manual_unblocked_attempt_id=? WHERE id=?").run(attempt,id);
+  f.sql.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor,result_json) VALUES(?,'Previous brief','blocked','codex',?)")
+    .run(attempt,JSON.stringify({containerStopped:true}));
+  f.sql.prepare("INSERT INTO native_task_attempts(id,task_id,requested_by) VALUES(?,?,'operator')").run(attempt,id);
+  const fields={instructions:'Keep exterior end panels intact.',request_id:crypto.randomUUID()};
+  assert.equal((await f.action(id,'revise-held',fields)).status,409);
+  assert.equal((await archive(f,id)).status,200);
+  const held=await f.get(id);
+  assert.equal((await f.action(id,'revise-held',{...fields,version:held.task.version-1})).status,409);
+  assert.equal((await f.action(id,'revise-held',fields)).status,200);
+  assert.equal((await f.action(id,'revise-held',fields)).status,200);
+  const after=await f.get(id);
+  assert.ok(after.task.archived_at);
+  assert.equal(after.task.instructions,fields.instructions);
+  assert.equal(after.task.execution_plan,null);
+  assert.deepEqual(after.attempts,held.attempts);
+  assert.equal(after.history.filter(event=>event.kind==='held_brief_revised').length,1);
+  await reconcileNativeTasks(f.env);
+  assert.equal(f.env.DISPATCH_QUEUE.sent.length,0);
+});
+
 test('archival mutations enforce identity, version, safe retries and transactional history',async t=>{
   const f=fixture(t),id=await f.create(),body=archivalBody(1);
   assert.equal((await f.request('POST',`/${id}/archive`,body,'outsider@example.com')).status,403);
