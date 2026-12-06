@@ -3109,6 +3109,31 @@ test('operator attaches an exact GitHub review after planning without dispatch, 
   assert.equal(f.env.DISPATCH_QUEUE.sent.length,0);
 });
 
+test('operator recovers an exact GitHub PR without rerunning a stopped implementation',async t=>{
+  const f=fixture(t),task=await f.create(),attempt=crypto.randomUUID();
+  const settings={binding:'ftops',repository:'example/ftops',ref:'main',requiredChecks:[],requiredDeploymentWorkflows:['CI']};
+  f.sql.prepare("INSERT INTO repository_registrations(binding,settings_json,updated_by) VALUES('ftops',?,'operator')").run(JSON.stringify(settings));
+  f.sql.prepare("UPDATE native_tasks SET phase='ready',data_json=?,execution_plan='Plan' WHERE id=?")
+    .run(JSON.stringify({repositoryBinding:'ftops'}),task);
+  f.sql.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor,result_json) VALUES(?,'Implement','blocked','codex','{}')").run(attempt);
+  f.sql.prepare("INSERT INTO native_task_attempts(id,task_id,requested_by) VALUES(?,?,'operator')").run(attempt,task);
+  f.env.CODEX_RUNTIME.inspectPlanningGithubReview=async(binding,proof)=>{
+    assert.equal(binding,'ftops');assert.equal(proof.attemptId,attempt);
+    return {state:'in_review',checks:'passed'};
+  };
+  const input={review_number:46,review_head:'c'.repeat(40),attempt_id:attempt};
+  assert.equal((await f.action(task,'attach-github-review',input)).status,409);
+  f.sql.prepare("UPDATE standalone_tasks SET result_json=? WHERE id=?").run(JSON.stringify({containerStopped:true}),attempt);
+  assert.equal((await f.action(task,'attach-github-review',{...input,attempt_id:crypto.randomUUID()})).status,409);
+  assert.equal((await f.action(task,'attach-github-review',input)).status,200);
+  const detail=await f.get(task);
+  assert.equal(detail.task.state,'in_review');
+  assert.equal(detail.task.recovered_review.attemptId,attempt);
+  assert.equal(detail.attempts.length,1);
+  assert.equal(detail.attempts[0].state,'blocked');
+  assert.equal(f.env.DISPATCH_QUEUE.sent.length,0);
+});
+
 test('three independent forced workflows span intake and implementation alongside both scheduled workers',async t=>{
   const {executePlanning,reconcilePlanning}=await import('../src/native-planning.mjs');
   const f=fixture(t);manualPlanner(f);
