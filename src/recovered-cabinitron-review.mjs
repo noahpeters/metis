@@ -102,9 +102,17 @@ const conflictEligible=`t.archived_at IS NULL AND t.phase='ready' AND t.planning
   AND NOT EXISTS (SELECT 1 FROM native_rework_requests q WHERE q.task_id=t.id AND q.state='queued')
   AND NOT EXISTS (SELECT 1 FROM repository_records latest_source WHERE latest_source.key='execution:'||s.id
     AND (json_type(latest_source.value,'$.changeSet')='object' OR json_type(latest_source.value,'$.previousCheckpoint')='object'))`;
+const ambiguousError='Cloud runtime: execution_acceptance_ambiguous';
+// A late checkpoint can survive a lost receipt. Only the same retired attempt
+// with a saved slice marker can supply its own manifest for a rebased review.
+const retiredEligible=`(${eligible}) AND t.planning_run_id IS NULL AND s.error='${ambiguousError}'
+  AND json_extract(s.result_json,'$.runnerRetired')=1
+  AND s.id=(SELECT (${checkpointSelectionSQL({inclusive:true})}) FROM native_task_attempts current WHERE current.id=s.id)`;
+const rebasedEligible=`((${conflictEligible}) OR (${retiredEligible}))`;
 async function checkpoint(db,taskId,attemptId,rebased){
-  const candidate=rebased?`(SELECT (${checkpointSelectionSQL()}) FROM native_task_attempts current WHERE current.id=s.id)`:'s.id';
-  const allowed=rebased?conflictEligible:eligible;
+  const candidate=rebased?`(CASE WHEN s.error='${ambiguousError}' THEN s.id ELSE
+    (SELECT (${checkpointSelectionSQL()}) FROM native_task_attempts current WHERE current.id=s.id) END)`:'s.id';
+  const allowed=rebased?rebasedEligible:eligible;
   const row=await db.prepare(`SELECT json_extract(r.value,'$.snapshot.revision') AS base,
     json_extract(r.value,'$.snapshot.source.repository') AS repository,json_extract(r.value,'$.snapshot.source.adapter') AS adapter,
     json_extract(r.value,'$.snapshot.source.ref') AS ref,
@@ -149,7 +157,7 @@ export async function attachRecoveredReview(env,task,input,actor){
     env.DB.prepare(`UPDATE OR IGNORE native_tasks SET recovered_review_json=?,review_checked_at=unixepoch(),
       planning_run_id=NULL,planning_retry_at=NULL,scheduling_blocker_json=NULL,scheduling_wait=NULL,version=version+1,updated_at=unixepoch()
       WHERE id IN (SELECT t.id FROM native_tasks t JOIN standalone_tasks s ON s.id=${latest}
-      WHERE t.id=? AND t.version=? AND s.id=? AND ${rebased?conflictEligible:eligible})`).bind(JSON.stringify(receipt),task.id,input.version,attemptId),
+      WHERE t.id=? AND t.version=? AND s.id=? AND ${rebased?rebasedEligible:eligible})`).bind(JSON.stringify(receipt),task.id,input.version,attemptId),
     env.DB.prepare("INSERT INTO native_task_history(task_id,attempt_id,kind,actor,evidence_json) SELECT ?,?,'recovered_review_attached',?,? WHERE changes()=1")
       .bind(task.id,attemptId,actor,JSON.stringify(receipt))
   ]);
