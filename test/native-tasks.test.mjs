@@ -2655,7 +2655,8 @@ test('Cabinitron #51: manual Ready without a plan immediately plans and continue
   ]);
   assert.equal(responses[0].status,202);assert.equal(responses[3].status,202);
   const started=await responses[0].json();assert.equal(started.stage,'planning');assert.equal(started.status,'queued');assert.ok(started.planning_run_id);assert.equal(started.attempt_id,undefined);
-  assert.ok(f.env.DISPATCH_QUEUE.sent.some(m=>m.type==='native_planning'));
+  assert.ok(f.env.PLANNING_QUEUE.sent.some(m=>m.type==='native_planning'));
+  assert.equal(f.env.DISPATCH_QUEUE.sent.some(m=>m.type==='native_planning'),false);
   assert.equal(f.sql.prepare('SELECT count(*) AS n FROM native_planning_runs').get().n,1);
   const planning=started.planning_run_id;
   await Promise.all([executePlanning(f.env,planning),executePlanning(f.env,planning)]);
@@ -2767,15 +2768,27 @@ test('published plan manual and scheduler admission races create one implementat
   assert.equal(f.sql.prepare('SELECT count(*) AS n FROM native_planning_runs').get().n,0);
 });
 
+test('scheduled intake waits for an upstream implementation and admits other Ready work',async t=>{
+  const {reconcilePlanning}=await import('../src/native-planning.mjs');
+  const f=fixture(t);manualPlanner(f);
+  const parent=await f.create('Design shared warning controls');
+  const child=await f.create('Use the published warning controls');
+  const other=await f.create('Unrelated eligible work');
+  await f.action(child,'dependencies',{dependencies:[parent]});
+  await f.action(child,'ready');await f.action(other,'ready');await reconcilePlanning(f.env);
+  assert.equal((await f.get(child)).task.state,'ready');
+  assert.equal((await f.get(child)).task.planning_run_id,null);
+  assert.ok((await f.get(other)).task.planning_run_id);
+});
 test('manual transient planning retry retains continuation and queue send failures recover through the outbox',async t=>{
   const {executePlanning,reconcilePlanning}=await import('../src/native-planning.mjs');
   const f=fixture(t);manualPlanner(f);const id=await f.create();await f.action(id,'ready');
-  const send=f.env.DISPATCH_QUEUE.send;
-  f.env.DISPATCH_QUEUE.send=async()=>{throw Error('queue unavailable');};
+  const send=f.env.PLANNING_QUEUE.send;
+  f.env.PLANNING_QUEUE.send=async()=>{throw Error('queue unavailable');};
   const request=crypto.randomUUID(),started=await (await f.action(id,'start',{attempt_id:request})).json();
   assert.ok(started.planning_run_id);assert.equal((await f.get(id)).attempts.length,0);
-  f.env.DISPATCH_QUEUE.send=send;await reconcilePlanning(f.env);
-  assert.ok(f.env.DISPATCH_QUEUE.sent.some(m=>m.taskId===started.planning_run_id));
+  f.env.PLANNING_QUEUE.send=send;await reconcilePlanning(f.env);
+  assert.ok(f.env.PLANNING_QUEUE.sent.some(m=>m.taskId===started.planning_run_id));
   f.env.CODEX_RUNTIME.execute=async()=>({state:'blocked',reason:'credential_pool_busy',result:{containerStopped:true,credentialWait:{outcome:'credential_pool_busy'}}});
   await executePlanning(f.env,started.planning_run_id);
   const wait=await (await f.action(id,'start',{attempt_id:request})).json();assert.equal(wait.status,'waiting');assert.equal(wait.blocker.reason,'service_retry');

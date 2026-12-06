@@ -432,6 +432,22 @@ test('read-only worker confirms the recorded PR, target, checks, and exact deplo
   await assert.rejects(observeRecordedGithubReview(env,'example',{...input,taskId:'other'},read));
 });
 
+test('read-only observation tracks conflict resolution on the original open PR branch only with ancestry proof',async t=>{
+  const {observeRecordedGithubReview}=await import('../src/repository-service.mjs');
+  const f=fixture(t),base='a'.repeat(40),head='b'.repeat(40),branch='codex/metis-task';
+  const pub={taskId:'task',changeId:'task',adapter:'github',repository:'example/project',targetRef:'main',
+    review:{id:'173',url:'https://github.com/example/project/pull/173',revision:base,branch}};
+  const row={number:173,html_url:pub.review.url,state:'open',merged:false,head:{ref:branch,sha:head,repo:{full_name:pub.repository}},
+    base:{ref:'main',repo:{full_name:pub.repository}}};
+  let ancestor=base;
+  const read=async url=>url.endsWith('/pulls/173')?Response.json(row):
+    url.includes('/compare/'+base+'...'+head+'?')?Response.json({status:'ahead',merge_base_commit:{sha:ancestor}}):new Response(null,{status:404});
+  const observe=()=>observeRecordedGithubReview(f.env,'example',{taskId:'task',publication:pub},read);
+  assert.equal((await observe()).review.state,'open');
+  ancestor=head;await assert.rejects(observe(),/review_head_moved/);
+  ancestor=base;row.head.ref='unrelated';await assert.rejects(observe(),/review_head_moved/);
+});
+
 test('rework dispatch probe reads the pinned review and rejects terminal reviews and moved heads without writes',async t=>{
   const {repositoryReworkStatus}=await import('../src/repository-service.mjs');
   const f=fixture(t),publication={taskId:'logical-task',adapter:'github',repository:'example/project',targetRef:'main',review:{id:'158',revision:'a'.repeat(40)}};
