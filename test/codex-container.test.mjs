@@ -363,3 +363,19 @@ test('attachment bootstrap failure returns the current credential before any mod
   assert.equal(result.reason,'task_attachments_unavailable');
   assert.equal(final,true);
 });
+
+test('application output and IDs cannot classify a CLI failure as a rejected subscription',async()=>{
+  const items=[
+    {type:'thread.started',thread_id:'fake-401-test'},
+    {type:'item.completed',item:{type:'command_execution',exit_code:0,aggregated_output:'PASS rejects unauthorized, 401 and bwrap errors'}},
+    {type:'item.completed',item:{type:'agent_message',text:'Verified authentication and unexpected argument tests.'}},
+  ];
+  for(const mode of [{repositoryBinding:'example'},{}]){
+    for(const [message,expected] of [['transport interrupted at 14011','unclassified'],['HTTP 401 unauthorized','authentication']]){
+      const stream=[...items,{type:'turn.failed',error:{message}}];
+      const result=await runCodex({taskId:'test',instructions:'work',...mode},auth,{spawnProcess:fakeSpawn({exit:1,stream})});
+      assert.equal(result.reason,'codex_execution_not_verified_exit_1_'+expected);
+      assert.ok(!JSON.stringify(result).includes(message));
+    }
+  }
+});
