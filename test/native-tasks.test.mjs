@@ -1494,6 +1494,30 @@ test('editing a held brief clears its plan without restoring or dispatching the 
   assert.equal(f.env.DISPATCH_QUEUE.sent.length,0);
 });
 
+test('a verified replacement plan can be saved and read while its revised task stays held',async t=>{
+  const f=fixture(t),id=await f.create('Held cleat plan');
+  await f.action(id,'ready');
+  f.sql.prepare("UPDATE native_tasks SET execution_plan='Old plan' WHERE id=?").run(id);
+  await archive(f,id);
+  const instructions='Keep exterior panels intact and notch only interior sides.';
+  await f.action(id,'revise-held',{instructions,request_id:crypto.randomUUID()});
+  const plan={decision:'ready',outcome:'Seat the French cleat between intact exterior panels.',
+    steps:['Bevel the underside of the existing top nailer.','Notch only the adjoining interior sides.'],
+    checks:['A single cabinet has zero side notches and uses no stand-offs.'],questions:[]};
+  const fields={instructions,plan,request_id:crypto.randomUUID()};
+  assert.equal((await f.action(id,'revise-held',{...fields,plan:{...plan,checks:[]}})).status,400);
+  assert.equal((await f.action(id,'revise-held',fields)).status,200);
+  assert.equal((await f.action(id,'revise-held',fields)).status,200);
+  const after=await f.get(id);
+  assert.ok(after.task.archived_at);
+  assert.equal(after.task.instructions,instructions);
+  assert.match(after.task.execution_plan,/Bevel the underside/);
+  assert.match(after.task.execution_plan,/zero side notches/);
+  assert.equal(f.sql.prepare("SELECT COUNT(*) AS count FROM native_task_notes WHERE task_id=? AND request_id=?").get(id,fields.request_id).count,1);
+  assert.equal((await f.action(id,'force-run',{attempt_id:crypto.randomUUID(),confirmed:true})).status,409);
+  assert.equal(f.env.DISPATCH_QUEUE.sent.length,0);
+});
+
 test('archival mutations enforce identity, version, safe retries and transactional history',async t=>{
   const f=fixture(t),id=await f.create(),body=archivalBody(1);
   assert.equal((await f.request('POST',`/${id}/archive`,body,'outsider@example.com')).status,403);

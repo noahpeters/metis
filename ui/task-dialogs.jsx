@@ -77,12 +77,25 @@ export function ReworkDialog({ onClose, onSave }) {
 
 export function UnblockWithInstructionsDialog({ task, onClose, onSave }) {
   const [instructions, setInstructions] = useState(task.instructions);
+  const [outcome,setOutcome]=useState('');
+  const [steps,setSteps]=useState('');
+  const [checks,setChecks]=useState('');
   const held=!!task.archived_at;
+  const hasPlan=held&&Boolean(outcome.trim()||steps.trim()||checks.trim());
+  const lines=text=>text.split('\n').map(line=>line.trim()).filter(Boolean);
   return <TaskForm title={held?'Revise held instructions':'Unblock with revised instructions'}
-    submitLabel={held?'Save and discard old plan':'Save instructions and unblock'} onClose={onClose}
-    onSubmit={() => onSave(instructions)}>
-    {() => <TextArea label={held?"Revised instructions":"Retry instructions"} value={instructions} onChange={event => setInstructions(event.target.value)}
-      maxLength={10000} required />}
+    submitLabel={hasPlan?'Save reviewed plan and keep held':held?'Save and discard old plan':'Save instructions and unblock'} onClose={onClose}
+    onSubmit={() => onSave(instructions,hasPlan?{decision:'ready',outcome:outcome.trim(),steps:lines(steps),checks:lines(checks),questions:[]}:undefined)}>
+    {() => <>
+      <TextArea label={held?"Revised instructions":"Retry instructions"} value={instructions}
+        onChange={event=>setInstructions(event.target.value)} maxLength={10000} required />
+      {held && <>
+        <p>To supply a reviewed replacement plan, fill all three fields. The task stays held until restored separately.</p>
+        <TextArea label="Plan outcome" value={outcome} onChange={event=>setOutcome(event.target.value)} maxLength={1200} required={hasPlan} />
+        <TextArea label="Plan steps, one per line" value={steps} onChange={event=>setSteps(event.target.value)} maxLength={9000} required={hasPlan} />
+        <TextArea label="Acceptance checks, one per line" value={checks} onChange={event=>setChecks(event.target.value)} maxLength={9000} required={hasPlan} />
+      </>}
+    </>}
   </TaskForm>;
 }
 
