@@ -574,7 +574,7 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   assert.notEqual(forceRun,retiredId);
   await expectContinued(forceRun);
   const forced=await db.prepare("SELECT sent_at,force_immediate FROM native_task_attempts WHERE id=?").bind(forceRun).first();
-  assert.deepEqual(forced,{sent_at:null,force_immediate:1});
+  assert.equal(forced.force_immediate,1);assert.ok(forced.sent_at>0);
 
   // Operations provides the same one-click, versioned unblock without opening
   // task details or directly launching a runner.
@@ -654,4 +654,60 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
     }
     assert.fail("The local Queue and Workflow did not complete both repository slices");
   }
+});
+
+test("Force Immediate Run completes three independent Workflows while scheduled workers are occupied", {timeout:90000}, async t=>{
+  const mf=new Miniflare(convertV4MiniflareOptions({
+    compatibilityDate:"2026-08-30",cf:false,log:new Log(LogLevel.WARN),workers:[
+      {name:"operator",compatibilityFlags:["rpc"],serviceBindings:{CONTROL:"control-plane"},modules:[{type:"ESModule",path:"operator.mjs",contents:`
+        export default {async fetch(request,env){
+          const {id,requestId}=await request.json();
+          const r=await env.CONTROL.nativeTasks("tester@from-trees.com","POST","/api/tasks/"+id+"/force-run",{version:1,attempt_id:requestId,confirmed:true});
+          return new Response(r.body,{status:r.status});
+        }}`}]},
+      {name:"control-plane",compatibilityFlags:["rpc"],modules:await modulesFor("src/control-plane-entrypoint.mjs"),modulesRoot:root,
+        d1Databases:{DB:"direct-workflows"},bindings:{NATIVE_TASK_PLANNING:"required",STANDALONE_CODEX_ENABLED:"true",PUBLIC_BASE_URL:"http://control-plane"},
+        serviceBindings:{CODEX_RUNTIME:"direct-runtime"},workflows:{REPOSITORY_EXECUTION:{name:"direct-execution",className:"RepositoryExecution"}}},
+      {name:"direct-runtime",compatibilityFlags:["rpc"],d1Databases:{DB:"direct-workflows"},
+        modules:[{type:"ESModule",path:"direct-runtime.mjs",contents:`
+          import {WorkerEntrypoint} from "cloudflare:workers";
+          export default class extends WorkerEntrypoint {
+            async execute(task){
+              const planning=task.verification==='intake_plan_v1';
+              if(!planning){
+                await this.env.DB.prepare("INSERT INTO direct_observations(id) VALUES (?)").bind(task.taskId).run();
+                for(let n=0;n<150;n++){
+                  if((await this.env.DB.prepare("SELECT permitted FROM direct_observations WHERE id=?").bind(task.taskId).first()).permitted)break;
+                  if(n===149)throw Error("Timed out waiting for independent starts");
+                  await new Promise(r=>setTimeout(r,150));
+                }
+              }
+              return {state:'completed',result:{operation:'codex_exec',taskId:task.taskId,billingMode:'included_subscription',
+                exitCode:0,turnCompleted:true,threadId:'fixture',commandCount:planning?0:1,containerStopped:true,credentialCheckin:'confirmed',
+                ...(planning?{intake:{decision:'ready',outcome:'Update the requested text.',steps:['Apply the supplied text.'],checks:['Verify rendered text.'],questions:[]}}:{})}};
+            }
+          }`}]}
+    ]}));
+  t.after(()=>mf.dispose());
+  const db=await mf.getD1Database("DB","control-plane");
+  await migrate(db);
+  await db.exec("CREATE TABLE direct_observations(id TEXT PRIMARY KEY,permitted INTEGER DEFAULT 0)");
+  await db.exec("INSERT INTO standalone_tasks(id,instructions,state,executor,verification) VALUES ('scheduled-plan','Scheduled planning','running','codex','intake_plan_v1'),('scheduled-impl','Scheduled implementation','running','codex',NULL)");
+  const ids=Array.from({length:4},()=>crypto.randomUUID());
+  for(const id of ids)await db.prepare("INSERT INTO native_tasks(id,title,instructions,phase,created_by) VALUES (?,'Edit text','Update the heading','ready','tester@from-trees.com')").bind(id).run();
+  const start=id=>mf.dispatchFetch("http://localhost/force-run",{method:"POST",body:JSON.stringify({id,requestId:crypto.randomUUID()})});
+  const admitted=await Promise.all(ids.map(start));
+  assert.deepEqual(admitted.map(r=>r.status).sort(),[202,202,202,409]);
+  assert.equal((await admitted.find(r=>r.status===409).json()).blocker.reason,"force_capacity");
+  async function waitForCount(query){
+    for(let n=0;n<150;n++){
+      if((await db.prepare(query).first()).n===3)return;
+      await new Promise(r=>setTimeout(r,150));
+    }
+    assert.fail(query+" "+JSON.stringify((await db.prepare("SELECT id,state,error FROM standalone_tasks").all()).results));
+  }
+  await waitForCount("SELECT count(*) AS n FROM direct_observations");
+  await db.exec("UPDATE direct_observations SET permitted=1");
+  await waitForCount("SELECT count(*) AS n FROM native_task_attempts a JOIN standalone_tasks s ON s.id=a.id WHERE a.force_immediate=1 AND s.state='completed'");
+  assert.equal((await db.prepare("SELECT count(*) AS n FROM standalone_tasks WHERE id LIKE 'scheduled-%' AND state='running'").first()).n,2);
 });

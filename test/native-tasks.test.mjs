@@ -15,7 +15,7 @@ import {scheduleBoardObservations} from '../src/native-task-board.mjs';
 import {planNativeRpcRecovery} from '../src/native-recovery.mjs';
 function fixture(t,{beforeSchedulingMigration,beforeDeploymentMigration,beforeReleaseGuardMigration,databasePath,restored=false}={}){
   const sql=new DatabaseSync(databasePath??':memory:');t.after(()=>{if(sql.isOpen)sql.close();});
-  if(!restored)for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_notes.sql','0034_task_archival.sql','0035_task_priority.sql','0036_queued_rework.sql','0038_deployment_archival.sql','0039_runtime_release_guard.sql','0040_recovered_native_reviews.sql','0041_native_child_diff_parents.sql','0042_native_task_planning.sql','0043_planning_references.sql','0045_manual_planning_start.sql']) {
+  if(!restored)for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_notes.sql','0034_task_archival.sql','0035_task_priority.sql','0036_queued_rework.sql','0038_deployment_archival.sql','0039_runtime_release_guard.sql','0040_recovered_native_reviews.sql','0041_native_child_diff_parents.sql','0042_native_task_planning.sql','0043_planning_references.sql','0045_manual_planning_start.sql','0047_direct_planning_runs.sql']) {
     if(file==='0031_native_scheduling.sql')beforeSchedulingMigration?.(sql);
     if(file==='0038_deployment_archival.sql')beforeDeploymentMigration?.(sql);
     if(file==='0039_runtime_release_guard.sql')beforeReleaseGuardMigration?.(sql);
@@ -122,8 +122,8 @@ test('a human can unblock while the sole slot is reserved without changing attem
   assert.equal((await (await f.request('GET','/board')).json()).cards.find(card=>card.id===target).lane,'ready');
 });
 test('confirmed force runs launch directly up to three and ordinary admission stays at one',async t=>{
-  const f=fixture(t),[ordinary,fast,second,overflow]=await Promise.all(['ordinary','force','second','overflow'].map(f.create));
-  for(const id of [ordinary,fast,second,overflow])await f.action(id,'ready');
+  const f=fixture(t),[ordinary,fast,second,last,overflow]=await Promise.all(['ordinary','force','second','last','overflow'].map(f.create));
+  for(const id of [ordinary,fast,second,last,overflow])await f.action(id,'ready');
   const launches=[];
   f.env.REPOSITORY_EXECUTION={async create(input){launches.push(input);}};
   const regular=crypto.randomUUID(),direct=crypto.randomUUID(),third=crypto.randomUUID();
@@ -135,10 +135,12 @@ test('confirmed force runs launch directly up to three and ordinary admission st
   assert.equal((await f.action(fast,'force-run',{attempt_id:direct,confirmed:true,version:firstVersion})).status,202);
   assert.equal((await f.action(fast,'force-run',{attempt_id:crypto.randomUUID(),confirmed:true})).status,409);
   assert.equal((await f.action(second,'force-run',{attempt_id:third,confirmed:true})).status,202);
+  const lastRun=crypto.randomUUID();
+  assert.equal((await f.action(last,'force-run',{attempt_id:lastRun,confirmed:true})).status,202);
   const denied=await f.action(overflow,'force-run',{attempt_id:crypto.randomUUID(),confirmed:true});
   assert.equal(denied.status,409);
-  const denial=await denied.json();assert.equal(denial.blocker.reason,'capacity');assert.match(denial.error.message,/availability/);
-  assert.deepEqual(launches,[{id:direct,params:{id:direct}},{id:third,params:{id:third}}]);
+  const denial=await denied.json();assert.equal(denial.blocker.reason,'force_capacity');assert.match(denial.error.message,/three independent runners/);
+  assert.deepEqual(launches,[{id:direct,params:{id:direct}},{id:third,params:{id:third}},{id:lastRun,params:{id:lastRun}}]);
   assert.deepEqual(f.env.DISPATCH_QUEUE.sent,[{type:'native_codex',taskId:regular}]);
   assert.equal((await f.get(fast)).attempts[0].state,'running');
   assert.equal((await f.get(overflow)).attempts.length,0);
@@ -153,7 +155,8 @@ test('confirmed force runs launch directly up to three and ordinary admission st
   assert.equal((await f.get(fast)).task.waiting_reason,'receipt_retry');
   f.sql.prepare('UPDATE native_task_attempts SET rpc_retry_at=unixepoch()-1,sent_at=NULL WHERE id=?').run(direct);
   await worker.scheduled(null,f.env);
-  assert.ok(f.env.DISPATCH_QUEUE.sent.some(message=>message.taskId===direct));
+  assert.equal(f.env.DISPATCH_QUEUE.sent.some(message=>message.taskId===direct),false);
+  assert.ok(launches.filter(workflow=>workflow.id===direct).length>=2);
   assert.ok((await f.get(fast)).attempts[0].rpc_retry_at<Math.floor(Date.now()/1000));
   f.sql.prepare('UPDATE native_task_attempts SET rpc_failure_since=unixepoch()-86401,rpc_retry_at=unixepoch()-1 WHERE id=?').run(direct);
   await worker.scheduled(null,f.env);
@@ -2627,7 +2630,7 @@ test('intake posts one plan, permits concurrent implementation and planning, and
   answer=decision;await reconcilePlanning(f.env);
   await executePlanning(f.env,plans().at(-1).id);
   assert.equal((await f.get(secondTask)).task.state,'plan_ready');
-  assert.equal((await f.action(secondTask,'force-run',{confirmed:true,attempt_id:crypto.randomUUID()})).status,409);
+  assert.equal((await f.action(secondTask,'start',{attempt_id:crypto.randomUUID()})).status,409);
   await executeNativeAttempt(f.env,implementation.id,1);
   assert.equal(implementationPlan,notes(first.task_id)[0].body);
   await reconcileNativeTasks(f.env);
@@ -2778,7 +2781,7 @@ test('Cabinitron #51: manual Ready without a plan immediately plans and continue
   ]);
   assert.equal(responses[0].status,202);assert.equal(responses[3].status,202);
   const started=await responses[0].json();assert.equal(started.stage,'planning');assert.equal(started.status,'queued');assert.ok(started.planning_run_id);assert.equal(started.attempt_id,undefined);
-  assert.ok(f.env.PLANNING_QUEUE.sent.some(m=>m.type==='native_planning'));
+  assert.equal(f.env.PLANNING_QUEUE.sent.some(m=>m.type==='native_planning'),false);
   assert.equal(f.env.DISPATCH_QUEUE.sent.some(m=>m.type==='native_planning'),false);
   assert.equal(f.sql.prepare('SELECT count(*) AS n FROM native_planning_runs').get().n,1);
   const planning=started.planning_run_id;
@@ -2864,16 +2867,15 @@ test('MCP start reports planning and continuation stages and actionable dependen
   assert.equal(blocked.isError,true);assert.equal(blocked.structuredContent.stage,'planning');assert.equal(blocked.structuredContent.blocker.reason,'dependencies');assert.match(blocked.structuredContent.error.message,/dependencies/);
 });
 
-test('manual continuation waits for implementation capacity and runtime deployment without losing intent',async t=>{
+test('forced continuation retains its reservation during deployment while scheduled implementation is busy',async t=>{
   const {executePlanning,reconcilePlanning}=await import('../src/native-planning.mjs');
   const f=fixture(t);manualPlanner(f);const id=await f.create();await f.action(id,'ready');
   const request=crypto.randomUUID(),started=await (await f.action(id,'force-run',{confirmed:true,attempt_id:request})).json();
   const busy=crypto.randomUUID();f.sql.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor) VALUES (?,'busy','running','codex')").run(busy);
-  await executePlanning(f.env,started.planning_run_id);
-  assert.equal((await f.get(id)).attempts.length,0);assert.equal((await f.get(id)).task.waiting_reason,'capacity');
-  const replay=await (await f.action(id,'force-run',{confirmed:true,attempt_id:request})).json();assert.equal(replay.stage,'implementation');assert.equal(replay.status,'waiting');assert.equal(replay.blocker.reason,'capacity');
-  f.sql.prepare("UPDATE standalone_tasks SET state='completed' WHERE id=?").run(busy);
   f.sql.prepare("INSERT INTO runtime_release_hold(singleton,owner,expires_at) VALUES(1,'fixture',unixepoch()+600)").run();
+  await executePlanning(f.env,started.planning_run_id);
+  const replay=await (await f.action(id,'force-run',{confirmed:true,attempt_id:request})).json();
+  assert.equal(replay.stage,'implementation');assert.equal(replay.blocker.reason,'runtime_deployment');
   await reconcilePlanning(f.env);assert.equal((await f.get(id)).attempts.length,0);assert.equal((await f.get(id)).task.waiting_reason,'runtime_deployment');
   f.sql.prepare('DELETE FROM runtime_release_hold').run();
   await Promise.all([reconcilePlanning(f.env),reconcileNativeTasks(f.env)]);
@@ -3030,4 +3032,74 @@ test('operator attaches an exact GitHub review after planning without dispatch, 
   assert.equal((await f.get(task)).task.state,'completed');
   assert.equal((await f.get(child)).dependencies[0].satisfied,1);
   assert.equal(f.env.DISPATCH_QUEUE.sent.length,0);
+});
+
+test('three independent forced workflows span intake and implementation alongside both scheduled workers',async t=>{
+  const {executePlanning,reconcilePlanning}=await import('../src/native-planning.mjs');
+  const f=fixture(t);manualPlanner(f);
+  const workflows=new Map();
+  f.env.REPOSITORY_EXECUTION.create=async({id,params})=>{workflows.set(id,params);};
+  const scheduledPlan=await f.create('Scheduled planning'),scheduledImpl=await f.create('Scheduled implementation');
+  for(const id of [scheduledPlan,scheduledImpl])await f.action(id,'ready');
+  f.sql.prepare("UPDATE native_tasks SET execution_plan='Approved plan' WHERE id=?").run(scheduledImpl);
+  await reconcilePlanning(f.env);await reconcileNativeTasks(f.env);
+  assert.equal((await f.get(scheduledPlan)).task.state,'planning');
+  assert.equal((await f.get(scheduledImpl)).attempts.length,1);
+  const ids=await Promise.all(['A','B','C','D'].map(f.create));
+  for(const id of ids)await f.action(id,'ready');
+  const force=id=>f.action(id,'force-run',{confirmed:true,attempt_id:crypto.randomUUID()});
+  const responses=await Promise.all(ids.map(force));
+  assert.equal(responses.filter(r=>r.status===202).length,3);
+  const overflow=ids[responses.findIndex(r=>r.status===409)];
+  assert.ok(overflow);assert.equal((await responses.find(r=>r.status===409).json()).blocker.reason,'force_capacity');
+  const directPlans=[...workflows.values()];assert.equal(directPlans.length,3);
+  assert.ok(directPlans.every(p=>p.stage==='planning'));
+  for(const plan of directPlans){
+    await executePlanning(f.env,plan.id,1,'scheduled');
+    assert.equal(f.sql.prepare('SELECT state FROM standalone_tasks WHERE id=?').get(plan.id).state,'queued');
+    await executePlanning(f.env,plan.id,1,'direct');
+    assert.equal((await force(overflow)).status,409);
+  }
+  const implementations=[...workflows.values()].filter(p=>!p.stage);
+  assert.equal(implementations.length,3);
+  assert.equal(f.env.DISPATCH_QUEUE.sent.length,1);assert.equal(f.env.PLANNING_QUEUE.sent.length,1);
+  const released=implementations[0].id;
+  f.sql.prepare("UPDATE standalone_tasks SET state='blocked',result_json='{}' WHERE id=?").run(released);
+  assert.equal((await force(overflow)).status,409);
+  f.sql.prepare(`UPDATE standalone_tasks SET result_json='{"runnerRetired":true}' WHERE id=?`).run(released);
+  assert.equal((await force(overflow)).status,202);
+});
+
+test('force uses the pinned queued rework request and replays its actual implementation',async t=>{
+  const {executePlanning}=await import('../src/native-planning.mjs');
+  const f=fixture(t),q=await submittedReworkTask(f);manualPlanner(f);
+  await f.action(q.id,'rework',q.request);
+  const request=crypto.randomUUID();
+  const start=await (await f.action(q.id,'force-run',{confirmed:true,attempt_id:request})).json();
+  assert.ok(start.planning_run_id);
+  await executePlanning(f.env,start.planning_run_id,1,'direct');
+  const record=await f.get(q.id);
+  assert.equal(record.attempts.length,2);assert.equal(record.attempts[0].id,q.request.attempt_id);
+  assert.equal(record.attempts[0].force_immediate,1);assert.deepEqual(JSON.parse(record.attempts[0].rework_target_json),q.target);
+  const replay=await (await f.action(q.id,'force-run',{confirmed:true,attempt_id:request})).json();
+  assert.equal(replay.attempt_id,q.request.attempt_id);
+  assert.equal(f.env.DISPATCH_QUEUE.sent.some(m=>m.taskId===q.request.attempt_id),false);
+});
+
+test('a verified retry of forced implementation stays direct while ordinary capacity is occupied',async t=>{
+  const f=fixture(t);manualPlanner(f);
+  const id=await f.create();await f.action(id,'ready');
+  f.sql.prepare("UPDATE native_tasks SET execution_plan='Approved' WHERE id=?").run(id);
+  const run=crypto.randomUUID();
+  await f.action(id,'force-run',{attempt_id:run,confirmed:true});
+  f.env.CODEX_RUNTIME.execute=async()=>({state:'blocked',reason:'credential_pool_busy',
+    result:{containerStopped:true,credentialWait:{outcome:'credential_pool_busy'}}});
+  await executeNativeAttempt(f.env,run,1,0);
+  assert.ok((await f.get(id)).attempts[0].retry_at);
+  f.sql.prepare('UPDATE native_task_attempts SET retry_at=unixepoch()-1 WHERE id=?').run(run);
+  f.sql.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor) VALUES ('scheduled','Busy','running','codex')").run();
+  await reconcileNativeTasks(f.env);
+  const attempts=(await f.get(id)).attempts;
+  assert.equal(attempts.length,2);assert.equal(attempts[0].force_immediate,1);
+  assert.equal(attempts[0].retry_count,1);assert.equal(f.env.DISPATCH_QUEUE.sent.length,0);
 });

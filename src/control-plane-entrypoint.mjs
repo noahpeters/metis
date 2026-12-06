@@ -1,6 +1,7 @@
 import {taskAttachments} from './task-attachments.mjs';
 import {dashboardForIdentity} from './dashboard.mjs';
 import { WorkerEntrypoint, WorkflowEntrypoint } from 'cloudflare:workers';
+import {executePlanning} from './native-planning.mjs';
 import worker from './index.mjs';
 import { chatgptMcp } from './chatgpt-mcp.mjs';
 import { nativeTasksForIdentity } from './native-tasks.mjs';
@@ -13,7 +14,13 @@ async function rpcResult(response) {
 }
 
 export class RepositoryExecution extends WorkflowEntrypoint {
-  run(event,step) { return runRepositoryExecution(this.env,event.payload.id,step); }
+  run(event,step) {
+    if(event.payload.stage==='planning'){
+      return step.do('execute intake plan',{timeout:'30 minutes',retries:{limit:3,delay:'30 seconds',backoff:'exponential'}},
+        ({attempt})=>executePlanning(this.env,event.payload.id,attempt,'direct'));
+    }
+    return runRepositoryExecution(this.env,event.payload.id,step);
+  }
 }
 
 export default class MetisControlPlane extends WorkerEntrypoint {

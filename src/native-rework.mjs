@@ -1,6 +1,6 @@
 import {planGate} from './native-planning.mjs';
 import {latestAttemptSQL,dependenciesCompleteSQL,pendingReworkSQL} from './native-task-board.mjs';
-import {codexCapacity,codexCapacityAvailableSQL} from './codex-capacity.mjs';
+import {codexCapacity,codexCapacityAvailableSQL,forceCapacityAvailableSQL,pendingForceSQL,FORCE_RUNNER_LIMIT} from './codex-capacity.mjs';
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const response=(body,status=202)=>new Response(JSON.stringify(body),{status,headers:{'content-type':'application/json','cache-control':'no-store'}});
 const fail=(message,status=409)=>response({error:{message}},status);
@@ -43,7 +43,8 @@ export async function enqueueRework(env,task,body,email) {
 
 // Probe before the transactional capacity claim; a slow provider does not hold a DB lock.
 // The pinned receipt is checked again in SQL and by the runner before preparing work.
-export async function dispatchRework(env,task) {
+export async function dispatchRework(env,task,manual=null) {
+  const force=Boolean(manual?.force);
   const q=await env.DB.prepare("SELECT * FROM native_rework_requests WHERE task_id=? AND state='queued'").bind(task.id).first();
   if(!q)return null;
   const prior=await env.DB.prepare(`SELECT s.* FROM native_tasks t JOIN standalone_tasks s ON s.id=${latestAttemptSQL} WHERE t.id=?`).bind(task.id).first();
@@ -62,20 +63,25 @@ export async function dispatchRework(env,task) {
   }
   const result=await env.DB.batch([
     env.DB.prepare(`INSERT OR IGNORE INTO standalone_tasks(id,instructions,state,executor)
-      SELECT q.id,q.execution_instructions,'queued','codex' FROM native_rework_requests q JOIN native_tasks t ON t.id=q.task_id JOIN standalone_tasks s ON s.id=${latestAttemptSQL}
+      SELECT q.id,q.execution_instructions,'${force?'running':'queued'}','codex' FROM native_rework_requests q JOIN native_tasks t ON t.id=q.task_id JOIN standalone_tasks s ON s.id=${latestAttemptSQL}
       WHERE q.id=? AND q.state='queued' AND t.version=? AND t.archived_at IS NULL AND t.phase='ready' AND t.scheduling_blocker_json IS NULL
-        AND (SELECT version FROM native_task_order WHERE id=1)=? AND s.id=q.target_attempt_id AND s.state='completed'
+        AND ${manual?'1':'(SELECT version FROM native_task_order WHERE id=1)=?'} AND s.id=q.target_attempt_id AND s.state='completed'
         AND json_extract(s.result_json,'$.repository.publication.receipt')=json(q.target_json)
         AND COALESCE(json_extract(s.result_json,'$.repository.publication.observation.review.state'),'open') NOT IN ('closed','integrated')
         AND (json_extract(s.result_json,'$.containerStopped')=1 OR json_extract(s.result_json,'$.runnerRetired')=1)
         AND NOT EXISTS (SELECT 1 FROM repository_publication_jobs WHERE attempt_id=s.id AND state IN ('queued','running'))
-        AND ${planGate(env)} AND ${dependenciesCompleteSQL} AND ${codexCapacityAvailableSQL}`)
-      .bind(q.id,task.version,task.order_version,codexCapacity(env)),
-    env.DB.prepare(`INSERT INTO native_task_attempts(id,task_id,requested_by,rework_reason,rework_target_json,repository_authority_json)
-      SELECT id,task_id,requested_by,reason,target_json,repository_authority_json FROM native_rework_requests WHERE id=? AND changes()=1`).bind(q.id),
+        AND ${planGate(env)} AND ${dependenciesCompleteSQL} AND ${force?forceCapacityAvailableSQL:codexCapacityAvailableSQL}
+        AND ${manual?`NOT EXISTS(SELECT 1 FROM native_manual_starts m WHERE m.task_id=t.id AND m.state='pending' AND m.id<>?)`:`NOT ${pendingForceSQL}`}
+        AND NOT EXISTS(SELECT 1 FROM runtime_release_hold WHERE expires_at>unixepoch())`)
+      .bind(q.id,task.version,...(manual?[]:[task.order_version]),force?FORCE_RUNNER_LIMIT:codexCapacity(env),...(manual?[manual.id]:[])),
+    env.DB.prepare(`INSERT INTO native_task_attempts(id,task_id,requested_by,rework_reason,rework_target_json,repository_authority_json,force_immediate)
+      SELECT id,task_id,requested_by,reason,target_json,repository_authority_json,${Number(force)} FROM native_rework_requests WHERE id=? AND changes()=1`).bind(q.id),
     env.DB.prepare("UPDATE native_rework_requests SET state='dispatched',dispatched_at=unixepoch() WHERE id=? AND changes()=1").bind(q.id),
     env.DB.prepare("UPDATE native_tasks SET version=version+1,scheduling_wait=NULL,scheduling_retry_at=NULL,scheduling_failure_since=NULL,scheduling_failures=0,updated_at=unixepoch() WHERE id=? AND changes()=1").bind(task.id),
-    env.DB.prepare(`INSERT INTO native_task_history(task_id,attempt_id,kind,actor,evidence_json) SELECT ?,?,'rework_dispatched','scheduler',json_object('request_id',?,'target_attempt_id',?) WHERE changes()=1`).bind(task.id,q.id,q.id,q.target_attempt_id)
+    env.DB.prepare(`INSERT INTO native_task_history(task_id,attempt_id,kind,actor,evidence_json) SELECT ?,?,'rework_dispatched',?,json_object('request_id',?,'target_attempt_id',?) WHERE changes()=1`).bind(task.id,q.id,manual?.email??'scheduler',q.id,q.target_attempt_id),
+    ...(manual?[env.DB.prepare(`INSERT INTO native_manual_starts(id,task_id,requested_by,force_immediate,state,attempt_id)
+      SELECT ?,?,?,?,'finished',? WHERE changes()=1 ON CONFLICT(id) DO UPDATE SET state='finished',attempt_id=excluded.attempt_id
+      WHERE native_manual_starts.task_id=excluded.task_id AND native_manual_starts.state='pending'`).bind(manual.id,task.id,manual.email,Number(force),q.id)]:[])
   ]);
   return result[0].meta.changes?{attempt_id:q.id}:null;
 }

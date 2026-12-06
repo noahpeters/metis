@@ -13,7 +13,7 @@ import { executeStandaloneCodex } from './standalone-codex.mjs';
 import { executeStandaloneProof, standaloneStatus, submitStandalone } from './standalone-dispatch.mjs';
 
 const queueHandlers = new Map([
-  ['native_planning',executePlanning],
+  ['native_planning',(env,id,attempts)=>executePlanning(env,id,attempts,'scheduled')],
   ['native_codex', executeNativeAttempt],
   ['native_repository_publish', executeRepositoryPublication],
   ['standalone_proof', executeStandaloneProof],
