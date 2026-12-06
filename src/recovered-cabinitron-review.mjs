@@ -27,14 +27,20 @@ export async function inspectRecoveredReview(service,{id,head,base,taskId,pathsH
     await pathDigest(files)!==pathsHash||
     !row.description?.includes('https://metis.from-trees.com/tasks/'+taskId))return {state:'mismatch'};
 
-  // At attachment time require the exact current main and membership of the
+  // At attachment time require a verified path from the reviewed base to current main and membership of the
   // checkpoint in its observed history. mainOrder also contains known second
   // parents of main commits, which are ancestors of that same main.
   if(checkpointBase!==undefined){
     if(!revision.test(checkpointBase)||checkpointBase===base)return {state:'mismatch'};
     const state=await read('state'),age=Date.now()-Date.parse(state?.checkedAt);
-    if(state?.main!==base||state.repositoryError||!(age>=0&&age<120000)||
+    if(!revision.test(state?.main)||state.repositoryError||!(age>=0&&age<120000)||
       !Array.isArray(state.mainOrder)||!state.mainOrder.includes(checkpointBase))return {state:'mismatch'};
+    if(state.main!==base){
+      if(!reviewId.test(row.parentId))return {state:'mismatch'};
+      const {revision:parent}=await read(row.parentId);
+      if(parent?.id!==row.parentId||parent.head!==base||parent.base!==state.main||
+        !['open','approved'].includes(parent.status)||state.refs?.[parent.branch]!==base)return {state:'mismatch'};
+    }
   }
 
   const exact=check?.output?.commit===head&&check.output.base===base&&check.output.ref==='refs/heads/'+row.branch;
@@ -103,7 +109,7 @@ export async function attachRecoveredReview(env,task,input,actor){
   const {review_id:id,review_head:head,attempt_id:attemptId}=input;
   if(typeof id!=='string'||!reviewId.test(id)||typeof head!=='string'||!revision.test(head)||typeof attemptId!=='string')return fail('Enter the native review ID and its full revision.',400);
   const rebased=input.review_base!==undefined;
-  if(rebased&&!revision.test(input.review_base))return fail('Enter the full reviewed main revision.',400);
+  if(rebased&&!revision.test(input.review_base))return fail('Enter the full reviewed base revision.',400);
   const extra=input.confirmed_extra_paths===undefined?[]:input.confirmed_extra_paths;
   if(!Array.isArray(extra)||extra.length>0&&!boundedPaths(extra))return fail('Enter a list of additional file paths.',400);
   const invalidPath=path=>path.split('/').some(part=>part===''||part==='.'||part==='..')||/[\\\x00-\x1f]/.test(path);

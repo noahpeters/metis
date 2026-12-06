@@ -2351,14 +2351,18 @@ test('attaching a reconciled conflict proves the selected checkpoint belongs to 
   const row={id,head,base,branch:'codex/reconciled',files:['src/example.ts'],status:'open',description:'https://metis.from-trees.com/tasks/'+task};
   const state={main:base,mainOrder:[base],checkedAt:new Date().toISOString()};
   const {inspectRecoveredReview}=await import('../src/recovered-cabinitron-review.mjs');
+  const parent={id:'1'.repeat(32),head:base,base:'2'.repeat(40),branch:'codex/parent',status:'open'};
   f.env.CODEX_RUNTIME.inspectRecoveredReview=input=>inspectRecoveredReview({fetch:async request=>
-    Response.json(new URL(request.url).pathname.endsWith('/state')?state:{revision:row})},input);
+    Response.json(new URL(request.url).pathname.endsWith('/state')?state:{revision:request.url.endsWith(parent.id)?parent:row})},input);
   const attach=()=>f.action(task,'attach-review',{attempt_id:latest,review_id:id,review_head:head,review_base:base});
   assert.equal((await attach()).status,409);
   state.mainOrder.push(old);state.repositoryError=true;assert.equal((await attach()).status,409);
   delete state.repositoryError;state.main=old;assert.equal((await attach()).status,409);
   state.main=base;row.files=[];assert.equal((await attach()).status,409);
-  row.files=['src/example.ts'];assert.equal((await attach()).status,200);
+  row.files=['src/example.ts'];row.parentId=parent.id;state.main=parent.base;
+  state.refs={[parent.branch]:old};assert.equal((await attach()).status,409);
+  state.refs[parent.branch]=parent.head;parent.status='stale';assert.equal((await attach()).status,409);
+  parent.status='approved';assert.equal((await attach()).status,200);
   const receipt=(await f.get(task)).task.recovered_review;
   assert.equal(receipt.state,'in_review');assert.equal(receipt.attemptId,latest);
   assert.equal(receipt.checkpointAttemptId,prior);assert.equal(receipt.checkpointBase,old);assert.equal(receipt.base,base);
