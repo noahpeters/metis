@@ -20,16 +20,20 @@ export function cliEnvironment(authDir) {
   return {PATH:process.env.PATH??'/usr/local/bin:/usr/bin:/bin',HOME:authDir,CODEX_HOME:authDir,LANG:'C.UTF-8',TERM:'dumb',...(process.env.PLAYWRIGHT_BROWSERS_PATH?{PLAYWRIGHT_BROWSERS_PATH:process.env.PLAYWRIGHT_BROWSERS_PATH}:{})};
 }
 const emptyEvidence=()=>({threadId:null,turnCompleted:false,commandCount:0,finalMessage:'',failed:false});
-function observeEvidence(evidence,event){
+function observeEvidence(evidence,event,onFailure){
   if (event.type==='thread.started') evidence.threadId=event.thread_id;
   if (event.type==='turn.completed') evidence.turnCompleted=true;
-  if (['turn.failed','error'].includes(event.type)) evidence.failed=true;
+  if (['turn.failed','error'].includes(event.type)){
+    evidence.failed=true;
+    const message=event.error?.message??event.message??event.error;
+    if(typeof message==='string')onFailure?.(message);
+  }
   if (event.type==='item.completed' && event.item?.type==='command_execution' && event.item.status==='completed' && event.item.exit_code===0) evidence.commandCount++;
   if (event.type==='item.completed' && event.item?.type==='agent_message') evidence.finalMessage=event.item.text;
 }
-export function parseEvents(output) {
+export function parseEvents(output,onFailure) {
   const evidence=emptyEvidence();
-  for(const line of output.split('\n').filter(Boolean))observeEvidence(evidence,JSON.parse(line));
+  for(const line of output.split('\n').filter(Boolean))observeEvidence(evidence,JSON.parse(line),onFailure);
   return evidence;
 }
 
@@ -58,7 +62,7 @@ function repositoryEventStream(onEvent,onLimit){
 }
 function cliFailureCategory(text){
   if(/unexpected argument|unrecognized option|unknown option/i.test(text))return 0;
-  if(/401|unauthorized|refresh.token|authentication|not logged in/i.test(text))return 1;
+  if(/\b401\b|\bunauthorized\b|refresh[ _-]token|\bauthentication\b|not logged in/i.test(text))return 1;
   if(/bwrap|bubblewrap|landlock|sandbox|operation not permitted/i.test(text))return 2;
   return 3;
 }
@@ -267,13 +271,13 @@ export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=task.v
     },Math.min(idleTimeoutMs,1000));
     const streamEvidence=emptyEvidence();
     let invalidStream=false,credentialEcho=false,outputCategory=3;
+    const recordFailure=message=>{outputCategory=Math.min(outputCategory,cliFailureCategory(message));};
     const containsCredential=text=>credentialValues.some(value=>text.includes(value));
     const stream=(planning||task.repositoryBinding||task.notes)?repositoryEventStream(line=>{
       if(containsCredential(line))credentialEcho=true;
-      outputCategory=Math.min(outputCategory,cliFailureCategory(line));
       try{
         const event=JSON.parse(line);
-        observeEvidence(streamEvidence,event);
+        observeEvidence(streamEvidence,event,recordFailure);
         progress.observe(event);
       }catch{invalidStream=true;}
     },()=>kill('execution_output_limit')):null;
@@ -320,11 +324,11 @@ export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=task.v
     let evidence;
     try {
       if(invalidStream)throw new Error('invalid Codex event stream');
-      evidence=stream?streamEvidence:parseEvents(output);
+      evidence=stream?streamEvidence:parseEvents(output,recordFailure);
     } catch {return {state:'failed',reason:'invalid_codex_event_stream'};}
     await rm(authDir,{recursive:true,force:true});
     if (exitCode!==0 || evidence.failed || !evidence.turnCompleted || !evidence.threadId || (!planning&&!task.repositoryBinding&&!task.notes&&evidence.commandCount<1) || !evidence.finalMessage) {
-      const category=['unsupported_option','authentication','sandbox','unclassified'][Math.min(outputCategory,cliFailureCategory(diagnostic+'\n'+output))];
+      const category=['unsupported_option','authentication','sandbox','unclassified'][Math.min(outputCategory,cliFailureCategory(diagnostic))];
       return {state:'blocked',reason:`codex_execution_not_verified_exit_${Number.isInteger(exitCode)?exitCode:'unknown'}_${category}`,result:progress.snapshot()};
     }
     if(planning){
