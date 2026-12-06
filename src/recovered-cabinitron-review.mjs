@@ -7,8 +7,9 @@ const origin='https://cabinitron.com';
 const fail=(message,status)=>Response.json({error:{message}},{status});
 const boundedPaths=paths=>Array.isArray(paths)&&paths.length>0&&paths.length<=5000&&paths.every(p=>typeof p==='string'&&p.length>0&&p.length<=4096);
 
-async function pathDigest(paths){
-  const bytes=new TextEncoder().encode(JSON.stringify([...paths].sort()));
+const pathDigest=paths=>textDigest(JSON.stringify([...paths].sort()));
+async function textDigest(text){
+  const bytes=new TextEncoder().encode(text);
   const digest=await crypto.subtle.digest('SHA-256',bytes);
   return Array.from(new Uint8Array(digest),byte=>byte.toString(16).padStart(2,'0')).join('');
 }
@@ -25,7 +26,7 @@ function verifiedMainBase(state,base,checkpointBase){
 }
 
 // This RPC can only read a native diff and Cabinitron's own production observation.
-export async function inspectRecoveredReview(service,{id,head,base,taskId,pathsHash,checkpointBase}){
+export async function inspectRecoveredReview(service,{id,head,base,taskId,pathsHash,checkpointBase,briefSha256}){
   if(!reviewId.test(id)||!revision.test(head)||!revision.test(base)||!/^[a-f0-9]{64}$/.test(pathsHash))throw Error('Invalid review identity');
   async function read(path){
     const response=await service.fetch(new Request('https://review.internal/reviews/'+path,{headers:{'X-Review-Actor':'service:metis'},signal:AbortSignal.timeout(12000)}));
@@ -38,6 +39,9 @@ export async function inspectRecoveredReview(service,{id,head,base,taskId,pathsH
     await pathDigest(files)!==pathsHash||
     !row.description?.includes('https://metis.from-trees.com/tasks/'+taskId))return {state:'mismatch'};
 
+  if(briefSha256!==undefined&&(!/^[a-f0-9]{64}$/.test(briefSha256)||
+    !row.description.split(/\r?\n/).includes('Métis brief SHA-256: '+briefSha256)))return {state:'mismatch'};
+
   // At attachment time require a verified path from the reviewed base to current main and membership of the
   // checkpoint in its observed history. mainOrder also contains known second
   // parents of main commits, which are ancestors of that same main.
@@ -46,13 +50,18 @@ export async function inspectRecoveredReview(service,{id,head,base,taskId,pathsH
     const state=await read('state'),age=Date.now()-Date.parse(state?.checkedAt);
     if(!revision.test(state?.main)||state.repositoryError||!(age>=0&&age<120000)||
       !Array.isArray(state.mainOrder)||!state.mainOrder.includes(checkpointBase))return {state:'mismatch'};
-    if(!verifiedMainBase(state,base,checkpointBase)){
-      if(!reviewId.test(row.parentId))return {state:'mismatch'};
-      const {revision:parent}=await read(row.parentId);
-      if(parent?.id!==row.parentId||parent.head!==base||!verifiedMainBase(state,parent.base,checkpointBase))return {state:'mismatch'};
-      const current=['open','approved'].includes(parent.status)&&state.refs?.[parent.branch]===base;
-      const landed=parent.status==='landed'&&parent.approvedBy&&state.observedHeads?.includes(base)&&state.included?.[state.main]?.includes(base);
+    let child=row;
+    const visited=new Set([row.id]);
+    while(child.base!==checkpointBase&&!verifiedMainBase(state,child.base,checkpointBase)){
+      if(!reviewId.test(child.parentId)||visited.has(child.parentId)||visited.size>=16)return {state:'mismatch'};
+      const {revision:parent}=await read(child.parentId);
+      if(parent?.id!==child.parentId||parent.head!==child.base||!revision.test(parent.base))return {state:'mismatch'};
+      // Every edge must refer to the exact active ref or its landed revision.
+      const current=['open','approved','landing'].includes(parent.status)&&state.refs?.[parent.branch]===parent.head;
+      const landed=parent.status==='landed'&&parent.approvedBy&&state.observedHeads?.includes(parent.head)&&state.included?.[state.main]?.includes(parent.head);
       if(!current&&!landed)return {state:'mismatch'};
+      visited.add(parent.id);
+      child=parent;
     }
   }
 
@@ -109,10 +118,22 @@ const retiredEligible=`(${eligible}) AND t.planning_run_id IS NULL AND s.error='
   AND json_extract(s.result_json,'$.runnerRetired')=1
   AND s.id=(SELECT (${checkpointSelectionSQL({inclusive:true})}) FROM native_task_attempts current WHERE current.id=s.id)`;
 const rebasedEligible=`((${conflictEligible}) OR (${retiredEligible}))`;
-async function checkpoint(db,taskId,attemptId,rebased){
-  const candidate=rebased?`(CASE WHEN s.error='${ambiguousError}' THEN s.id ELSE
+// A held task can be restored atomically with an exact review of its *current*
+// instructions. The latest stopped attempt must own the checkpoint and both
+// credential handoffs must have completed.
+const heldEligible=`t.archived_at IS NOT NULL AND t.phase='ready' AND t.recovered_review_json IS NULL
+  AND t.planning_run_id IS NULL AND t.manual_unblocked_attempt_id=s.id
+  AND json_extract(t.data_json,'$.repositoryBinding')='cabinitron'
+  AND s.state='failed' AND s.error='Cloud runtime: execution_timeout'
+  AND json_extract(s.result_json,'$.containerStopped')=1 AND json_extract(s.result_json,'$.credentialCheckin')='confirmed'
+  AND json_extract(s.result_json,'$.artifactsCredentialRevocation')='confirmed'
+  AND NOT EXISTS(SELECT 1 FROM native_task_attempts a WHERE a.id=s.id AND (a.retry_at IS NOT NULL OR a.rework_reason IS NOT NULL))
+  AND NOT EXISTS(SELECT 1 FROM native_rework_requests q WHERE q.task_id=t.id AND q.state='queued')
+  AND NOT EXISTS(SELECT 1 FROM runtime_active_slices x WHERE x.attempt_id=s.id)
+  AND NOT EXISTS(SELECT 1 FROM repository_publication_jobs j WHERE j.attempt_id=s.id AND j.state IN ('queued','running'))`;
+async function checkpoint(db,taskId,attemptId,rebased,held,allowed){
+  const candidate=rebased&&!held?`(CASE WHEN s.error='${ambiguousError}' THEN s.id ELSE
     (SELECT (${checkpointSelectionSQL()}) FROM native_task_attempts current WHERE current.id=s.id) END)`:'s.id';
-  const allowed=rebased?rebasedEligible:eligible;
   const row=await db.prepare(`SELECT json_extract(r.value,'$.snapshot.revision') AS base,
     json_extract(r.value,'$.snapshot.source.repository') AS repository,json_extract(r.value,'$.snapshot.source.adapter') AS adapter,
     json_extract(r.value,'$.snapshot.source.ref') AS ref,
@@ -130,6 +151,9 @@ export async function attachRecoveredReview(env,task,input,actor){
   const {review_id:id,review_head:head,attempt_id:attemptId}=input;
   if(typeof id!=='string'||!reviewId.test(id)||typeof head!=='string'||!revision.test(head)||typeof attemptId!=='string')return fail('Enter the native review ID and its full revision.',400);
   const rebased=input.review_base!==undefined;
+  const held=input.restore_with_review===true;
+  if(held&&!rebased)return fail('Restoring a held task requires its reviewed base.',400);
+  const allowed=held?heldEligible:rebased?rebasedEligible:eligible;
   if(rebased&&!revision.test(input.review_base))return fail('Enter the full reviewed base revision.',400);
   const extra=input.confirmed_extra_paths===undefined?[]:input.confirmed_extra_paths;
   if(!Array.isArray(extra)||extra.length>0&&!boundedPaths(extra))return fail('Enter a list of additional file paths.',400);
@@ -142,22 +166,22 @@ export async function attachRecoveredReview(env,task,input,actor){
       ? Response.json({id:task.id}):fail('This revision is already attached with a different confirmed file list.',409);
   }
   if(existing?.state==='deployed'||task.version!==input.version)return fail('Refresh this task before attaching a review.',409);
-  const source=await checkpoint(env.DB,task.id,attemptId,rebased);
+  const source=await checkpoint(env.DB,task.id,attemptId,rebased,held,allowed);
   if(!source)return fail('Recovery requires the latest stopped Cabinitron attempt and its saved change manifest.',409);
   const paths=[...source.paths,...confirmedExtraPaths];
   if(!boundedPaths(paths)||new Set(paths).size!==paths.length)return fail('Additional paths must be distinct from the saved checkpoint paths.',400);
   const expected={base:rebased?input.review_base:source.base,pathsHash:await pathDigest(paths)};
-  const provenance=rebased?{checkpointBase:source.base,checkpointAttemptId:source.sourceAttempt}:{};
+  const provenance=rebased?{checkpointBase:source.base,checkpointAttemptId:source.sourceAttempt,...(held&&{briefSha256:await textDigest(task.instructions),restoredFromArchive:true})}:{};
   let observation;
   try{observation=await env.CODEX_RUNTIME.inspectRecoveredReview({taskId:task.id,id,head,...expected,...provenance});}
   catch{return fail('Cabinitron could not verify this review. Try again when the review service is available.',503);}
   if(!['in_review','awaiting_deployment','deployed'].includes(observation.state))return fail('The native review must match the task link, base, changed paths and submitted revision, with no failed or closed review.',409);
   const receipt={id,head,...expected,...provenance,...(confirmedExtraPaths.length&&{confirmedExtraPaths}),attemptId,actor,url:origin+'/reviews?diff='+id,...observation};
   const result=await env.DB.batch([
-    env.DB.prepare(`UPDATE OR IGNORE native_tasks SET recovered_review_json=?,review_checked_at=unixepoch(),
+    env.DB.prepare(`UPDATE OR IGNORE native_tasks SET archived_at=NULL,archived_by=NULL,recovered_review_json=?,review_checked_at=unixepoch(),
       planning_run_id=NULL,planning_retry_at=NULL,scheduling_blocker_json=NULL,scheduling_wait=NULL,version=version+1,updated_at=unixepoch()
       WHERE id IN (SELECT t.id FROM native_tasks t JOIN standalone_tasks s ON s.id=${latest}
-      WHERE t.id=? AND t.version=? AND s.id=? AND ${rebased?rebasedEligible:eligible})`).bind(JSON.stringify(receipt),task.id,input.version,attemptId),
+      WHERE t.id=? AND t.version=? AND s.id=? AND ${allowed})`).bind(JSON.stringify(receipt),task.id,input.version,attemptId),
     env.DB.prepare("INSERT INTO native_task_history(task_id,attempt_id,kind,actor,evidence_json) SELECT ?,?,'recovered_review_attached',?,? WHERE changes()=1")
       .bind(task.id,attemptId,actor,JSON.stringify(receipt))
   ]);

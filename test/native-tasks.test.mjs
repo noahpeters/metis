@@ -2882,3 +2882,46 @@ test('a retired ambiguous GitHub run adopts only its verified publisher review a
   wrong=false;const done=await poll();assert.equal(done.state,'completed');assert.equal(done.recovered_review.deployedRevision,merge);
   assert.equal(f.sql.prepare('SELECT result_json FROM standalone_tasks WHERE id=?').get(run).result_json,original);
 });
+
+test('a held checkpoint restores directly into its verified child review only for the current brief and closed leases',async t=>{
+  const f=fixture(t),task=await f.create('Restore the fastener diff'),attempt=crypto.randomUUID();
+  const source={adapter:'artifacts',repository:'from-trees/cabinitron',ref:'main'};
+  const checkpoint='a'.repeat(40),anchor='b'.repeat(40),middle='c'.repeat(40),base='d'.repeat(40),head='e'.repeat(40);
+  const id='1'.repeat(32),parentId='2'.repeat(32),grandId='3'.repeat(32);
+  const brief='Inspect fasteners in a read-only design.';
+  f.sql.prepare("UPDATE native_tasks SET phase='ready',instructions=?,data_json=? WHERE id=?").run(brief,JSON.stringify({repositoryBinding:'cabinitron'}),task);
+  const result={containerStopped:true,credentialCheckin:'confirmed',artifactsCredentialRevocation:'confirmed'};
+  f.sql.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor,error,result_json) VALUES(?,'Old brief','failed','codex','Cloud runtime: execution_timeout',?)").run(attempt,JSON.stringify(result));
+  f.sql.prepare('INSERT INTO native_task_attempts(id,task_id,requested_by) VALUES(?,?,?)').run(attempt,task,'tester');
+  f.sql.prepare('UPDATE native_tasks SET manual_unblocked_attempt_id=? WHERE id=?').run(attempt,task);
+  f.sql.prepare('INSERT INTO repository_records(key,value) VALUES(?,?)').run('execution:'+attempt,JSON.stringify({
+    snapshot:{revision:checkpoint,source},changeSet:{baseRevision:checkpoint,source,changes:[{path:'UI.tsx'}]}}));
+  assert.equal((await f.action(task,'archive',{request_id:crypto.randomUUID()})).status,200);
+  const row={id,head,base,parentId,status:'open',files:['UI.tsx'],description:'https://metis.from-trees.com/tasks/'+task};
+  const parent={id:parentId,head:base,base:middle,parentId:grandId,status:'approved',branch:'parent'};
+  const grand={id:grandId,head:middle,base:anchor,status:'landed',approvedBy:'staff',branch:'grand'};
+  const state={main:'f'.repeat(40),mainOrder:['f'.repeat(40),middle,anchor,checkpoint],checkedAt:new Date().toISOString(),
+    observedHeads:[middle],included:{['f'.repeat(40)]:[middle]},refs:{parent:base}};
+  const {inspectRecoveredReview}=await import('../src/recovered-cabinitron-review.mjs');
+  f.env.CODEX_RUNTIME.inspectRecoveredReview=input=>inspectRecoveredReview({fetch:async request=>{
+    const resource=new URL(request.url).pathname.split('/').pop();
+    return Response.json(resource==='state'?state:{revision:resource===id?row:resource===parentId?parent:grand});
+  }},input);
+  const body={attempt_id:attempt,review_id:id,review_head:head,review_base:base};
+  const attach=()=>f.action(task,'attach-review',{...body,restore_with_review:true});
+  assert.equal((await f.action(task,'attach-review',body)).status,409);
+  assert.equal((await attach()).status,409);
+  row.description+='\nMétis brief SHA-256: '+Buffer.from(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(brief))).toString('hex');
+  grand.head=checkpoint;assert.equal((await attach()).status,409);grand.head=middle;
+  f.sql.prepare('UPDATE standalone_tasks SET result_json=? WHERE id=?').run(JSON.stringify({...result,credentialCheckin:'unconfirmed'}),attempt);
+  assert.equal((await attach()).status,409);
+  assert.ok((await f.get(task)).task.archived_at);
+  f.sql.prepare('UPDATE standalone_tasks SET result_json=? WHERE id=?').run(JSON.stringify(result),attempt);
+  assert.equal((await attach()).status,200);
+  const detail=await f.get(task);
+  assert.equal(detail.task.archived_at,null);
+  assert.equal(detail.task.recovered_review.head,head);
+  assert.equal(detail.task.recovered_review.restoredFromArchive,true);
+  assert.equal(detail.task.state,'in_review');
+  assert.equal(detail.attempts.length,1);
+});
