@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { allowedApiRequest, proxyApi } from "../src/ui/api.mjs";
-import { authenticate, emailAllowed } from "../src/ui/auth.mjs";
+import { authenticate } from "../src/ui/custos-login.mjs";
+import { emailAllowed } from "../src/ui/auth.mjs";
 import uiWorker from "../src/ui/worker.mjs";
 
 test("authorization matches only the exact organization domain", () => {
@@ -10,10 +11,9 @@ test("authorization matches only the exact organization domain", () => {
   assert.equal(emailAllowed("@from-trees.com"), false);
 });
 
-test("deployed auth requires the identity header injected by Cloudflare Access", async () => {
-  await assert.rejects(authenticate(new Request("https://ui/"), { ENVIRONMENT: "production" }));
-  await assert.rejects(authenticate(new Request("https://ui/", { headers: { "Cf-Access-Authenticated-User-Email": "user@example.com" } }), { ENVIRONMENT: "production" }));
-  assert.equal((await authenticate(new Request("https://ui/", { headers: { "Cf-Access-Authenticated-User-Email": "User@FROM-TREES.COM" } }), { ENVIRONMENT: "production" })).email, "user@from-trees.com");
+test("deployed auth ignores Access headers, including an organization address", async () => {
+  const request = new Request("https://metis.from-trees.com/", { headers: { "Cf-Access-Authenticated-User-Email": "user@from-trees.com" } });
+  assert.equal(await authenticate(request, { ENVIRONMENT: "production" }), null);
 });
 
 test("local auth is explicit and cannot be enabled in a deployed environment", async () => {

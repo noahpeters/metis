@@ -10,6 +10,7 @@ const navigation = [{
     { id: 'operations', label: 'Operations', href: '/' },
     { id: 'tasks', label: 'Tasks', href: '/tasks' },
     { id: 'repositories', label: 'Repositories', href: '/repositories' },
+    ...(location.hostname === 'metis.from-trees.com' ? [{ id: 'logout', label: 'Account', href: '/auth/logout' }] : []),
   ],
 }];
 
