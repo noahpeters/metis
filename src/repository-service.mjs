@@ -230,6 +230,16 @@ export async function providerObservationAuthorization(env,config,fetchImpl=fetc
   const permissions={pull_requests:'read',contents:'read'};
   if(config.requiredDeploymentWorkflows?.length)permissions.actions='read';
   if(config.requiredChecks?.length)Object.assign(permissions,{checks:'read',statuses:'read'});
+  if(config.discoverInstallation&&githubAppFor(env,config)){
+    const {installation}=await repositoryInstallation(env,config.source.repository,fetchImpl);
+    if(!installation)throw Error('github_review_installation_unavailable');
+    const granted=discoveryPermissions(installation);
+    if(!granted.pull_requests||!granted.contents)throw Error('github_review_read_access_missing');
+    // An unavailable optional permission must not prevent reading the PR.
+    // The provider still verifies checks and deployment before recording either.
+    const scoped=Object.fromEntries(Object.entries(permissions).filter(([key])=>granted[key]));
+    return githubAuthorization(env,{...config,installationId:installation.id},scoped,undefined,fetchImpl);
+  }
   return githubAuthorization(env,config,permissions,config.token??config.readToken,fetchImpl);
 }
 

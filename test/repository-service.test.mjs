@@ -84,6 +84,23 @@ test('GitHub App tokens are minted for one repository with separate read and pub
    {repositories:['project'],permissions:{pull_requests:'read',contents:'read',actions:'read',checks:'read',statuses:'read'}}]);
 });
 
+test('GitHub review tokens use only read permissions granted to the repository installation',async t=>{
+ const {env,config}=fixture(t);
+ const {privateKey}=generateKeyPairSync('rsa',{modulusLength:2048});
+ Object.assign(env,{GITHUB_APP_ID:'123',GITHUB_APP_PRIVATE_KEY:privateKey.export({type:'pkcs8',format:'pem'})});
+ const installation={id:456,account:{login:'example'},permissions:{contents:'write',pull_requests:'write',checks:'read'}};
+ const fetchImpl=async(url,options)=>{
+   if(url.endsWith('/installation'))return Response.json(installation);
+   assert.equal(url,'https://api.github.com/app/installations/456/access_tokens');
+   assert.deepEqual(JSON.parse(options.body),{repositories:['project'],permissions:{pull_requests:'read',contents:'read',checks:'read'}});
+   return Response.json({token:'scoped-observer'});
+ };
+ const settings={...config,discoverInstallation:true,requiredChecks:['verify'],requiredDeploymentWorkflows:['CI']};
+ assert.equal((await providerObservationAuthorization(env,settings,fetchImpl)).token,'scoped-observer');
+ delete installation.permissions.pull_requests;
+ await assert.rejects(providerObservationAuthorization(env,settings,fetchImpl),/github_review_read_access_missing/);
+});
+
 test('broker store rejects redirect responses without forwarding its bridge secret',async t=>{
  const f=fixture(t);let calls=0;f.env.REPOSITORY_STORE={fetch:async(url,options)=>{calls++;assert.equal(url,f.config.store.origin);assert.equal(options.redirect,'manual');return new Response(null,{status:307,headers:{location:'https://evil.example'}});}};const response=await f.request('store',{method:'POST',body:JSON.stringify({action:'put',data:'YQ=='})},{fetchImpl:async()=>assert.fail('Store bridge must not use public fetch')});assert.equal(response.status,403);assert.equal(calls,1);
 });
