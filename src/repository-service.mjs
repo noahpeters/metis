@@ -329,11 +329,43 @@ export async function observeRecordedGithubReview(env,binding,{taskId,publicatio
   requireAuthority(repositoryAuthority,config);
   requireValue(publication?.taskId===taskId&&publication.changeId===taskId&&config.source.adapter==='github'&&
     publication.adapter==='github'&&publication.repository===config.source.repository&&publication.targetRef===config.source.ref);
+  return readGithubReview(env,config,publication,fetchImpl);
+}
+
+// This path has no publisher or implementation receipt. The operator pins a
+// real pull request and both task markers must match on every observation.
+export async function inspectPlanningGithubReview(env,binding,proof,fetchImpl=fetch){
+  const config=repositoryBinding(env,binding);
+  requireValue(config.managed&&config.source.adapter==='github'&&!config.readOnlyDiagnostic&&
+    uuid.test(proof.taskId)&&/^[a-f0-9]{64}$/.test(proof.briefSha256)&&/^[a-f0-9]{40}$/.test(proof.head)&&
+    /^[1-9]\d{0,9}$/.test(proof.number));
+  if(proof.repository!==config.source.repository||proof.targetRef!==config.source.ref||
+    proof.url!=='https://github.com/'+config.source.repository+'/pull/'+proof.number||
+    !['requiredChecks','requiredDeploymentWorkflows'].every(key=>Array.isArray(proof[key])&&
+      JSON.stringify([...proof[key]].sort())===JSON.stringify([...(config[key]??[])].sort())))return {state:'mismatch'};
+  const review={id:proof.number,revision:proof.head,url:proof.url};
+  try{
+    const seen=await readGithubReview(env,config,{targetRef:proof.targetRef,review},fetchImpl,proof);
+    if(seen.review.state==='closed')return {state:'closed'};
+    if(seen.checks.state==='failed')return {state:'checks_failed'};
+    if(seen.deployment.state==='failed')return {state:'deployment_failed'};
+    if(seen.integration.state!=='integrated')return {state:'in_review',checks:seen.checks.state};
+    const merge=seen.integration.revision;
+    if(/^[0-9a-f]{40}$/.test(merge)&&seen.deployment.state==='succeeded'&&seen.deployment.revision===merge&&
+      (!config.requiredChecks?.length||seen.checks.state==='passed'))return {state:'deployed',deployedRevision:merge};
+    return {state:'awaiting_deployment',checks:seen.checks.state};
+  }catch(error){
+    if(error.code==='provider_review_mismatch')return {state:'mismatch'};
+    throw error;
+  }
+}
+
+async function readGithubReview(env,config,publication,fetchImpl,taskProof){
   const auth=await providerObservationAuthorization(env,config,fetchImpl);
   try{
     const api=new JsonApi({origin:'https://api.github.com',headers:async()=>githubHeaders('Bearer '+auth.token),fetchImpl});
     return await observeGithubReview(api,publication,{repository:config.source.repository,requiredChecks:config.requiredChecks,
-      requiredDeploymentWorkflows:config.requiredDeploymentWorkflows,verifyTarget:true});
+      requiredDeploymentWorkflows:config.requiredDeploymentWorkflows,verifyTarget:true,taskProof});
   }finally{
     if(githubAppFor(env,config))await fetchImpl('https://api.github.com/installation/token',{method:'DELETE',redirect:'manual',
       headers:githubHeaders('Bearer '+auth.token),signal:AbortSignal.timeout(5000)}).catch(()=>{});

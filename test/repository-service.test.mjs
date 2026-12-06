@@ -461,3 +461,33 @@ test('rework dispatch probe reads the pinned review and rejects terminal reviews
   assert.ok(calls.every(call=>call.method==='GET'&&call.url==='https://api.github.com/repos/example/project/pulls/158'));
   assert.deepEqual(await repositoryReworkStatus(f.env,'example',input,async()=>{throw Error('offline');}),{ok:false});
 });
+
+test('planning recovery requires the enrolled PR, exact head, task and current brief on the same read',async t=>{
+  const {inspectPlanningGithubReview}=await import('../src/repository-service.mjs');
+  const f=fixture(t),head='a'.repeat(40),merge='b'.repeat(40),number='43',taskId=crypto.randomUUID();
+  const settings={binding:'example',repository:'example/project',credentialBinding:'protected:example',ref:'main',
+    requiredChecks:['verify'],requiredDeploymentWorkflows:['CI']};
+  const env={...f.env,repositoryRegistration:settings},url='https://github.com/example/project/pull/43';
+  const proof={...settings,taskId,briefSha256:'c'.repeat(64),number,head,url,targetRef:'main'};
+  const body='Métis task: https://metis.from-trees.com/tasks/'+taskId+'\nMétis brief SHA-256: '+proof.briefSha256;
+  const row={body,draft:false,number:43,state:'open',merged:false,html_url:url,base:{ref:'main',repo:{full_name:settings.repository}},
+    head:{sha:head,repo:{full_name:settings.repository}}};
+  let overrides={},deploymentHead=merge;
+  const read=async(url,init)=>{
+    assert.equal(init.method??'GET','GET');
+    if(url.endsWith('/pulls/43'))return Response.json({...row,...overrides});
+    if(url.endsWith('/status'))return Response.json({sha:head,statuses:[],state:'pending'});
+    if(url.includes('/check-runs?'))return Response.json({total_count:1,check_runs:[{name:'verify',head_sha:head,status:'completed',conclusion:'success'}]});
+    assert.ok(url.includes('/actions/runs?head_sha='+merge));
+    return Response.json({total_count:1,workflow_runs:[{id:2,name:'CI',head_sha:deploymentHead,event:'push',status:'completed',conclusion:'success'}]});
+  };
+  const inspect=()=>inspectPlanningGithubReview(env,'example',proof,read);
+  assert.deepEqual(await inspect(),{state:'in_review',checks:'passed'});
+  for(overrides of [{draft:true},{body:''},{body:body.replace(taskId,taskId+'1')},{body:body.replace(proof.briefSha256,'d'.repeat(64))},
+    {head:{...row.head,sha:merge}},{base:{...row.base,ref:'staging'}},{head:{...row.head,repo:{full_name:'fork/project'}}}]){
+    assert.deepEqual(await inspect(),{state:'mismatch'});
+  }
+  overrides={merged:true,state:'closed',merge_commit_sha:merge};
+  assert.deepEqual(await inspect(),{state:'deployed',deployedRevision:merge});
+  deploymentHead=head;assert.equal((await inspect()).state,'awaiting_deployment');
+});
