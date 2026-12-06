@@ -8,12 +8,6 @@ export function mappedAccount(env, subject) {
   if (typeof subject !== 'string' || !subject) return null;
   const accounts = JSON.parse(env.CUSTOS_IDENTITIES ?? '{}');
   const account = Object.hasOwn(accounts, subject) && accounts[subject];
-  if (!account || typeof account.custosEmail !== 'string' || !account.custosEmail ||
-      typeof account.email !== 'string' || !emailAllowed(account.email)) return null;
-  return { subject, email: account.email.trim().toLowerCase(), custosEmail: account.custosEmail };
-}
-
-export function identity(env, subject, verifiedEmail) {
-  const account = mappedAccount(env, subject);
-  return account && account.custosEmail === verifiedEmail ? account : null;
+  if (!account || typeof account.email !== 'string' || !emailAllowed(account.email)) return null;
+  return { subject, email: account.email.trim().toLowerCase() };
 }

@@ -8,7 +8,7 @@ The Métis UI Worker uses three protected runtime bindings. Stage them on **meti
 
 | Binding | Value |
 | --- | --- |
-| `CUSTOS_IDENTITIES` | JSON keyed by verified Custos subject. Each value has `custosEmail` (the verified Custos address) and `email` (the existing Métis account). |
+| `CUSTOS_IDENTITIES` | JSON keyed by verified Custos subject. Each value has `email` (the existing Métis account). The mapping survives a verified primary-email change at Custos. |
 | `CUSTOS_CLIENT_SECRET` | Independent random 32-byte base64url secret for the confidential `metis-web` client. |
 | `CUSTOS_INTROSPECTION_SECRET` | A second independent secret for the `metis-mcp` resource inspector. |
 
