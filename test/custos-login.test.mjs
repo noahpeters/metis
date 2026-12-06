@@ -54,9 +54,9 @@ test('Custos signs in a mapped Métis account in workerd, caps the session and s
     return fetchUi('/auth/callback?' + query, {headers:{cookie:begin.headers.get('set-cookie').split(';')[0]}});
   }
   for (const overrides of [{sub:'other'}, {nonce:'other'}, {iss:'other'}, {aud:'other'},
-    {email_verified:false},{email:'other@example.test'},{auth_time:1}]) assert.equal((await flow(overrides)).status,403);
+    {email_verified:false},{email:''},{auth_time:1}]) assert.equal((await flow(overrides)).status,403);
   assert.equal((await flow({},true)).status,403);
-  const success = await flow();
+  const success = await flow({email:'new-primary@example.test'});
   assert.equal(success.status,303);
   assert.equal(success.headers.get('location'),'/tasks?view=board');
   const session = success.headers.getSetCookie().find(v=>v.startsWith('__Host-metis-session='));

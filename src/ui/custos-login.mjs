@@ -1,4 +1,4 @@
-import { identity, emailAllowed } from "./auth.mjs";
+import { mappedAccount, emailAllowed } from "./auth.mjs";
 import { base64url, createRemoteJWKSet, EncryptJWT, jwtDecrypt, jwtVerify } from "jose";
 export const issuer = "https://signin.from-trees.com";
 export const signedOutPath = "/signed-out";
@@ -68,7 +68,7 @@ async function open(request, env, name) {
 export async function identify(request, env) {
   try {
     const session = await open(request, env, sessionCookie);
-    return session && identity(env, session.sub, session.email);
+    return session && mappedAccount(env, session.sub);
   } catch {
     return null;
   }
@@ -139,13 +139,12 @@ export async function finishLogin(request, env) {
       maxTokenAge: 300
     });
     if (payload.aud !== webClient || payload.nonce !== flow.nonce || payload.email_verified !== true ||
-        !identity(env, payload.sub, payload.email) || !Number.isSafeInteger(payload.auth_time) || payload.auth_time > now()) throw Error();
+        typeof payload.email !== "string" || !payload.email || !mappedAccount(env, payload.sub) || !Number.isSafeInteger(payload.auth_time) || payload.auth_time > now()) throw Error();
     const remaining = payload.auth_time + week - now();
     if (remaining <= 0) throw Error();
     result = response(303, flow.returnTo);
     result.headers.append("Set-Cookie", await seal(env, sessionCookie, {
-      sub: payload.sub,
-      email: payload.email
+      sub: payload.sub
     }, remaining));
     result.headers.append("Set-Cookie", setCookie(signedOutCookie, "", 0));
   } catch {
