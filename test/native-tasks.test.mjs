@@ -2373,6 +2373,22 @@ test('attaching a reconciled conflict proves the selected checkpoint belongs to 
   assert.equal(receipt.checkpointAttemptId,prior);assert.equal(receipt.checkpointBase,old);assert.equal(receipt.base,base);
 });
 
+test('a retired ambiguous attempt attaches a rebased review only with its own verified late checkpoint',async t=>{
+  const f=fixture(t),task=await f.create('Restore the estimate activity revision'),attempt=crypto.randomUUID();
+  const source={adapter:'artifacts',repository:'from-trees/cabinitron',ref:'main'},old='a'.repeat(40),base='b'.repeat(40);
+  f.sql.prepare("UPDATE native_tasks SET phase='ready',data_json=? WHERE id=?").run(JSON.stringify({repositoryBinding:'cabinitron'}),task);
+  f.sql.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor,error,result_json) VALUES(?,'Work','blocked','codex','Cloud runtime: execution_acceptance_ambiguous',?)").run(attempt,JSON.stringify({runnerRetired:true,containerStopVerifiedBy:'runtime_reconciliation'}));
+  f.sql.prepare('INSERT INTO native_task_attempts(id,task_id,requested_by) VALUES(?,?,?)').run(attempt,task,'operator');
+  const add=f.sql.prepare('INSERT INTO repository_records(key,value) VALUES(?,?)');
+  add.run('execution:'+attempt,JSON.stringify({state:'checkpointed',slice:2,snapshot:{revision:old,source},changeSet:{baseRevision:old,source,changes:[{path:'server/estimate.ts'}]}}));
+  f.env.CODEX_RUNTIME.inspectRecoveredReview=async input=>{assert.equal(input.checkpointBase,old);assert.equal(input.checkpointAttemptId,attempt);return {state:'in_review'};};
+  const attach=()=>f.action(task,'attach-review',{attempt_id:attempt,review_id:'d'.repeat(32),review_head:'c'.repeat(40),review_base:base});
+  assert.equal((await attach()).status,409);
+  add.run('checkpoint:'+attempt+':2',JSON.stringify({status:'saved',executionSlice:2}));
+  assert.equal((await attach()).status,200);
+  assert.equal((await f.get(task)).task.recovered_review.checkpointAttemptId,attempt);
+});
+
 for(const extra of [[],['help/article.md','src/shared.ts']])test('a recovered Cabinitron review with '+extra.length+' confirmed extra paths preserves the failed runner and releases dependencies only on exact deployment',async t=>{
   const f=fixture(t),taskId=await f.create('Recover the plugin catalog'),dependent=await f.create('Follow-up');
   await f.action(dependent,'dependencies',{dependencies:[taskId]});

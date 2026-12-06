@@ -230,7 +230,7 @@ function TaskOverview({ detail, busy, archiveAction, onEdit, onRevise, onForceRu
           <p>Use the native review that links to this task and contains its saved changes. Métis checks the revision and tracks deployment.</p>
           <TextInput label="Native review ID" value={reviewId} onChange={e=>{setReviewId(e.target.value.trim());setExtraPaths('');}} maxLength={32}/>
           <TextInput label="Reviewed commit" value={head} onChange={e=>{setHead(e.target.value.trim());setExtraPaths('');}} maxLength={40}/>
-          {['Cloud runtime: repository_checkpoint_conflict','Cloud runtime: repository_checkpoint_merge_conflict'].includes(latest.error) &&
+          {['Cloud runtime: repository_checkpoint_conflict','Cloud runtime: repository_checkpoint_merge_conflict','Cloud runtime: execution_acceptance_ambiguous'].includes(latest.error) &&
             <TextInput label="Reviewed base revision for a reconciled checkpoint" value={reviewBase} onChange={e=>setReviewBase(e.target.value.trim())} maxLength={40}/>}
           <TextArea label="Additional reviewed files, if any (one repository-relative path per line)"
             value={extraPaths} onChange={e=>setExtraPaths(e.target.value)} />
