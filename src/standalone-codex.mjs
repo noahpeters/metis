@@ -72,6 +72,17 @@ export async function executeStandaloneCodex(env,id,attempts=1,repositoryTask=nu
     if(native&&repositoryTask?.executionSlice!=null) {
       const current=await env.DB.prepare('SELECT rpc_execution_slice FROM native_task_attempts WHERE id=?').bind(id).first();
       if(current?.rpc_execution_slice>repositoryTask.executionSlice)return true;
+      // An accepted call can outlive its RPC connection. A heartbeat written
+      // after the current slice began is reason to poll that same receipt.
+      // It cannot attest completion, credential return or a safe new attempt.
+      if(receipt?.reason==='execution_acceptance_ambiguous'){
+        const active=await env.DB.prepare(`SELECT 1 FROM repository_records r JOIN repository_records p ON p.key=?
+          JOIN runtime_active_slices a ON a.attempt_id=? AND a.slice=?
+          WHERE r.key=? AND json_extract(r.value,'$.state')='running' AND json_extract(r.value,'$.slice')=?
+          AND p.updated_at>r.updated_at AND p.updated_at BETWEEN unixepoch()-90 AND unixepoch()`)
+          .bind('progress:'+id,id,repositoryTask.executionSlice,'execution:'+id,repositoryTask.executionSlice).first();
+        if(active){await planNativeRpcRecovery(env,native,repositoryTask.executionSlice);return;}
+      }
     }
     if(native&&receipt?.credentialWait){
       const {startedAtMs,endedAtMs}=receipt.credentialWait;
