@@ -1,3 +1,4 @@
+import {planGate} from './native-planning.mjs';
 import {latestAttemptSQL,dependenciesCompleteSQL,pendingReworkSQL} from './native-task-board.mjs';
 import {codexCapacity,codexCapacityAvailableSQL} from './codex-capacity.mjs';
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -68,7 +69,7 @@ export async function dispatchRework(env,task) {
         AND COALESCE(json_extract(s.result_json,'$.repository.publication.observation.review.state'),'open') NOT IN ('closed','integrated')
         AND (json_extract(s.result_json,'$.containerStopped')=1 OR json_extract(s.result_json,'$.runnerRetired')=1)
         AND NOT EXISTS (SELECT 1 FROM repository_publication_jobs WHERE attempt_id=s.id AND state IN ('queued','running'))
-        AND ${dependenciesCompleteSQL} AND ${codexCapacityAvailableSQL}`)
+        AND ${planGate(env)} AND ${dependenciesCompleteSQL} AND ${codexCapacityAvailableSQL}`)
       .bind(q.id,task.version,task.order_version,codexCapacity(env)),
     env.DB.prepare(`INSERT INTO native_task_attempts(id,task_id,requested_by,rework_reason,rework_target_json,repository_authority_json)
       SELECT id,task_id,requested_by,reason,target_json,repository_authority_json FROM native_rework_requests WHERE id=? AND changes()=1`).bind(q.id),

@@ -15,7 +15,7 @@ const choice = (...values) => ({ type: 'string', enum: values });
 const strings = { type: 'array', maxItems: 20, items: text(128) };
 // Empty queue filters mean all tasks, matching the native API and browser.
 const queueSearch = { type: 'string', maxLength: 200 };
-const queueStatus = choice('', 'draft', 'ready', 'queued', 'running', 'retry_wait','queued_rework', 'completed', 'blocked', 'failed', 'cancelled');
+const queueStatus = choice('', 'draft', 'ready', 'queued', 'running','planning','plan_ready','implementing', 'retry_wait','queued_rework','in_review', 'completed', 'blocked', 'failed', 'cancelled');
 const binding = { type: 'string', pattern: bindingPattern.source };
 const task = { task_id: uuid };
 const edit = { ...task, version: integer(1) };
@@ -46,8 +46,8 @@ const taskRead = (ctx, id) => nativeTasksForIdentity(ctx.email, 'GET', id ? task
 
 function summarizeTask(row) {
   return {
-    id: row.id, number: row.number, title: row.title, phase: row.phase, state: row.state, version: row.version, archived: row.archived, archived_at: row.archived_at, archived_by: row.archived_by, priority_rank: row.priority_rank, previous_id: row.previous_id, next_id: row.next_id,
-    waitingReason: row.waiting_reason, blocker: row.blocker, retryAt: row.scheduling_retry_at,
+    id: row.id, number: row.number, title: row.title, phase: row.phase, state: row.state, version: row.version, archived: row.archived, archived_at: row.archived_at, archived_by: row.archived_by, priority_rank: row.priority_rank, recovered_review: row.recovered_review??null, previous_id: row.previous_id, next_id: row.next_id,
+    tags:row.tags,waitingReason: row.waiting_reason, blocker: row.blocker, retryAt: row.scheduling_retry_at,
     repositoryBinding: row.data.repositoryBinding ?? null, url: taskUrl(row.id),
   };
 }
@@ -102,7 +102,7 @@ define('move_task', 'Insert a task immediately before or after its adjacent matc
 define('get_task', 'Read a task’s instructions, data, dependencies and attempt summaries. Use a UUID or decimal task number. Fetch this before changing an existing task.', {task_id:{type:'string',pattern:'^(?:[1-9][0-9]*|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$'}}, ['task_id'],
   async (ctx, { task_id }) => mapResponse(await taskRead(ctx, task_id), ({ task, dependencies, attempts, history, rework_requests }) => ({
     rework_requests, history, notes: {tool: 'list_task_notes', task_id: task.id},
-    task: { ...summarizeTask(task), instructions: task.instructions, data: task.data }, dependencies,
+    task: { ...summarizeTask(task), instructions: task.instructions, data: task.data, executionPlan:task.execution_plan }, dependencies,
     attempts: attempts.slice(0, 30).map(summarizeAttempt), attemptCount: attempts.length,
   })));
 define('get_execution_attempt', 'Read one attempt’s latest progress, blockers, state history and review status.',
@@ -123,11 +123,11 @@ define('get_execution_attempt', 'Read one attempt’s latest progress, blockers,
       events: events.filter(event => event.task_id === row.id).slice(-50).map(event => ({ state: event.state, at: event.created_at })),
     });
   });
-define('get_operations_board', 'Read the current Operations board, including Ready, in progress, needs attention and completed lanes.',
+define('get_operations_board', 'Read the current Operations board, including Draft, Ready, Planning, Plan Ready, Implementing, Blocked and Completed lanes.',
   { limit_per_lane: integer(1, 50) }, [], async (ctx, args) => mapResponse(
     await nativeTasksForIdentity(ctx.email, 'GET', '/api/tasks/board', null, ctx.env), ({ cards, counts }) => {
-      const lanes = { ready: [], in_progress: [], attention: [], completed: [] };
-      const seen = { ready: 0, in_progress: 0, attention: 0, completed: 0 };
+      const lanes = { draft: [], ready: [], planning: [], plan_ready: [], implementing: [], attention: [], completed: [] };
+      const seen = { draft: 0, ready: 0, planning: 0, plan_ready: 0, implementing: 0, attention: 0, completed: 0 };
       for (const { lane, ...card } of cards) {
         if (++seen[lane] <= (args.limit_per_lane ?? 20)) lanes[lane].push({ ...card, url: taskUrl(card.id) });
       }
@@ -164,7 +164,7 @@ define('restore_task', 'Restore an archived task preserving its lifecycle state.
   {...edit,request_id:uuid}, ['task_id','version','request_id'], (ctx,args)=>changeTask(ctx,args,'restore'), {...write,idempotentHint:true});
 define('unblock_task', 'Resolve a persistent blocker and return the task to the automatic queue. Supply the observed version and a stable request_id for safe retries. Authorized automation may use this after resolving the recorded condition.', {...edit,request_id:uuid,instructions:text(10_000)}, ['task_id'],
   (ctx,args)=>changeTask(ctx,args,'unblock'), write);
-define('start_task_execution', 'Request immediate admission of Ready work. Persistent blockers require Unblock first. Use only when explicitly requested. Repository work may submit a review. Generate a unique request_id once per attempt and reuse it on retry.',
+define('start_task_execution', 'Request immediate admission of Ready work: start intake planning if no published plan exists, then automatically attempt implementation; otherwise start implementation directly. Returns the actual stage, status and actionable blocker. Persistent blockers require Unblock first. Use only when explicitly requested. Repository work may submit a review. Generate a unique request_id once per attempt and reuse it on retry.',
   attempt, ['task_id', 'version', 'request_id'], (ctx, { request_id, ...args }) => changeTask(ctx, { ...args, attempt_id: request_id }, 'start'),
   { ...externalWrite, idempotentHint: true });
 define('rework_submitted_change', 'Queue durable rework against the existing updateable submitted review; execution waits for capacity and dependencies. Use only when explicitly requested. Generate a unique request_id and reuse it on retry.',

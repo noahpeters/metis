@@ -5,7 +5,7 @@ import {repositoryAdministration} from '../src/repository-admin.mjs';
 import {repositoryCatalog,validateRepositoryRegistration,discoverRepositoryTrackingOptions,repositoryRegistrationEnv,repositoryServiceFetch,issueRepositoryCapability,verifyRepositoryCapability,prepareRepositoryExecution,providerAuthorization,providerObservationAuthorization,repositoryCapabilities} from '../src/repository-service.mjs';
 import {repositoryStore} from '../src/repository-store.mjs';import {HttpRepositoryStore} from '../runtime/repositories/store.mjs';
 const claims={source:{adapter:'github',repository:'example/project',ref:'main'},binding:'example',taskId:'1'.repeat(36),logicalTaskId:'2'.repeat(36),executionId:'1'.repeat(36)};
-function fixture(t){const sql=new DatabaseSync(':memory:');t.after(()=>sql.close());for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0025_repository_object_grants.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_notes.sql','0034_task_archival.sql','0035_task_priority.sql','0036_queued_rework.sql','0038_deployment_archival.sql'])sql.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
+function fixture(t){const sql=new DatabaseSync(':memory:');t.after(()=>sql.close());for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0025_repository_object_grants.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_notes.sql','0034_task_archival.sql','0035_task_priority.sql','0036_queued_rework.sql','0038_deployment_archival.sql','0039_runtime_release_guard.sql','0040_recovered_native_reviews.sql','0041_native_child_diff_parents.sql','0042_native_task_planning.sql','0043_planning_references.sql','0045_manual_planning_start.sql'])sql.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
  const DB={prepare(query){let values=[];return {bind(...args){values=args;return this;},async first(){return sql.prepare(query).get(...values)??null;},async run(){return {meta:{changes:Number(sql.prepare(query).run(...values).changes)}};},async all(){return {results:sql.prepare(query).all(...values)};}};},async batch(items){return Promise.all(items.map(s=>s.run()));}};
  const config={source:{adapter:'github',repository:'example/project',ref:'main'},remote:'https://github.com/example/project.git',token:'publisher-secret',readToken:'reader-secret',session:'operator-cookie',authorization:'provider-write-auth',store:{origin:'https://control.example/store',token:'private-store-secret'},capture:{output:'capture.png'},artifactsMedia:{apiToken:'media-secret'}};
  const env={DB,PUBLIC_BASE_URL:'http://localhost',REPOSITORY_CAPABILITY_KEY:'x'.repeat(32),REPOSITORY_PUBLIC_ORIGIN:'https://broker.example',REPOSITORY_PROVIDERS_JSON:JSON.stringify({example:config})};
@@ -186,7 +186,9 @@ test('Cabinitron enrollment admits machine publication and only the isolated pub
  f.env.REPOSITORY_PROVIDERS_JSON=JSON.stringify({...JSON.parse(f.env.REPOSITORY_PROVIDERS_JSON),cabinitron_alias:{
    source,remote,origin:'https://reviews.example',store:f.config.store,session:'fixture',
  }});
- assert.equal((await prepareRepositoryExecution(f.env,'cabinitron_alias',admitted)).packageRegistry,undefined);
+ const alias=await prepareRepositoryExecution(f.env,'cabinitron_alias',admitted);
+ assert.equal(alias.packageRegistry,'npm');
+ assert.equal(alias.localBaseline,undefined);
  const authority={source,remote},assignment={...claims,binding:'cabinitron',source,repositoryAuthority:authority};
  const execution=await prepareRepositoryExecution(f.env,'cabinitron',assignment);
  assert.equal(execution.reviewOrigin,'https://cabinitron.com');
@@ -205,6 +207,25 @@ test('Cabinitron enrollment admits machine publication and only the isolated pub
  assert.deepEqual(await (await call(token,root)).json(),[revision]);
  assert.equal((await call(token,root,'POST',{...revision,title:'Fixture',approvedBy:'forged',parentId:'untrusted'})).status,201);
  assert.deepEqual(calls.filter(([method])=>method==='POST'),[['POST','/reviews']]);
+ const parentReview={id:'1'.repeat(32),head:revision.base};
+ let current={...parentReview,status:'open'},submitted;
+ f.env.CABINITRON_REVIEWS={async fetch(req){
+   if(req.method==='POST'){submitted=await req.json();return Response.json({...revision,parentId:submitted.parentId},{status:201});}
+   assert.equal(new URL(req.url).pathname,'/reviews/'+parentReview.id);
+   return Response.json({revision:current});
+ }};
+ const childAssignment={...assignment,repositoryAuthority:{...authority,parentReview}};
+ const childConfig=await prepareRepositoryExecution(f.env,'cabinitron',childAssignment);
+ assert.deepEqual(childConfig.parentReview,parentReview);
+ const childToken=await issueRepositoryCapability(f.env,{...childAssignment,purpose:cabinitronReviewPurpose,reviewBranch:branch});
+ assert.equal((await call(childToken,root,'POST',{...revision,parentId:reviewId})).status,403);
+ assert.equal((await call(childToken,root,'POST',{...revision,parentId:parentReview.id,base:revision.head})).status,403);
+ assert.equal(submitted,undefined);
+ assert.equal((await call(childToken,root,'POST',{...revision,parentId:parentReview.id})).status,201);
+ assert.equal(submitted.parentId,parentReview.id);
+ current={...current,status:'closed'};
+ await assert.rejects(prepareRepositoryExecution(f.env,'cabinitron',childAssignment),/cabinitron_parent_changed/);
+ assert.equal((await call(childToken,root,'POST',{...revision,parentId:parentReview.id})).status,403);
 });
 
 test('registration enforces administrators, provider enrollment, concurrent edits, and a pinned task authority',async t=>{
@@ -358,19 +379,28 @@ test('Artifacts registrations keep the protected source and require broker enrol
 });
 
 
-test('npm registry access is selected by the approved repository and binding, outside task data',async t=>{
- const f=fixture(t),source={adapter:'github',repository:'noahpeters/metis',ref:'main'};
- const enrolled={...f.config,source,remote:'https://github.com/noahpeters/metis.git'};
- const task={...claims,packageRegistry:'npm'};
- f.env.REPOSITORY_PROVIDERS_JSON=JSON.stringify({metis:enrolled,example:f.config,alias:enrolled});
- assert.equal((await prepareRepositoryExecution(f.env,'metis',task)).packageRegistry,'npm');
- assert.equal((await prepareRepositoryExecution(f.env,'example',task)).packageRegistry,undefined);
- assert.equal((await prepareRepositoryExecution(f.env,'alias',task)).packageRegistry,undefined);
- f.env.REPOSITORY_PROVIDERS_JSON=JSON.stringify({metis:f.config});
- assert.equal((await prepareRepositoryExecution(f.env,'metis',task)).packageRegistry,undefined);
- f.env.REPOSITORY_PROVIDERS_JSON=JSON.stringify({metis:{...enrolled,readOnlyDiagnostic:true}});
- const diagnostic=await prepareRepositoryExecution(f.env,'metis',{...task,readOnlyDiagnostic:true});
+test('only the FTOPS implementation binding receives its local migration baseline',async t=>{
+ const f=fixture(t),source={adapter:'github',repository:'noahpeters/ftops',ref:'main'};
+ const config={...f.config,source,remote:'https://github.com/noahpeters/ftops.git'};
+ const task={...claims,localBaseline:true};
+ f.env.REPOSITORY_PROVIDERS_JSON=JSON.stringify({ftops:config,alias:config});
+ assert.equal((await prepareRepositoryExecution(f.env,'ftops',task)).localBaseline,true);
+ assert.equal((await prepareRepositoryExecution(f.env,'alias',task)).localBaseline,undefined);
+ f.env.REPOSITORY_PROVIDERS_JSON=JSON.stringify({ftops:f.config});
+ assert.equal((await prepareRepositoryExecution(f.env,'ftops',task)).localBaseline,undefined);
+ f.env.REPOSITORY_PROVIDERS_JSON=JSON.stringify({ftops:{...config,readOnlyDiagnostic:true}});
+ assert.equal((await prepareRepositoryExecution(f.env,'ftops',{...task,readOnlyDiagnostic:true})).localBaseline,undefined);
+});
+
+test('new implementation repositories inherit npm access and diagnostics retain their execution profile',async t=>{
+ const f=fixture(t);
+ // An arbitrary new binding exercises the default without a repository-specific enrollment.
+ f.env.REPOSITORY_PROVIDERS_JSON=JSON.stringify({new_project:f.config,diagnostic:{...f.config,readOnlyDiagnostic:true}});
+ const implementation=await prepareRepositoryExecution(f.env,'new_project',claims);
+ assert.equal(implementation.packageRegistry,'npm');
+ const diagnostic=await prepareRepositoryExecution(f.env,'diagnostic',{...claims,readOnlyDiagnostic:true,packageRegistry:'npm'});
  assert.equal(diagnostic.packageRegistry,undefined);
+ await assert.rejects(prepareRepositoryExecution(f.env,'not_registered',claims));
 });
 
 test('read-only worker confirms the recorded PR, target, checks, and exact deployment without a runner',async t=>{

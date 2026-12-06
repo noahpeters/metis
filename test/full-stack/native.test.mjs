@@ -41,9 +41,9 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   const mf = new Miniflare(convertV4MiniflareOptions({
     compatibilityDate: "2026-08-30", cf: false, log: new Log(LogLevel.WARN),
     workers: [
-      { name: "control-plane", compatibilityFlags: ["rpc"], modules: controlPlaneModules, modulesRoot: root, d1Databases: { DB: "round-trip" }, bindings: { PUBLIC_BASE_URL:"http://control-plane", STANDALONE_CODEX_ENABLED: "true", NATIVE_CODEX_CAPACITY: "1", REPOSITORY_ADMIN_EMAILS: "tester@from-trees.com" }, serviceBindings: { CODEX_RUNTIME: "repository-fixture" },
-        queueProducers: { DISPATCH_QUEUE: "repository-dispatch" },
-        queueConsumers: { "repository-dispatch": { maxBatchTimeout: 0, retryDelay: 0 } },
+      { name: "control-plane", r2Buckets: ["TASK_ATTACHMENTS"], compatibilityFlags: ["rpc"], modules: controlPlaneModules, modulesRoot: root, d1Databases: { DB: "round-trip" }, bindings: { PUBLIC_BASE_URL:"http://control-plane", STANDALONE_CODEX_ENABLED: "true", NATIVE_CODEX_CAPACITY: "1", REPOSITORY_ADMIN_EMAILS: "tester@from-trees.com" }, serviceBindings: { CODEX_RUNTIME: "repository-fixture" },
+        queueProducers: { DISPATCH_QUEUE: "repository-dispatch", PLANNING_QUEUE: "planning-dispatch" },
+        queueConsumers: { "repository-dispatch": { maxBatchTimeout: 0, retryDelay: 0 }, "planning-dispatch": { maxBatchSize: 1, maxBatchTimeout: 0, retryDelay: 0 } },
         workflows: { REPOSITORY_EXECUTION: { name: "test-repository-execution", className: "RepositoryExecution" } } },
       { name: "repository-fixture", compatibilityFlags: ["rpc"], d1Databases: { DB: "round-trip" },
         modules: [{ type: "ESModule", path: "repository-fixture.mjs", contents: `
@@ -55,6 +55,10 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
                 credentials:[{id:"github-app",adapter:"github"}],
                 repositories:results.map(row=>({...JSON.parse(row.settings_json),version:row.version,adapter:"github",configured:true})),
               };
+            }
+            inspectRecoveredReview(input) {
+              if (input.id!=='c'.repeat(32)||input.head!=='b'.repeat(40)||!input.pathsHash)throw Error('Unexpected review');
+              return {state:'in_review'};
             }
             validateRepositoryRegistration() { return {ok:true}; }
             discoverRepositoryTrackingOptions({repository}) {
@@ -128,7 +132,7 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   await page.getByRole("heading", { name: "Operations", exact: true }).waitFor();
   assert.equal(await page.locator("#workspace [data-theme]").getAttribute("data-theme"),"dark");
   assert.deepEqual(await page.getByRole("region",{name:"Task board"}).getByRole("heading").allTextContents(),
-    ["Ready","Running","Needs Human","Completed"]);
+    ["Draft","Ready","Planning","Plan Ready","Implementing","Blocked","Completed"]);
   assert.equal(await page.getByRole("link", { name: "Operations",exact:true }).getAttribute("aria-current"), "page");
   assert.equal((await unauthorizedUi.fetch("https://localhost/")).status, 401);
   const binding = (await mf.getBindings("ui")).CONTROL_PLANE;
@@ -198,6 +202,41 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   await page.getByRole("button",{name:"Save task",exact:true}).click();
   await page.getByRole("heading",{name:/^#[0-9]+ Prepare task context$/}).waitFor();
   const parentId=new URL(page.url()).pathname.split('/')[2];
+  const fileUrl='https://localhost/api/tasks/'+parentId+'/attachments';
+  const fileInput=page.getByLabel('Add reference files',{exact:false});
+  const reference=Buffer.from([137,80,78,71,13,10,26,10,0,255]);
+  await fileInput.setInputFiles({name:'reference.png',mimeType:'image/png',buffer:reference});
+  const fileLink=page.getByRole('link',{name:'reference.png',exact:true});
+  await fileLink.waitFor();
+  const download=await ui.fetch(new URL(await fileLink.getAttribute('href'),'https://localhost'));
+  assert.deepEqual(Buffer.from(await download.arrayBuffer()),reference);
+  assert.match(download.headers.get('content-disposition'),/^attachment/);
+  const upload=body=>ui.fetch(fileUrl+'?name=limit.bin',{method:'POST',headers:{origin:'https://localhost'},body});
+  assert.equal((await upload(Buffer.alloc(15*1024*1024))).status,201);
+  assert.equal((await upload(Buffer.alloc(15*1024*1024))).status,201);
+  assert.equal((await upload(Buffer.alloc(15*1024*1024+1))).status,413);
+  assert.equal((await unauthorizedUi.fetch(fileUrl)).status,401);
+  assert.equal((await ui.fetch(fileUrl+'?name=bad',{method:'POST',headers:{origin:'https://example.invalid'},body:'x'})).status,403);
+  const fileList=await (await ui.fetch(fileUrl)).json();
+  assert.equal(fileList.files.length,2);
+  // A live planning grant belongs to exactly one task and expires when that planning run ends.
+  const planId=crypto.randomUUID(),grant=crypto.randomUUID()+crypto.randomUUID();
+  await db.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor) VALUES (?,'Plan with a diagram','running','codex')").bind(planId).run();
+  await db.prepare("INSERT INTO native_planning_runs(id,task_id,context_json,attachment_token) VALUES (?,?,'{}',?)").bind(planId,parentId,grant).run();
+  await db.prepare('UPDATE native_tasks SET planning_run_id=? WHERE id=?').bind(planId,parentId).run();
+  const plannerUrl='https://control-plane/v1/tasks/'+parentId+'/attachments';
+  const planner={method:'POST',headers:{authorization:'Bearer '+grant},body:'Review the attached drawing.'};
+  assert.equal((await mcp.fetch(plannerUrl+'?name=plan.txt',planner)).status,201);
+  assert.equal((await mcp.fetch(plannerUrl.replace(parentId,priorityIds[0])+'?name=plan.txt',planner)).status,403);
+  const fromPlanner=(await (await ui.fetch(fileUrl)).json()).files.find(f=>f.name==='plan.txt');
+  assert.equal(fromPlanner.author,'planner:'+planId);
+  await db.prepare("UPDATE standalone_tasks SET state='completed' WHERE id=?").bind(planId).run();
+  assert.equal((await mcp.fetch(plannerUrl,{headers:planner.headers})).status,401);
+  await db.prepare('UPDATE native_tasks SET planning_run_id=NULL WHERE id=?').bind(parentId).run();
+  await db.prepare('DELETE FROM native_planning_runs WHERE id=?').bind(planId).run();
+  await page.reload();
+  await fileLink.waitFor();
+
   assert.equal(JSON.parse((await db.prepare("SELECT data_json FROM native_tasks WHERE id=?").bind(parentId).first()).data_json).project,"Metis");
   await page.getByRole('textbox',{name:'Comment',exact:true}).fill('Human resolution: use fixture v2. <script>window.notesInjected=true</script> **Markdown**');
   await page.getByRole('button',{name:'Post comment',exact:true}).click();
@@ -215,8 +254,8 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   const childId=new URL(page.url()).pathname.split('/')[2];
   const parentNumber=(await db.prepare('SELECT number FROM native_tasks WHERE id=?').bind(parentId).first()).number;
   assert.ok(Number.isSafeInteger(parentNumber));
-  await page.getByLabel('Dependencies (select tasks that must complete first)').getByRole('option',{name:new RegExp('^#'+parentNumber+' Prepare task context')}).waitFor();
-  await page.getByLabel("Dependencies (select tasks that must complete first)").selectOption(parentId);
+  await page.getByLabel('Task dependencies').getByRole('option',{name:new RegExp('^#'+parentNumber+' Prepare task context')}).waitFor();
+  await page.getByLabel("Task dependencies").selectOption(parentId);
   const depSaved=page.waitForResponse(r=>r.url().endsWith('/dependencies'));
   await page.getByRole("button",{name:"Save dependencies",exact:true}).click();
   assert.equal((await depSaved).status(),200);
@@ -294,7 +333,17 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   await page.getByRole('row',{name:/Prepare task context/}).waitFor({state:'hidden'});
   await page.getByRole('combobox',{name:'Archive filter',exact:true}).selectOption('all');
   await taskTable.getByRole('row', { name: /Prepare task context/ }).getByRole('button', { name: /actions$/ }).click();
-  await page.getByRole('menuitem', { name: 'Open', exact: true }).click();
+  // A fast operator can reopen the task before its current version arrives.
+  // Hold the detail GET until we have inspected the loading panel.
+  const detailUrl='https://localhost/api/tasks/'+parentId;
+  const fetched=page.waitForRequest(req=>req.method()==='GET'&&req.url()===detailUrl);
+  const releaseDetail=Promise.withResolvers();
+  await page.route(detailUrl,async route=>{await releaseDetail.promise;await route.fallback();},{times:1});
+  try{
+    await page.getByRole('menuitem', { name: 'Open', exact: true }).click();
+    await fetched;
+    assert.equal(await page.getByRole('button',{name:'Task actions',exact:true}).count(),0,'Previous task version must not expose Restore');
+  }finally{releaseDetail.resolve();}
   await page.getByRole('button',{name:'Task actions',exact:true}).click();
   await page.getByRole('menuitem',{name:'Restore',exact:true}).click();
   await page.getByRole('dialog',{name:'Restore task',exact:true}).getByRole('button',{name:'Restore',exact:true}).click();
@@ -419,8 +468,9 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   await page.getByRole("link",{name:"Operations",exact:true}).click();
 
   await page.getByRole("heading", { name: "Operations", exact: true }).waitFor();
-  assert.deepEqual(await page.getByRole("region",{name:"Task board"}).getByRole("heading").allTextContents(),
-    ["Ready","Running","Needs Human","Completed"]);
+  const columnPicker=page.getByRole('combobox',{name:'Board column'});
+  assert.deepEqual(await page.getByRole('region',{name:'Task board'}).getByRole('heading').allTextContents(),['Ready']);
+  await columnPicker.selectOption('completed');
   const completed = page.getByRole("region",{name:"Completed",exact:true});
   const card = completed.getByRole("link",{name:/^#[0-9]+ Prepare task context example/});
   await card.waitFor();
@@ -433,6 +483,9 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   assert.equal(new URL(page.url()).pathname,"/");
   await drawer.getByRole("button",{name:/Close #[0-9]+ Prepare task context/}).click();
   await page.getByRole("dialog").waitFor({state:"hidden"});
+  assert.equal(await columnPicker.inputValue(),'completed');
+  await page.setViewportSize({width:1280,height:900});
+  assert.equal(await columnPicker.count(),0);
   await db.prepare(`UPDATE standalone_tasks SET result_json=json_set(result_json,'$.repository.publication.observation',json(?)) WHERE id=?`)
     .bind(JSON.stringify({review:{state:'integrated'},integration:{state:'integrated',revision:'landed'},deployment:{state:'succeeded',revision:'landed'}}),attemptId).run();
   await card.waitFor({state:"hidden",timeout:10000});
@@ -453,14 +506,14 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   });
   assert.equal(restored.status,200);
   await setPublication(missingEvidence);
-  const recoveringCard = page.getByRole('region',{name:'Running',exact:true}).getByRole('link',{name:/Prepare task context/});
+  const recoveringCard = page.getByRole('region',{name:'Implementing',exact:true}).getByRole('link',{name:/Prepare task context/});
   await recoveringCard.getByText('Automatic review publication recovery',{exact:true}).waitFor();
   await setPublication({...missingEvidence,state:'blocked',detail:{
     ...missingEvidence.detail,
     whyAutomationStopped:'The repository has no usable trusted capture command.',
     requiredAction:'Configure the trusted review capture command, then request evidence recovery.',
   }});
-  const attentionCard = page.getByRole('region',{name:'Needs Human',exact:true}).getByRole('link',{name:/Prepare task context/});
+  const attentionCard = page.getByRole('region',{name:'Blocked',exact:true}).getByRole('link',{name:/Prepare task context/});
   await attentionCard.getByText(/Configure the trusted review capture command/).waitFor();
   await page.goto(`https://localhost/tasks/${parentId}/attempts/${attemptId}`);
   await page.getByText('The repository has no usable trusted capture command.',{exact:true}).waitFor();
@@ -539,6 +592,54 @@ test("Native tasks round-trip through D1, control-plane RPC, and the rendered UI
   assert.equal((await db.prepare("SELECT count(*) AS n FROM native_task_attempts WHERE task_id=?").bind(boardTask).first()).n,1);
   const audit=await db.prepare("SELECT actor,created_at FROM native_task_history WHERE task_id=? AND kind='unblocked'").bind(boardTask).first();
   assert.equal(audit.actor,'tester@from-trees.com');assert.ok(audit.created_at);
+
+  const recoveredTask=crypto.randomUUID(),recoveredAttempt=crypto.randomUUID();
+  const recoveredSource={repository:'from-trees/cabinitron',adapter:'artifacts',ref:'main'},base='a'.repeat(40);
+  await db.batch([
+    db.prepare("INSERT INTO native_tasks(id,title,instructions,data_json,phase,created_by) VALUES (?,'Recovered design tools','Verify review',?,'ready',?)").bind(recoveredTask,JSON.stringify({repositoryBinding:'cabinitron'}),email),
+    db.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor,result_json) VALUES (?,'Saved task','blocked','codex',?)").bind(recoveredAttempt,JSON.stringify({containerStopped:true,credentialCheckin:'unconfirmed'})),
+    db.prepare("INSERT INTO native_task_attempts(id,task_id,requested_by) VALUES (?,?,?)").bind(recoveredAttempt,recoveredTask,email),
+    db.prepare("INSERT INTO repository_records(key,value) VALUES (?,?)").bind('execution:'+recoveredAttempt,JSON.stringify({snapshot:{source:recoveredSource,revision:base},previousCheckpoint:{source:recoveredSource,baseRevision:base,changes:[{path:'server/mcp.ts'}]}}))
+  ]);
+  await page.goto('https://localhost/tasks/'+recoveredTask);
+  const reviewInput=page.getByLabel('Native review ID',{exact:true});
+  await page.getByText('Attach recovered Cabinitron review',{exact:true}).waitFor();
+  if(!await reviewInput.isVisible())await page.getByText('Attach recovered Cabinitron review',{exact:true}).click();
+  await reviewInput.fill('c'.repeat(32));
+  await page.getByLabel('Reviewed commit',{exact:true}).fill('b'.repeat(40));
+  await page.getByLabel('Additional reviewed files',{exact:false}).fill('help/article.md\nsrc/shared.ts');
+  await page.getByRole('button',{name:'Verify and attach review'}).click();
+  await page.getByRole('link',{name:'Open Cabinitron review'}).waitFor();
+  await page.reload();
+  assert.equal(await page.getByRole('link',{name:'Open Cabinitron review'}).getAttribute('href'),'https://cabinitron.com/reviews?diff='+'c'.repeat(32));
+  await page.getByText('help/article.md',{exact:true}).waitFor();
+  await page.getByText('src/shared.ts',{exact:true}).waitFor();
+  assert.equal((await db.prepare('SELECT state FROM standalone_tasks WHERE id=?').bind(recoveredAttempt).first()).state,'blocked');
+
+  const heldTask=crypto.randomUUID(),heldAttempt=crypto.randomUUID();
+  await db.batch([
+    db.prepare("INSERT INTO native_tasks(id,title,instructions,phase,created_by) VALUES (?,'Held slice','Run after deployment','ready',?)").bind(heldTask,email),
+    db.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor) VALUES (?,'Held slice','queued','codex')").bind(heldAttempt),
+    db.prepare("INSERT INTO native_task_attempts(id,task_id,requested_by) VALUES (?,?,?)").bind(heldAttempt,heldTask,email),
+    db.prepare("INSERT INTO runtime_release_hold(singleton,owner,expires_at) VALUES(1,'100-1',unixepoch()+60)"),
+  ]);
+  const claim=()=>db.prepare("UPDATE standalone_tasks SET state='running',execution_started_at=unixepoch() WHERE id=?").bind(heldAttempt).run();
+  await assert.rejects(claim,/metis_runtime_deployment_hold/);
+  const heldDetail=await (await ui.fetch('https://localhost/api/tasks/'+heldTask)).json();
+  assert.equal(heldDetail.task.waiting_reason,'runtime_deployment');
+  await db.prepare("DELETE FROM runtime_release_hold WHERE owner='100-1'").run();
+  await claim();
+  assert.equal((await db.prepare('SELECT slice FROM runtime_active_slices WHERE attempt_id=?').bind(heldAttempt).first()).slice,0);
+
+  const planReadyTask=crypto.randomUUID();
+  await db.prepare("INSERT INTO native_tasks(id,title,instructions,data_json,phase,created_by,execution_plan) VALUES (?,'Change the contact heading','Update contact heading','{}','ready',?,'Update and verify the rendered heading')").bind(planReadyTask,email).run();
+  await page.goto('https://localhost/');
+  await page.getByRole('region',{name:'Plan Ready',exact:true}).getByRole('link',{name:/Change the contact heading/}).waitFor();
+  await page.getByRole('region',{name:'Implementing',exact:true}).waitFor();
+  const planningFailure=JSON.stringify({tag:'blocked: planning',reason:'Which contact heading should change?'});
+  await db.prepare("UPDATE native_tasks SET execution_plan=NULL,scheduling_blocker_json=? WHERE id=?").bind(planningFailure,planReadyTask).run();
+  await page.reload();
+  await page.getByRole('region',{name:'Blocked',exact:true}).getByRole('link',{name:/Change the contact heading.*blocked: planning/}).waitFor();
 
   async function expectContinued(run){
     const deadline=Date.now()+10_000;

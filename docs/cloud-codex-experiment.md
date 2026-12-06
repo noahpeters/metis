@@ -20,7 +20,7 @@ there are no destructive SQL operations or changes to GitHub-backed dispatch.
 `metis-codex-runtime` has workers_dev disabled and its fetch handler always
 returns 404. Its RPC method selects a task-specific Container Durable Object.
 Wrangler owns the new Worker, Container image and SQLite Durable Object; Terraform
-Access infrastructure is untouched. The checked-in capacity is three standard-1
+Access infrastructure is untouched. The checked-in capacity is six standard-2
 containers. The CLI is pinned to 0.163.0 and uses an empty workspace, workspace-write
 sandbox, no interactive approvals, ChatGPT-only login, and a 90-second run limit.
 There is no automatic relaxation of sandbox settings if Linux sandbox support

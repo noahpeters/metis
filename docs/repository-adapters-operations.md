@@ -261,17 +261,20 @@ provider error bodies and model prompts are not logged.
 
 ## Package registry access
 
-The canonical Métis GitHub and Cabinitron Artifacts bindings give Codex shell
-commands access to `registry.npmjs.org` through the pinned CLI's network proxy.
-Task inputs and repository registrations cannot edit this policy. The allowlist
-excludes the container's own endpoints and other public hosts.
+Every GitHub and Cloudflare Artifacts implementation repository receives access to
+`registry.npmjs.org` through the pinned CLI's network proxy. Registration needs no
+package setting. Read-only diagnostics and standalone jobs retain their own profiles.
 
-Checkpoints retain manifest and lockfile edits. Before verification, run
-`npm ci` in Métis or `pnpm install --frozen-lockfile` in Cabinitron to recreate
-ignored dependencies from the checkout or restored lockfile. The runner image
-includes the pnpm version pinned by Cabinitron. Cabinitron's workspace also has
-the pinned source commit as a local Git baseline for `pnpm test:changed`. This
-checkout has no provider remote or Git credentials.
+Each fresh implementation workspace installs root npm or pnpm dependencies after
+restoring its source and any saved edits. npm uses `ci` with a lockfile and
+`install --no-package-lock` without one. pnpm uses its frozen lockfile when
+available. Repositories without a Node manifest skip this step. Workspaces that
+declare a different package manager can run their own setup using the same registry.
+The installer runs under the same registry-only shell policy with a private,
+credential-free home. An unsuccessful install is reported to the agent so it can
+diagnose the problem and retry. Newly generated node_modules files are excluded
+from source checkpoints. Cabinitron and FTOPS retain their existing local Git
+baseline for repository checks.
 
 ## UI capture, media and rework
 
@@ -525,3 +528,10 @@ continue to require the configured before/after capture and media transport.
 ### GitHub target changes during initial publication
 
 For a new GitHub pull request, the publisher can keep the original tested commit if the target advances during execution. It verifies that the pinned base is an ancestor of the new target and computes a clean Git merge in its temporary object store. GitHub receives the original review commit and runs the repository's normal PR checks. The publisher checks the target again before pushing the review branch. If ancestry cannot be proven within the bounded fetch or there is a conflict, publication retains the package for recovery. Updates to existing reviews and native Artifacts publication still require their pinned base.
+
+
+### Attach a Cabinitron review recovered by an operator
+
+Open the original blocked or failed task and expand **Attach recovered Cabinitron review**. Enter the native diff ID and its full reviewed commit. The native review description must link to the original Métis task. Métis compares the provider's base and changed paths with the latest stopped attempt's saved manifest. The operator selects the final reviewed commit, which can include verification edits made during recovery. The action records their identity, the attempt, the review ID and the commit.
+
+Métis polls Cabinitron without checking out a ChatGPT credential. The original execution receipt remains available in Attempt details. A replacement or changed revision needs explicit attachment. Dependencies wait for approval, passing native checks on the pinned head and deployment evidence. For a batch release, Cabinitron must identify the reviewed head on main and confirm the deployed integration commit across its production workers.

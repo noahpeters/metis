@@ -13,17 +13,29 @@
       "migrations_dir": "migrations"
     }
   ],
+  "r2_buckets": [{"binding": "TASK_ATTACHMENTS", "bucket_name": "metis-task-attachments"}],
   "queues": {
     "producers": [
       {
         "binding": "DISPATCH_QUEUE",
         "queue": "metis-dispatch"
+      },
+      {
+        "binding": "PLANNING_QUEUE",
+        "queue": "metis-planning"
       }
     ],
     "consumers": [
       {
         "queue": "metis-dispatch",
         "max_batch_size": 5,
+        "max_retries": 3,
+        "dead_letter_queue": "metis-dead-letter"
+      },
+      {
+        "queue": "metis-planning",
+        "max_batch_size": 1,
+        "max_concurrency": 1,
         "max_retries": 3,
         "dead_letter_queue": "metis-dead-letter"
       }
@@ -43,6 +55,7 @@
   },
   "vars": {
     "NATIVE_CODEX_CAPACITY": "1",
+    "NATIVE_TASK_PLANNING": "required",
     "PUBLIC_BASE_URL": "https://metis-control-plane.gr4gwzrfq2.workers.dev"
   },
   "services": [

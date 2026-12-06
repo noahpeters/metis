@@ -1,3 +1,4 @@
+import {intakeRequestMs} from '../../src/intake-plan.mjs';
 import {checkoutCredential,credentialObservationKey,executionCredentialRequests} from './credential-checkout.mjs';
 import {safeCredentialObservation} from '../../src/credential-observation.mjs';
 import {WorkerEntrypoint} from 'cloudflare:workers';
@@ -55,11 +56,12 @@ export class CodexContainer extends Container {
       try {repositoryConfig=await this.env.REPOSITORY_SERVICE?.executionConfig(task.repositoryBinding,task);}
       catch(error){
         const reason=error?.message;
-        if(['artifacts_task_authority_missing','artifacts_task_authority_changed','repository_task_authority_changed'].includes(reason))return {state:'blocked',reason,result:{containerStopped:true}};
+        if(['artifacts_task_authority_missing','artifacts_task_authority_changed','repository_task_authority_changed','cabinitron_parent_changed','cabinitron_parent_lookup_failed'].includes(reason))return {state:'blocked',reason,result:{containerStopped:true}};
       }
       if(!repositoryConfig)return {state:'blocked',reason:'repository_binding_not_configured'};
     }
-    this.sleepAfter=repositoryConfig?repositorySleepAfter(repositoryConfig,task.executionSlice!=null):'3m';
+    const standaloneSleep=task.verification==='intake_plan_v1'?`${Math.ceil(intakeRequestMs/60000)+1}m`:'3m';
+    this.sleepAfter=repositoryConfig?repositorySleepAfter(repositoryConfig,task.executionSlice!=null):standaloneSleep;
     return executeOnce(this.ctx.storage,task,async()=>{
       const artifactsBroker=this.env.ARTIFACTS_BROKER;
       const {requestId,artifactsRequest}=await executionCredentialRequests(task,repositoryConfig);
@@ -78,6 +80,7 @@ export default class CodexRuntime extends WorkerEntrypoint {
   // invoke the RPC method. A task's UUID selects its own durable container.
   fetch() {return new Response('Not found',{status:404});}
   discoverRepositoryTrackingOptions(input){return this.env.REPOSITORY_SERVICE.discoverRepositoryTrackingOptions(input);}
+  readPlanningReferences(urls){return this.env.REPOSITORY_SERVICE.readPlanningReferences(urls);}
   repositoryCatalog(){return this.env.REPOSITORY_SERVICE.repositoryCatalog();}
   latestAvailableCredentialAt(){return this.env.CREDENTIAL_BROKER.latestAvailableCredentialAt();}
   validateRepositoryRegistration(settings){return this.env.REPOSITORY_SERVICE.validateRepositoryRegistration(settings);}
@@ -89,6 +92,7 @@ export default class CodexRuntime extends WorkerEntrypoint {
     if(typeof id!=='string'||!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id))return false;
     return this.env.CODEX_CONTAINER.getByName(id).reconcileStoppedRunner(id,reason);
   }
+  inspectRecoveredReview(input){return this.env.REPOSITORY_SERVICE.inspectRecoveredReview(input);}
   observeRecordedGithubReview(binding,input){return this.env.REPOSITORY_SERVICE.observeRecordedGithubReview(binding,input);}
   repositoryReworkStatus(binding,input){return this.env.REPOSITORY_SERVICE.reworkStatus(binding,input);}
   async repositoryCapabilities(binding) {
@@ -100,7 +104,7 @@ export default class CodexRuntime extends WorkerEntrypoint {
     }catch{return {configured:false};}
   }
   async execute(task) {
-    if (!task || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(task.taskId) || typeof task.instructions!=='string' || !task.instructions.trim() || task.instructions.length>10000 || (task.verification!=null && task.verification!=='numeric_summary_v1')) return {state:'blocked',reason:'invalid_task'};
+    if (!task || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(task.taskId) || typeof task.instructions!=='string' || !task.instructions.trim() || task.instructions.length>10000 || (task.verification!=null && !['numeric_summary_v1','intake_plan_v1'].includes(task.verification))) return {state:'blocked',reason:'invalid_task'};
     if(task.repositoryBinding && (!/^[a-z][a-z0-9_-]{0,63}$/.test(task.repositoryBinding)||typeof task.logicalTaskId!=='string'||typeof task.review?.title!=='string'||typeof task.review?.description!=='string'||task.review.description.length>60000))return {state:'blocked',reason:'invalid_repository_task'};
     if(task.executionSlice!=null&&(!task.repositoryBinding||task.executionId||task.readOnlyDiagnostic||!Number.isSafeInteger(task.executionSlice)||task.executionSlice<0))return {state:'blocked',reason:'invalid_execution_slice'};
     if(task.executionId && !/^[0-9a-f-]{36}$/.test(task.executionId))return {state:'blocked',reason:'invalid_execution_id'};

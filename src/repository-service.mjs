@@ -2,7 +2,7 @@ import {JsonApi} from '../runtime/repositories/http.mjs';
 import {observeGithubReview} from '../runtime/repositories/github-observation.mjs';
 import {githubHeaders, repositoryInstallation, githubTrackingOptions, discoveryPermissions, missingPublishingPermissions, writePermissions, githubAppCredentials, publicGithubTrackingOptions} from './github-installation.mjs';
 import {bindingPattern,loadRegistration,listRegistrations,parseRegistration,parseRepositoryDiscovery} from './repository-registration.mjs';
-import {cabinitronRepository,cabinitronReviewOrigin,cabinitronReviewPurpose,cabinitronReviewRequest} from '../runtime/repositories/cabinitron-review.mjs';
+import {cabinitronRepository,cabinitronReviewOrigin,cabinitronReviewPurpose,cabinitronReviewRequest,checkedParentReview} from '../runtime/repositories/cabinitron-review.mjs';
 import {createGithubAppJwt} from './github.mjs';
 import {repositoryLeaseSeconds,repositoryCapabilitySeconds,repositoryExecutionTimeoutMs} from '../runtime/repositories/deadline.mjs';
 import {checkpointSelectionSQL} from './execution-recovery.mjs';
@@ -101,12 +101,16 @@ export async function prepareRepositoryExecution(env,binding,task){
   const issuedAt=Math.floor(Date.now()/1000);
   const capabilityExpiresAtMs=(issuedAt+repositoryCapabilitySeconds(config))*1000;
   const token=await issueRepositoryCapability(env,{binding,taskId:task.taskId,logicalTaskId:task.logicalTaskId,executionId:task.executionId??task.taskId,source:config.source,repositoryAuthority:task.repositoryAuthority,...(executionSlice!==null&&{executionSlice}),...(task.repositoryOperation==='reconcile'?{reviewNumber:task.reviewNumber}:{}),...(checkpointAttemptId?{checkpointAttemptId}:{})},issuedAt);const prefix=origin.origin+'/v1/repositories/'+binding;
+  const parentReview=task.repositoryAuthority?.parentReview;
+  if(parentReview){
+    requireValue(binding==='cabinitron'&&config.machineReview&&config.source.repository===cabinitronRepository);
+    if(!task.repositoryOperation)await checkedParentReview(env.CABINITRON_REVIEWS,parentReview);
+  }
   const artifacts=config.source.adapter==='artifacts';
-  const npmRegistry=config.readOnlyDiagnostic!==true&&(
-    (binding==='metis'&&!artifacts&&config.source.repository==='noahpeters/metis')||
-    (binding==='cabinitron'&&artifacts&&config.source.repository===cabinitronRepository)
-  );
-  return {source:config.source,capabilityExpiresAtMs,...(checkpointAttemptId?{checkpointAttemptId}:{}),...(npmRegistry?{packageRegistry:'npm'}:{}),remote:artifacts?config.remote:prefix+'/git',...(artifacts?{artifactsCredential:true}:{authorization:'Bearer '+token}),broker:{origin:prefix+'/commands',token},store:{origin:prefix+'/store',token},reviewOrigin:config.origin,executionTimeoutMs:config.executionTimeoutMs,readOnlyDiagnostic:config.readOnlyDiagnostic===true,setupCommands:config.setupCommands,capture:config.capture,captureCommandOutput:config.captureCommandOutput===true,taskUiOrigin:config.taskUiOrigin};
+  const localBaseline=config.readOnlyDiagnostic!==true&&(
+    (binding==='ftops'&&!artifacts&&config.source.repository==='noahpeters/ftops')||
+    (binding==='cabinitron'&&artifacts&&config.source.repository===cabinitronRepository));
+  return {source:config.source,...(parentReview&&{parentReview}),capabilityExpiresAtMs,...(localBaseline?{localBaseline:true}:{}),...(checkpointAttemptId?{checkpointAttemptId}:{}),...(config.readOnlyDiagnostic===true?{}:{packageRegistry:'npm'}),remote:artifacts?config.remote:prefix+'/git',...(artifacts?{artifactsCredential:true}:{authorization:'Bearer '+token}),broker:{origin:prefix+'/commands',token},store:{origin:prefix+'/store',token},reviewOrigin:config.origin,executionTimeoutMs:config.executionTimeoutMs,readOnlyDiagnostic:config.readOnlyDiagnostic===true,setupCommands:config.setupCommands,capture:config.capture,captureCommandOutput:config.captureCommandOutput===true,taskUiOrigin:config.taskUiOrigin};
 }
 export function repositoryCapabilities(env,binding){
   try{const c=repositoryBinding(env,binding);const app=githubAppFor(env,c);const read=c.source.adapter==='github'?(app||c.readToken):true;const write=c.source.adapter==='github'?(app||c.token):(c.session||c.machineReview===true);return {configured:c.readOnlyDiagnostic!==true&&!!(read&&write&&env.REPOSITORY_CAPABILITY_KEY&&env.REPOSITORY_PUBLIC_ORIGIN),canRework:c.source.adapter==='github',hasCapture:!!c.capture,hasMedia:!!(c.media||c.artifactsMedia||c.allowPublicMediaBranch),...(c.source.adapter==='artifacts'||c.managed?{repositoryAuthority:{source:c.source,remote:c.remote}}:{})};}catch{return {configured:false};}
@@ -266,7 +270,7 @@ export async function repositoryServiceFetch(request,env,{fetchImpl=fetch,publis
     if(route==='native-review'){
       requireValue(request.method==='POST'&&!url.search&&config.machineReview===true&&
         config.source.repository===cabinitronRepository&&claims.purpose===cabinitronReviewPurpose);
-      return await cabinitronReviewRequest(env.CABINITRON_REVIEWS,claims.reviewBranch,await boundedJSON(request));
+      return await cabinitronReviewRequest(env.CABINITRON_REVIEWS,claims.reviewBranch,await boundedJSON(request),claims.repositoryAuthority?.parentReview);
     }
     requireValue(claims.purpose===undefined);
     if(route==='git'||route.startsWith('git/')){

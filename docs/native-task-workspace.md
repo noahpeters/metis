@@ -23,17 +23,25 @@ Apply the migration before deploying code that reads numbers.
 1. Create a draft with a title, instructions, and a JSON data object.
 2. Edit the draft and select prerequisite tasks. Missing/self/cyclic edges are
    rejected transactionally. Optimistic versions prevent stale changes.
-3. Mark ready. This approves execution and freezes instructions, data and
-   dependencies. Tasks created Ready through MCP have the same authorization.
-   The durable scheduler automatically admits eligible work on its next minute
-   tick; there is no second start confirmation. Manual start remains compatible
-   and uses the same atomic admission checks.
-4. Ready tasks waiting on dependencies, capacity or runner retirement remain
-   Ready. The UI, board and MCP expose the waiting reason. A dependency uses its
-   **latest** attempt: standalone execution must complete; repository work must
-   have a published review, integrated review and integration, and successful
-   required deployment evidence for the exact integration revision. Merely
-   completing Codex, publishing a review or merging is insufficient.
+3. Mark Ready to send the brief to intake. The production scheduler runs one
+   planning worker and one implementation worker. The read-only planner receives
+   the brief, task data, direct dependency titles, recent human comments and prior
+   planning or implementation feedback. It can search the live public web, open pages
+   across domains, and include source URLs and findings in the plan. For GitHub source
+   links, Métis reads public repositories or uses its GitHub App's repository-scoped
+   contents-read permission. Link a specific file or folder for a large repository.
+   Intake pins the commit and retains the linked text files. Implementation receives
+   local copies of the same files on every slice. Missing required sources are reported
+   during planning. It can plan while implementation is busy.
+4. A successful planning pass posts the ordered execution plan and observable
+   acceptance checks in Comments. The task is **Plan Ready** until dependencies,
+   capacity and runner retirement allow implementation. Implementation receives
+   that exact plan. An unclear brief enters **Blocked** with `blocked: planning`
+   and a clarification comment. An implementation blocker has `blocked: implementing`.
+   Unblock always returns the task to **Ready** for a new planning pass. The
+   planner can confirm the previous plan without changing its text, or post a
+   revised plan. Comments retain both decisions. Already-running attempts keep
+   their original assignments during rollout.
 5. Follow queued, running, transient retry waiting (`retry_wait`) and persistent
    Blocked states. Automatic retries preserve earlier attempts and evidence.
    A lost RPC uses the **same** durable attempt/slice identity; a confirmed
@@ -59,7 +67,7 @@ Tasks without that field retain the standalone execution behavior.
 - **Ready** shows approved tasks awaiting eligibility and transient retry waits. Cards show the waiting reason.
 - **Running** shows queued and running attempts, including recoverable publication work.
 - **Needs Human** shows blocked or failed attempts and publication prerequisites requiring intervention.
-- **Completed** shows implementations with a successfully published PR or diff review. Review requests, failed checks, human merge, and pending, failed, unknown or unconfigured deployment keep the task here. Review problems and their required actions remain available in task details. Métis never merges reviews automatically.
+- **Completed** shows implementations with a successfully published PR or diff review. Open reviews remain visible until the provider confirms integration. Landed GitHub and Cabinitron changes leave the board and its counts, including recovered reviews. The task record continues to track deployment. Review problems and their required actions remain available in task details. Métis never merges reviews automatically.
 
 Cards and task rows open the same task drawer. Métis continues refreshing review,
 checks, integration and deployment through configured repository tracking, at most
@@ -67,7 +75,7 @@ once per review every ten minutes. A new receipt positively confirming successfu
 required deployment of the exact nonempty integration revision automatically
 archives the task. Merge alone cannot archive it. For GitHub repositories, configure
 required deployment workflows and grant the installed GitHub App Actions read
-access. Unknown or missing deployment evidence keeps the task in Completed.
+access. Unknown or missing deployment evidence keeps the landed task available in Tasks for release follow-up.
 
 Automatic archival retains task, attempt, review, deployment and audit history,
 records the confirming publication evidence, and removes the task from active
@@ -167,7 +175,12 @@ capacity independently from resolving its persistent task blocker.
 Retirement checks rotate durably through unknown runners, so one unavailable
 runner cannot prevent later attempts from releasing capacity. Repository-bound
 dependencies require review and exact deployment evidence even when an execution
-receipt omits its repository result.
+receipt omits its repository result. A Cabinitron task with one direct Cabinitron
+prerequisite can start as soon as the parent publishes a native diff or an
+operator attaches a verified native diff. Each child checks out the recorded
+parent revision, and its review declares the same parent diff ID. Siblings can
+enter the normal queue independently. Other prerequisites still apply, and the
+parent retains its own review and deployment status.
 Recovery advances the saved execution slice monotonically. Delayed Workflow
 steps catch up without contacting a newer runner, and stale slice receipts cannot
 overwrite its state or rewind the outbox cursor. Recovery writes also compare the
@@ -192,10 +205,10 @@ checkin or pending artifact credential revocation. Unknown reason codes require
 intervention. An execution timeout is not permission to restart an entire task;
 repository continuation uses its checkpointed slice identity and cleanup evidence.
 
-A sliced repository attempt whose process exited can receive one automatic retry
+A sliced repository attempt whose process exited or whose accepted result poll reached its deadline can receive one automatic retry
 per recovery window when its final broker return is unconfirmed. The supervisor
 must confirm shutdown and record both the broker lease expiry and signed repository
-capability expiry. Any Artifacts grant must also have confirmed closure. Dispatch
+capability expiry. After a poll deadline, the durable execution record must still identify that slice as implementing. Any Artifacts grant must also have confirmed closure. Dispatch
 waits until both expiries have passed, within the existing recovery budget.
 The retry has a new attempt identity and requests a fresh validated credential.
 The original unconfirmed return stays in its receipt. Missing evidence or a

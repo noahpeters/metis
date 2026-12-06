@@ -34,10 +34,24 @@ export function checkReleaseOrder(candidate, runs, readJobs, contains) {
   return deployed.sha;
 }
 
+// Only complete, successful GitHub reads can contribute deployment evidence.
+export function readReleaseEvidence(read, pause=seconds=>execFileSync('sleep',[String(seconds)])) {
+  for (let attempt=0;;attempt++) {
+    try { return read(); }
+    catch (error) {
+      const status=String(error.stderr??'').match(/\bHTTP (\d{3})\b/)?.[1];
+      if (!['502','503','504'].includes(status) || attempt===3) {
+        throw Error('Could not read GitHub release evidence'+(status?' (HTTP '+status+')':''));
+      }
+      pause(2**attempt);
+    }
+  }
+}
+
 function pages(path, collection, filter) {
   // Filter each page before buffering. The unfiltered workflow listing also
   // includes historical reruns whose original creation time predates a release.
-  const output=execFileSync('gh',['api','--paginate',path,'--jq',`.${collection}[] | ${filter} | @json`],{encoding:'utf8',maxBuffer:16*1024*1024}).trim();
+  const output=readReleaseEvidence(()=>execFileSync('gh',['api','--paginate',path,'--jq',`.${collection}[] | ${filter} | @json`],{encoding:'utf8',maxBuffer:16*1024*1024,stdio:['ignore','pipe','pipe']})).trim();
   return output ? output.split('\n').map(line=>JSON.parse(line)) : [];
 }
 

@@ -15,6 +15,7 @@ const navigation = [{
 
 export const styles = stylex.create({
   shell: { position: 'fixed', inset: 0, backgroundColor: color.canvas },
+  operations: { height: { default: 'auto', '@media (min-width: 768px)': '100%' }, minHeight: 0 },
   skip: { position: 'absolute', zIndex: 5, clipPath: { default: 'inset(50%)', ':focus': 'none' }, top: space.md, left: space.md, padding: space.sm, backgroundColor: color.surface },
   link: { color: color.accent, overflowWrap: 'anywhere' },
   text: { margin: 0, overflowWrap: 'anywhere' },
@@ -30,7 +31,7 @@ export function Workspace({ page, children }) {
     <div {...stylex.props(styles.shell)}>
       <a href="#workspace-main" {...stylex.props(styles.link, styles.skip)}>Skip to content</a>
       <WorkspaceLayout title="Métis" groups={navigation} activeId={page}>
-        <main id="workspace-main" tabIndex={-1} {...stylex.props(layout.stack, gap.xl)}>{children}</main>
+        <main id="workspace-main" tabIndex={-1} {...stylex.props(layout.stack, gap.xl, page === 'operations' && styles.operations)}>{children}</main>
       </WorkspaceLayout>
     </div>
   </ThemeProvider>;

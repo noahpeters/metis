@@ -8,6 +8,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 WORKDIR /app
 COPY runtime/container ./runtime/container
 COPY runtime/repositories ./runtime/repositories
+COPY src/intake-plan.mjs ./src/intake-plan.mjs
 COPY src/repository-adapters ./src/repository-adapters
 # No credentials or task inputs are baked into this image. Each execution gets
 # a separate cloud container, a prepared workspace, and a temporary Codex login.

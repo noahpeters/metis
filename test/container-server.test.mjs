@@ -66,11 +66,11 @@ test('the private credential return atomically fences an unaccepted launch',asyn
     assert.equal((await fetch(endpoint,{method:'POST',headers:{'x-metis-attempt':'fixture'}})).status,404);
     assert.equal((await fetch(host+'/credential-update')).status,404);
     const result=await fetch(endpoint,{method:'POST',headers});
-    assert.deepEqual(await result.json(),{sequence:0,auth:'synthetic-credential'});
+    assert.deepEqual(await result.json(),{sequence:0,auth:'synthetic-credential',launchFenced:true});
     assert.equal((await fetch(endpoint,{method:'POST',headers:{...headers,'x-metis-attempt':'other'}})).status,404);
     const lateLaunch=await fetch(host+'/execute',{method:'POST',headers,body:JSON.stringify({taskId:'fixture',instructions:'run'})});
     assert.equal(lateLaunch.status,409);
-    assert.deepEqual(await (await fetch(endpoint,{method:'POST',headers})).json(),{sequence:0,auth:'synthetic-credential'});
+    assert.deepEqual(await (await fetch(endpoint,{method:'POST',headers})).json(),{sequence:0,auth:'synthetic-credential',launchFenced:true});
   }finally{
     clearTimeout(timeout);
     child.kill('SIGTERM');

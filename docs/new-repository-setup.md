@@ -116,7 +116,7 @@ Work from the first failed boundary instead of rotating every credential.
 - One `metis-control-plane` Worker and one `metis-ui` Worker.
 - GitHub App webhook points only to the production control-plane URL.
 - One D1 database named `metis-production`, matching the checked-in UUID.
-- One `metis-dispatch` queue and one `metis-dead-letter` queue.
+- One shared `metis-planning` queue for intake, one `metis-dispatch` queue for execution and publication, and one `metis-dead-letter` queue for exhausted deliveries.
 - Exactly the four required encrypted secret bindings exist on the control-plane Worker; secret values are never printed.
 - The ten-minute scheduled trigger is present.
 - The UI `CONTROL_PLANE` service binding points to `metis-control-plane`.

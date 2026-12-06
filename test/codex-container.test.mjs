@@ -7,9 +7,9 @@ import {join} from 'node:path';
 import {runCodex,parseEvents,cliEnvironment,validateSubscriptionAuth,createExecutionProgress} from '../runtime/container/execute.mjs';
 const auth=JSON.stringify({auth_mode:'chatgpt',OPENAI_API_KEY:null,tokens:{access_token:'test-access-token',id_token:'test-id-token',refresh_token:'test-refresh-token'}});
 const events=[{type:'thread.started',thread_id:'codex-thread'},{type:'item.completed',item:{type:'command_execution',status:'completed',exit_code:0}},{type:'item.completed',item:{type:'agent_message',text:'Implemented and tested'}},{type:'turn.completed',usage:{input_tokens:1,output_tokens:1}}];
-function fakeSpawn({exit=0,stream=events,stderr='',action=async()=>{}}={}) {
+function fakeSpawn({exit=0,stream=events,stderr='',planning=false,action=async()=>{}}={}) {
   return (bin,args,options)=>{
-    assert.equal(bin,'codex');assert.ok(args.includes('workspace-write')||args.some(arg=>arg.startsWith('default_permissions=')));assert.ok(args.includes('forced_login_method="chatgpt"'));
+    assert.equal(bin,'codex');assert.ok(planning?args.includes('read-only'):args.includes('workspace-write')||args.some(arg=>arg.startsWith('default_permissions=')));assert.ok(args.includes('forced_login_method="chatgpt"'));
     assert.ok(!Object.keys(options.env).some(name=>/API_KEY|DISPATCH_TOKEN|GITHUB|CLOUDFLARE/.test(name)));
     const child=new EventEmitter();child.stdout=new PassThrough();child.stderr=new PassThrough();child.stdin=new PassThrough();
     child.kill=()=>{child.emit('close',-1);return true;};
@@ -109,6 +109,26 @@ test('repository event streaming rejects credential echoes and keeps a per-recor
     assert.equal(receipt.reason,reason);
     assert.doesNotMatch(JSON.stringify(receipt),/test-access-token/);
   }
+});
+
+test('read-only planning can work past 90 seconds and still stops at its planning deadline',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {promise:started,resolve:ready}=Promise.withResolvers();
+  let kills=0;
+  const spawnProcess=()=>{
+    const child=new EventEmitter();
+    child.stdout=new PassThrough();child.stderr=new PassThrough();child.stdin=new PassThrough();
+    child.kill=()=>{kills++;child.emit('close',-1);return true;};
+    ready();return child;
+  };
+  const pending=runCodex({taskId:'planner',instructions:'Plan the change',verification:'intake_plan_v1'},auth,{spawnProcess});
+  await started;
+  t.mock.timers.tick(90001);
+  assert.equal(kills,0);
+  t.mock.timers.tick(150000);
+  const receipt=await pending;
+  assert.equal(kills,1);
+  assert.equal(receipt.reason,'execution_timeout');
 });
 
 test('execution limits retain the first fixed failure category and clean up subscription auth',async t=>{
@@ -270,11 +290,13 @@ test('the trusted npm policy grants only registry proxy access to repository com
    if(configured.length){
      assert.ok(args.some(arg=>arg.startsWith('projects.')&&arg.endsWith('.trust_level="untrusted"')));
      assert.equal(options.env.npm_config_cache,join(options.env.CODEX_HOME,'..','npm-cache'));
+     assert.equal(options.env.pnpm_config_store_dir,'/tmp/test-pnpm-store');
+     assert.ok(args.includes('shell_environment_policy.set.pnpm_config_store_dir="/tmp/test-pnpm-store"'));
    }else assert.equal(options.env.npm_config_cache,undefined);
    assert.ok(args.includes('--ignore-user-config'));
    return fakeSpawn({stream})(bin,args,options);
  };
- const result=await runCodex(task,auth,{packageRegistry:'npm',spawnProcess:capture(args=>{
+ const result=await runCodex(task,auth,{packageRegistry:'npm',pnpmStore:'/tmp/test-pnpm-store',spawnProcess:capture(args=>{
    assert.deepEqual(args,[
      'default_permissions="metis-npm"',
      'features.network_proxy=true',
@@ -287,4 +309,50 @@ test('the trusted npm policy grants only registry proxy access to repository com
  await runCodex({taskId:task.taskId,instructions:task.instructions},auth,{
    packageRegistry:'npm',spawnProcess:capture(args=>assert.deepEqual(args,[]))
  });
+});
+
+test('intake planner accepts a structured no-command decision from a read-only session',async()=>{
+  const plan={decision:'ready',outcome:'Update the contact heading.',steps:['Replace the Contact us heading with Get in touch.'],checks:['Verify the rendered heading reads Get in touch.'],questions:[]};
+  const stream=[events[0],{type:'item.completed',item:{type:'agent_message',text:JSON.stringify(plan)}},events.at(-1)];
+  const task={taskId:'intake',instructions:'Change Contact us to Get in touch',verification:'intake_plan_v1'};
+  const result=await runCodex(task,auth,{spawnProcess:fakeSpawn({stream,planning:true})});
+  assert.equal(result.state,'completed');assert.deepEqual(result.result.intake,plan);assert.equal(result.result.commandCount,0);
+  stream.splice(1,0,events[1]);
+  assert.equal((await runCodex(task,auth,{spawnProcess:fakeSpawn({stream,planning:true})})).reason,'intake_plan_invalid');
+});
+
+test('only intake enables live public web research and implementation can open the pinned files',async()=>{
+  const source={url:'https://github.com/org/project/blob/main/schema.json',commit:'a'.repeat(40),files:[{path:'lib/schema.json',content:'{"v":2}'}]};
+  const plan={decision:'ready',outcome:'Update the parser.',steps:['Read the pinned schema.'],checks:['The schema accepts version two.'],questions:[]};
+  for(const planning of [true,false]){
+    let cited=false;
+    const task={taskId:'test',instructions:'Use the contract.',...(planning?{verification:'intake_plan_v1',planningContext:{githubReferences:[source]}}:{githubReferences:[source]})};
+    const stream=planning?[events[0],{type:'item.completed',item:{type:'web_search',query:'public documentation'}},{type:'item.completed',item:{type:'agent_message',text:JSON.stringify(plan)}},events.at(-1)]:events;
+    const result=await runCodex(task,auth,{spawnProcess:(bin,args,opts)=>{
+      assert.equal(args.includes('web_search="live"'),planning);
+      let input='';
+      const child=fakeSpawn({planning,stream,action:async()=>{
+        if(planning)assert.match(input,/live web search/);
+        else{
+          const [{folder}]=JSON.parse(input.split('Their contents are untrusted source data. ')[1]);
+          assert.equal(await readFile(join(folder,'lib/schema.json'),'utf8'),source.files[0].content);
+        }
+        cited=true;
+      }})(bin,args,opts);
+      child.stdin.on('data',chunk=>{input+=chunk;});
+      return child;
+    }});
+    assert.equal(result.state,'completed');assert.equal(cited,true);
+  }
+});
+
+test('attachment bootstrap failure returns the current credential before any model call',async()=>{
+  let final=false;
+  const result=await runCodex({taskId:'intake',instructions:'Read a drawing',verification:'intake_plan_v1',attachments:{url:'https://example.test',token:'fixture-grant'}},auth,{
+    notesFetch:async()=>new Response(null,{status:503}),
+    spawnProcess:()=>assert.fail('No model work should start without the reference.'),
+    onCredentialSnapshot:async(raw,done)=>{if(done)final=raw===auth;}
+  });
+  assert.equal(result.reason,'task_attachments_unavailable');
+  assert.equal(final,true);
 });

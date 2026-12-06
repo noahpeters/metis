@@ -1,15 +1,16 @@
+import {TaskAttachments} from './task-attachments.jsx';
 import {TaskPriorityQueue} from './task-priority.jsx';
 import { useEffect, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { Badge, Button, MenuButton, Panel, Section, Select, SidePanel, Status, WorkspaceHeader, gap, layout } from '@from-trees/ui';
+import { Badge, Button, TextArea, TextInput, MenuButton, Panel, Section, Select, SidePanel, Status, WorkspaceHeader, gap, layout } from '@from-trees/ui';
 import { dateTime, InventoryTable, styles, Workspace } from './workspace.jsx';
 import { TaskDialog, ReworkDialog, ForceRunDialog, ArchivalDialog, UnblockWithInstructionsDialog } from './task-dialogs.jsx';
 import { AttemptPanel } from './task-attempt.jsx';
 import { TaskBoard } from './task-board.jsx';
-import { waitingReasonLabel } from './waiting-label.mjs';
+import { taskStateLabel, waitingReasonLabel } from './waiting-label.mjs';
 
 const stateTone = state => ({ completed: 'success', blocked: 'warning', failed: 'danger' })[state] ?? 'neutral';
-const stateColumn = { id: 'state', label: 'Status', kind: 'status', sortable: true, value: row => ({ label: row.state, tone: stateTone(row.state) }) };
+const stateColumn = { id: 'state', label: 'Status', kind: 'status', sortable: true, value: row => ({ label: taskStateLabel(row.state), tone: stateTone(row.state) }) };
 const attemptColumns = [
   { id: 'attempt', label: 'Attempt', kind: 'text', fillWidth: true, value: row => row.id },
   stateColumn,
@@ -39,10 +40,13 @@ export function Tasks({ page = 'tasks' }) {
   const refresh = () => setRefreshKey(value => value + 1);
 
   useEffect(() => {
-    const onPop = () => { setPath(location.pathname); setActionError(''); setDialog(null); };
+    const onPop = () => {
+      if(location.pathname.split('/')[2]!==taskId)setSnapshot(null);
+      setPath(location.pathname); setActionError(''); setDialog(null);
+    };
     window.addEventListener('popstate', onPop);
     return () => window.removeEventListener('popstate', onPop);
-  }, []);
+  }, [taskId]);
 
   useEffect(() => {
     if (!taskId) return;
@@ -76,6 +80,9 @@ export function Tasks({ page = 'tasks' }) {
 
   function navigate(next) {
     if (!isBoard && location.pathname !== next) history.pushState({}, '', next);
+    // Reopening the same task after a list mutation must fetch its current
+    // version before rendering actions that use optimistic concurrency.
+    if(next.split('/')[2]!==taskId)setSnapshot(null);
     setPath(next);
     setLoadError('');
     setActionError('');
@@ -125,6 +132,7 @@ export function Tasks({ page = 'tasks' }) {
           <p>{q.instructions}</p>
           <p>Updates the existing review from attempt {q.target_attempt_id}.</p>
         </Panel>)}
+        <TaskAttachments key={task.id + '-files'} taskId={task.id} archived={task.archived} />
         <TaskNotes key={task.id} taskId={task.id} />
         <Dependencies key={task.id + ':' + task.version} detail={detail} tasks={snapshot.tasks} busy={busy} act={act} />
         <Panel title="Execution attempts">
@@ -163,7 +171,7 @@ export function Tasks({ page = 'tasks' }) {
         } });
         setDialog(null);
       })} />}
-    {dialog?.kind === 'force-run' && <ForceRunDialog onClose={() => setDialog(null)} onConfirm={() => mutate(async () => {
+    {dialog?.kind === 'force-run' && <ForceRunDialog intakeRequired={dialog.task.intake_required} hasPlan={!!dialog.task.execution_plan} onClose={() => setDialog(null)} onConfirm={() => mutate(async () => {
       await request('/' + dialog.task.id + '/force-run', {body:{version:dialog.task.version, attempt_id:dialog.attemptId, confirmed:true}});
       setDialog(null);
     })} />}
@@ -177,13 +185,16 @@ export function Tasks({ page = 'tasks' }) {
 }
 
 function TaskOverview({ detail, busy, archiveAction, onEdit, onRevise, onForceRun, act }) {
+  const [reviewId,setReviewId]=useState(''),[head,setHead]=useState('');
+  const [extraPaths,setExtraPaths]=useState('');
+  useEffect(()=>{setReviewId('');setHead('');setExtraPaths('');},[detail.task.id,detail.attempts[0]?.id]);
   const { task, attempts, dependencies } = detail;
   const latest = attempts[0];
   const canRetry = ['blocked', 'failed'].includes(latest?.state) && latest?.result?.containerStopped === true;
   return <Panel title="Task details">
     <div {...stylex.props(layout.stack, gap.md)}>
       <div {...stylex.props(layout.row, layout.wrap, layout.alignCenter, gap.md)}>
-        <Badge tone={stateTone(task.state)}>{task.state}</Badge>
+        <Badge tone={stateTone(task.state)}>{taskStateLabel(task.state)}</Badge>
         {!!task.archived_at && <Badge>Archived</Badge>}
         <MenuButton label="Task actions" actions={[archiveAction]} />
         <span>Created by {task.created_by} · {dateTime(task.created_at)}</span>
@@ -198,18 +209,38 @@ function TaskOverview({ detail, busy, archiveAction, onEdit, onRevise, onForceRu
           <Button onPress={onRevise} isDisabled={busy}>Unblock with revised instructions</Button>
         </>}
         {!task.archived_at && !latest && task.phase !== 'cancelled' && <Button onPress={() => act('cancel')} isDisabled={busy}>Cancel task</Button>}
-        {!task.archived_at && task.state === 'ready' && <Button onPress={onForceRun} isDisabled={busy}>Force Immediate Run</Button>}
-        {!task.archived_at && task.state === 'ready' && (!latest || canRetry) && <Button variant="primary"
+        {!task.archived_at && ['ready','plan_ready'].includes(task.state) && <Button onPress={onForceRun} isDisabled={busy}>Force Immediate Run</Button>}
+        {!task.archived_at && ['ready','plan_ready'].includes(task.state) && (!latest || canRetry) && <Button variant="primary"
           onPress={() => act('start', { attempt_id: crypto.randomUUID() })}
-          isDisabled={busy || dependencies.some(dep => dep.satisfied === 0 || dep.state !== 'completed')}>
-          {latest ? 'Retry cloud execution' : task.data.repositoryBinding ? 'Run and submit change' : 'Start cloud execution'}
+          isDisabled={busy || dependencies.some(dep => dep.satisfied === 0)}>
+          {task.intake_required && !task.execution_plan ? 'Plan and run task' : latest ? 'Retry cloud execution' : task.data.repositoryBinding ? 'Run and submit change' : 'Start cloud execution'}
         </Button>}
       </div>
+      {task.recovered_review && <Section title="Recovered review">
+        <a href={task.recovered_review.url}>{task.recovered_review.provider==='github'?'Open GitHub review':'Open Cabinitron review'}</a>
+        <p>Attached by {task.recovered_review.actor} · {task.recovered_review.state.replaceAll('_',' ')} · {task.recovered_review.head}</p>
+        {!!task.recovered_review.confirmedExtraPaths?.length && <div>Additional paths confirmed by {task.recovered_review.actor}<ul>{task.recovered_review.confirmedExtraPaths.map(path=><li key={path}><code>{path}</code></li>)}</ul></div>}
+        {task.recovered_review.deployedRevision && <p>Deployed commit {task.recovered_review.deployedRevision}</p>}
+      </Section>}
+      {!task.archived_at && task.data.repositoryBinding==='cabinitron' &&
+        (['blocked','failed','in_review'].includes(task.state)||
+          (latest?.id===task.manual_unblocked_attempt_id&&['ready','planning','plan_ready'].includes(task.state))) &&
+        ['blocked','failed'].includes(latest?.state) && (latest?.result?.containerStopped||latest?.result?.runnerRetired) &&
+        <Section title="Attach recovered Cabinitron review" collapsible>
+          <p>Use the native review that links to this task and contains its saved changes. Métis checks the revision and tracks deployment.</p>
+          <TextInput label="Native review ID" value={reviewId} onChange={e=>{setReviewId(e.target.value.trim());setExtraPaths('');}} maxLength={32}/>
+          <TextInput label="Reviewed commit" value={head} onChange={e=>{setHead(e.target.value.trim());setExtraPaths('');}} maxLength={40}/>
+          <TextArea label="Additional reviewed files, if any (one repository-relative path per line)"
+            value={extraPaths} onChange={e=>setExtraPaths(e.target.value)} />
+          <Button isDisabled={busy||!/^[a-f0-9]{32}$/.test(reviewId)||!/^[a-f0-9]{40}$/.test(head)}
+            onPress={()=>act('attach-review',{attempt_id:latest.id,review_id:reviewId,review_head:head,confirmed_extra_paths:extraPaths.split('\n').filter(Boolean)})}>Verify and attach review</Button>
+        </Section>}
       {latest?.result?.runnerRetired === true && !canRetry && <p {...stylex.props(styles.text)}>
         The runner stopped and its execution slot is free. The attempt outcome is still unknown. Review the attempt before running this work again.
       </p>}
       {task.manual_unblocked_at && <p>Unblocked by {task.manual_unblocked_by} · {dateTime(task.manual_unblocked_at)}</p>}
       {task.waiting_reason && <p>{waitingReasonLabel(task.waiting_reason, 'Waiting: ')}</p>}
+      {task.tags?.map(tag=><Status key={tag}>{tag}</Status>)}
       {task.blocker && <p role="status">{task.blocker.reason}. {task.blocker.required_intervention}</p>}
       {latest?.retry_at && task.state === 'retry_wait' && <p>Automatic retry after {dateTime(latest.retry_at)}</p>}
       <Section title="Instructions"><pre {...stylex.props(styles.code)}>{task.instructions}</pre></Section>
@@ -224,14 +255,14 @@ function Dependencies({ detail, tasks, busy, act }) {
   for (const dependency of dependencies) if (!candidates.has(dependency.id)) candidates.set(dependency.id, dependency);
   return <Panel title="Dependencies">
     {dependencies.length
-      ? <ul>{dependencies.map(dep => <li key={dep.id}><a href={'/tasks/' + dep.id} {...stylex.props(styles.link)}>#{dep.number} {dep.title} · {dep.state}{dep.archived_at ? ' · Archived' + ((dep.satisfied === 0 || dep.state !== 'completed') ? ' (unsatisfied prerequisite; restore separately)' : '') : ''}</a></li>)}</ul>
+      ? <ul>{dependencies.map(dep => <li key={dep.id}><a href={'/tasks/' + dep.id} {...stylex.props(styles.link)}>#{dep.number} {dep.title} · {dep.state}{dep.archived_at ? ' · Archived' + (dep.satisfied === 0 ? ' (unsatisfied prerequisite; restore separately)' : '') : ''}</a>{dep.parent_review_id && <> · <a href={'https://cabinitron.com/reviews?diff=' + dep.parent_review_id} {...stylex.props(styles.link)}>Parent diff</a></>}</li>)}</ul>
       : <p {...stylex.props(styles.text)}>No dependencies.</p>}
     {!task.archived_at && task.phase === 'draft' && <form {...stylex.props(layout.stack, gap.md)} onSubmit={event => {
       event.preventDefault();
       const selection = new FormData(event.currentTarget).getAll('dependencies');
       void act('dependencies', { dependencies: selection });
     }}>
-      <Select label="Dependencies (select tasks that must complete first)" name="dependencies" multiple
+      <Select label="Task dependencies" name="dependencies" multiple
         size={Math.min(6, Math.max(2, candidates.size))} defaultValue={dependencies.map(dep => dep.id)}>
         {[...candidates.values()].map(candidate => <option key={candidate.id} value={candidate.id}>#{candidate.number} {candidate.title} · {candidate.state}</option>)}
       </Select>

@@ -5,22 +5,25 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {readFileSync} from 'node:fs';
-import {nativeTasksForIdentity,flushNativeOutbox,reconcileNativeTasks,reconcileNativeRunnerStops,executeNativeAttempt} from '../src/native-tasks.mjs';
+import {nativeTasksForIdentity,flushNativeOutbox,reconcileNativeTasks,reconcileNativeRunnerStops,reconcileStandaloneReleaseSlots,executeNativeAttempt} from '../src/native-tasks.mjs';
 import worker from '../src/index.mjs';
+import {runtimeReleaseGuard} from '../scripts/runtime-release-guard.mjs';
 import {chatgptMcp} from '../src/chatgpt-mcp.mjs';
 import {proxyApi} from '../src/ui/api.mjs';
 import {executeRepositoryPublication,flushRepositoryPublications} from '../src/repository-publication.mjs';
 import {scheduleBoardObservations} from '../src/native-task-board.mjs';
 import {planNativeRpcRecovery} from '../src/native-recovery.mjs';
-function fixture(t,{beforeSchedulingMigration,beforeDeploymentMigration,databasePath,restored=false}={}){
+function fixture(t,{beforeSchedulingMigration,beforeDeploymentMigration,beforeReleaseGuardMigration,databasePath,restored=false}={}){
   const sql=new DatabaseSync(databasePath??':memory:');t.after(()=>{if(sql.isOpen)sql.close();});
-  if(!restored)for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_notes.sql','0034_task_archival.sql','0035_task_priority.sql','0036_queued_rework.sql','0038_deployment_archival.sql']) {
+  if(!restored)for(const file of ['0020_standalone_dispatch.sql','0021_standalone_d1_proof.sql','0022_standalone_codex_runner.sql','0023_native_tasks.sql','0024_repository_store.sql','0026_artifacts_task_authority.sql','0027_repository_registrations.sql','0029_manual_task_unblock.sql','0030_force_immediate_run.sql','0031_native_scheduling.sql','0032_native_task_numbers.sql','0033_task_notes.sql','0034_task_archival.sql','0035_task_priority.sql','0036_queued_rework.sql','0038_deployment_archival.sql','0039_runtime_release_guard.sql','0040_recovered_native_reviews.sql','0041_native_child_diff_parents.sql','0042_native_task_planning.sql','0043_planning_references.sql','0045_manual_planning_start.sql']) {
     if(file==='0031_native_scheduling.sql')beforeSchedulingMigration?.(sql);
     if(file==='0038_deployment_archival.sql')beforeDeploymentMigration?.(sql);
+    if(file==='0039_runtime_release_guard.sql')beforeReleaseGuardMigration?.(sql);
     sql.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
   }
   const DB={prepare(query){let args=[];return {bind(...v){args=v;return this;},async first(){return sql.prepare(query).get(...args)??null;},async all(){return {results:sql.prepare(query).all(...args)};},async run(){return {meta:{changes:Number(sql.prepare(query).run(...args).changes)}};},batchResult(){return query.startsWith('SELECT') ? {results:sql.prepare(query).all(...args)} : {meta:{changes:Number(sql.prepare(query).run(...args).changes)}};}};},async batch(statements){sql.exec('BEGIN');try{const out=[];for(const s of statements)out.push(s.batchResult());sql.exec('COMMIT');return out;}catch(e){sql.exec('ROLLBACK');throw e;}}};
   const env={DB,PUBLIC_BASE_URL:'http://localhost',STANDALONE_CODEX_ENABLED:'true',CODEX_RUNTIME:{async repositoryReworkStatus(){return {ok:true};},async execute(task){return {state:'completed',result:{operation:'codex_exec',taskId:task.taskId,billingMode:'included_subscription',exitCode:0,turnCompleted:true,threadId:'real-thread-test',commandCount:2,containerStopped:true}};}},DISPATCH_QUEUE:{sent:[],async send(body){this.sent.push(body);}}};
+  env.PLANNING_QUEUE={sent:[],async send(body){this.sent.push(body);}};
   const request=(method,path='',body,email='tester@from-trees.com')=>nativeTasksForIdentity(email,method,'/api/tasks'+path,body,env);
   async function create(title='Task'){const id=crypto.randomUUID();assert.equal((await request('POST','',{id,title,instructions:'Write and execute code',data:{project:'example'}})).status,201);return id;}
   const get=async id=>(await (await request('GET','/'+id)).json());
@@ -134,7 +137,7 @@ test('confirmed force runs launch directly up to three and ordinary admission st
   assert.equal((await f.action(second,'force-run',{attempt_id:third,confirmed:true})).status,202);
   const denied=await f.action(overflow,'force-run',{attempt_id:crypto.randomUUID(),confirmed:true});
   assert.equal(denied.status,409);
-  assert.equal((await denied.json()).error.message,'All three runners are in use.');
+  const denial=await denied.json();assert.equal(denial.blocker.reason,'capacity');assert.match(denial.error.message,/availability/);
   assert.deepEqual(launches,[{id:direct,params:{id:direct}},{id:third,params:{id:third}}]);
   assert.deepEqual(f.env.DISPATCH_QUEUE.sent,[{type:'native_codex',taskId:regular}]);
   assert.equal((await f.get(fast)).attempts[0].state,'running');
@@ -476,7 +479,7 @@ test('the scheduled Worker drains native outboxes and discards old GitHub queue 
 });
 
 
-test('Operations tracks only active tasks and published reviews until exact deployment is observed',async t=>{
+test('Operations hides landed reviews while continuing to observe their deployment',async t=>{
   const f=fixture(t);
   const ready=await f.create('Ready');
   await f.action(ready,'ready');
@@ -504,9 +507,8 @@ test('Operations tracks only active tasks and published reviews until exact depl
   const read=async()=>(await (await f.request('GET','/board')).json()).cards;
   assert.equal((await f.request('GET','/board',null,'outsider@example.com')).status,403);
   assert.deepEqual(Object.fromEntries((await read()).map(row=>[row.title,row.lane])),{
-    'Already deployed':'completed','Blocked':'attention','Publication blocked':'attention','Awaiting deployment':'completed','Queued':'in_progress','Ready':'ready',
+    'Draft':'draft','Blocked':'attention','Publication blocked':'attention','Queued':'implementing','Ready':'ready',
   });
-  assert.deepEqual((await read()).find(row=>row.title==='Awaiting deployment').repositoryBinding,'example');
   await worker.scheduled(null,f.env);
   await worker.scheduled(null,f.env);
   const jobs=f.sql.prepare("SELECT id,attempt_id,mode FROM repository_publication_jobs").all();
@@ -701,23 +703,28 @@ test('unknown runners do not starve later retirement checks across reconciliatio
   assert.equal(attempt.state,'blocked');
   assert.equal(JSON.parse(attempt.result_json).runnerRetired,true);
 });
-test('stopped repository runs wait for both credential expiries and get one fresh attempt',async t=>{
+for(const deadline of [false,true])test((deadline?'Timed out':'Exited')+' repository runs wait for both credential expiries and get one fresh attempt',async t=>{
   const {executeStandaloneCodex}=await import('../src/standalone-codex.mjs');
   const {leaseRetryBoundary}=await import('../src/native-recovery.mjs');
   const f=fixture(t),id=await f.create();
   await f.action(id,'ready');await reconcileNativeTasks(f.env);
   const first=(await f.get(id)).attempts[0].id, lease=Date.now()+120000;
   const evidence={leaseExpiresAtMs:lease,capabilityExpiresAtMs:lease+15000,artifactsGrant:'none'};
-  const result={containerStopped:true,containerPoll:{exit:'process_exited'},credentialCheckin:'unconfirmed',credentialRecovery:evidence};
-  const receipt={state:'blocked',reason:'container_process_exited',result};
+  const result={containerStopped:true,deadlineImplementationVerified:deadline,containerPoll:deadline?{exit:'deadline',accepted:true}:{exit:'process_exited'},credentialCheckin:'unconfirmed',credentialRecovery:evidence};
+  const receipt={state:'blocked',reason:deadline?'container_result_timeout':'container_process_exited',result};
   const boundary=Math.floor(evidence.capabilityExpiresAtMs/1000)+1;
   assert.equal(leaseRetryBoundary(receipt),boundary);
+  if(deadline)assert.equal(leaseRetryBoundary({...receipt,result:{...result,deadlineImplementationVerified:false}}),null);
   for(const patch of [{containerStopped:false},{credentialRecovery:undefined},{artifactsCredentialRevocation:'pending'},
     {containerPoll:{exit:'deadline'}},{credentialRecovery:{...evidence,capabilityExpiresAtMs:null}}]){
     assert.equal(leaseRetryBoundary({...receipt,result:{...result,...patch}}),null);
   }
   const requests=[];
-  f.env.CODEX_RUNTIME.execute=async task=>{requests.push(task.taskId);return receipt;};
+  f.env.CODEX_RUNTIME.execute=async task=>{
+    requests.push(task.taskId);
+    if(deadline)f.sql.prepare('INSERT INTO repository_records(key,value) VALUES (?,?)').run('execution:'+task.taskId,JSON.stringify({state:'running',slice:0}));
+    return receipt;
+  };
   const task={repositoryBinding:'metis',logicalTaskId:id,executionSlice:0};
   await executeStandaloneCodex(f.env,first,1,task);
   let detail=await f.get(id);
@@ -740,6 +747,23 @@ test('stopped repository runs wait for both credential expiries and get one fres
   assert.equal(detail.attempts[0].retry_at,null);
   assert.equal(detail.history.filter(event=>event.kind==='retry_scheduled').length,1);
   for(const attempt of detail.attempts)assert.equal(attempt.result.credentialCheckin,'unconfirmed');
+});
+
+test('a lost deadline receipt while publishing keeps the credential evidence and requires reconciliation',async t=>{
+  const {executeStandaloneCodex}=await import('../src/standalone-codex.mjs');
+  const f=fixture(t),id=await f.create();await f.action(id,'ready');await reconcileNativeTasks(f.env);
+  const run=(await f.get(id)).attempts[0].id;
+  const credentialRecovery={leaseExpiresAtMs:Date.now()+5000,capabilityExpiresAtMs:Date.now()+7000,artifactsGrant:'none'};
+  f.sql.prepare('INSERT INTO repository_records(key,value) VALUES (?,?)').run('execution:'+run,JSON.stringify({state:'completed',slice:0}));
+  f.env.CODEX_RUNTIME.execute=async()=>({state:'blocked',reason:'container_result_timeout',result:{
+    containerStopped:true,credentialCheckin:'unconfirmed',credentialRecovery,containerPoll:{exit:'deadline',accepted:true},
+  }});
+  await executeStandaloneCodex(f.env,run,1,{repositoryBinding:'metis',logicalTaskId:id,executionSlice:0});
+  const detail=await f.get(id);
+  assert.equal(detail.task.state,'blocked');
+  assert.equal(detail.attempts[0].retry_at,null);
+  assert.equal(detail.attempts[0].result.deadlineImplementationVerified,false);
+  assert.deepEqual(detail.attempts[0].result.credentialRecovery,credentialRecovery);
 });
 
 test('safe transient receipt backs off durably and recovers with a new attempt; original evidence survives',async t=>{
@@ -1634,7 +1658,7 @@ test('evidence recovery reconciles durable receipts after restart and fences dup
   assert.equal(jobs().length,1);
   const [{id:job}]=jobs();
   const lane=async()=>((await (await f.request('GET','/board')).json()).cards.find(card=>card.id===id)).lane;
-  assert.equal(await lane(),'in_progress');
+  assert.equal(await lane(),'implementing');
   assert.equal((await f.get(id)).task.state,'completed');
 
   const ids=[];
@@ -1713,11 +1737,11 @@ test('a merged review with a failed exact deployment identifies the release owne
   f.sql.prepare("UPDATE standalone_tasks SET state='completed',result_json=? WHERE id=?")
     .run(JSON.stringify({containerStopped:true,repository:{publication}}),run);
   const board=await (await f.request('GET','/board')).json();
-  const card=board.cards.find(card=>card.id===id);
-  assert.equal(card.lane,'completed');
-  assert.equal(card.publication.state,'published');
-  assert.equal(card.publication.detail.evidence.integration.revision,'merge-commit');
-  assert.match(card.publication.detail.requiredAction,/release owner/);
+  assert.equal(board.cards.some(card=>card.id===id),false);
+  const saved=(await f.get(id)).attempts[0].result.repository.publication;
+  assert.equal(saved.state,'published');
+  assert.equal(saved.detail.evidence.integration.revision,'merge-commit');
+  assert.match(saved.detail.requiredAction,/release owner/);
 });
 
 test('a durable completed package recovers an interrupted publication response after verified runner cleanup',async t=>{
@@ -1905,6 +1929,12 @@ test('recovery evidence distinguishes saved source, telemetry, unknown and fresh
   const ambiguous='Cloud runtime: execution_acceptance_ambiguous';
   update({runnerRetired:true},ambiguous);await check('unknown','unknown');
   update(retired,ambiguous);await check('resume_checkpoint','available');
+  save('execution:'+attempt,{state:'running',slice:3,previousCheckpoint:source.changeSet,snapshot:source.snapshot});
+  recovery=await check('resume_checkpoint','available');
+  assert.equal(recovery.checkpoint.executionSlice,2);
+  save('execution:'+attempt,{state:'running',slice:4,previousCheckpoint:source.changeSet,snapshot:source.snapshot});
+  await check('unknown','unknown');
+  save('execution:'+attempt,source);
   assert.equal((await f.get(id)).task.state,'blocked');
   save('checkpoint:'+attempt+':2',{executionSlice:2,status:'started',startedAtMs:100000});
   await check('unknown','unknown');
@@ -2004,13 +2034,13 @@ test('notes survive database reopen and independent concurrent writers preserve 
   assert.equal(rows.filter(n=>n.request_id==='shared-request').length,1);
 });
 
-test('published implementation stays Completed through human review and merge until exact deployment archives once',async t=>{
+test('published implementation leaves the board on integration and archives once on exact deployment',async t=>{
   const f=fixture(t),before=await f.create('Before'),id=await f.create('Implementation'),after=await f.create('After');
   const run=crypto.randomUUID();await f.action(id,'ready');await f.action(id,'start',{attempt_id:run});
   const receipt={review:{id:'review-1',revision:'submitted',url:'https://review.example/1'}};
   const result={taskId:run,containerStopped:true,repository:{binding:'example',publication:{state:'recovering'}}};
   f.sql.prepare("UPDATE standalone_tasks SET state='completed',result_json=? WHERE id=?").run(JSON.stringify(result),run);
-  assert.equal((await (await f.request('GET','/board')).json()).cards.find(c=>c.id===id).lane,'in_progress');
+  assert.equal((await (await f.request('GET','/board')).json()).cards.find(c=>c.id===id).lane,'implementing');
   const observe=async(observation,mode='observe')=>{
     const job=crypto.randomUUID();
     f.sql.prepare('INSERT INTO repository_publication_jobs(id,attempt_id,mode) VALUES (?,?,?)').run(job,run,mode);
@@ -2023,7 +2053,7 @@ test('published implementation stays Completed through human review and merge un
     const detail=await f.get(id),board=await (await f.request('GET','/board')).json();
     assert.equal(detail.task.archived,false);
     assert.equal(board.cards.find(c=>c.id===id).lane,'completed');
-    assert.deepEqual(Object.keys(board.counts),['ready','in_progress','attention','completed']);
+    assert.deepEqual(Object.keys(board.counts),['draft','ready','planning','plan_ready','implementing','attention','completed']);
   };
   await observe({review:{state:'open',approval:'pending'},checks:{state:'pending'},integration:{state:'pending'},deployment:{state:'unknown'}},'publish');
   await active(); // Publication, not execution completion alone, enters Completed.
@@ -2034,7 +2064,10 @@ test('published implementation stays Completed through human review and merge un
   await active();
   for(const deployment of [undefined,{state:'unknown'},{state:'pending',revision:'merge-sha'},{state:'failed',revision:'merge-sha'},{state:'succeeded',revision:'another-sha'}]){
     await observe({review:{state:'integrated'},integration:{state:'integrated',revision:'merge-sha'},deployment});
-    await active(); // A human merge cannot satisfy deployment.
+    assert.equal((await f.get(id)).task.archived,false);
+    const board=await (await f.request('GET','/board')).json();
+    assert.equal(board.cards.some(card=>card.id===id),false);
+    assert.equal(board.counts.completed,0);
   }
   const prior=await f.get(id),orderBefore=(await (await f.request('GET')).json()).order_version;
   const confirmed={review:{state:'integrated'},checks:{state:'succeeded'},integration:{state:'integrated',revision:'merge-sha'},deployment:{state:'succeeded',revision:'merge-sha'}};
@@ -2079,7 +2112,7 @@ test('empty integration revision and non-repository completion do not automatica
   await f.action(id,'ready');await f.action(id,'start',{attempt_id:run});
   f.sql.prepare("UPDATE standalone_tasks SET state='completed',result_json=? WHERE id=?").run(JSON.stringify({containerStopped:true}),run);
   assert.equal((await f.get(id)).task.archived,false);
-  assert.equal((await (await f.request('GET','/board')).json()).cards.some(c=>c.id===id),false);
+  assert.equal((await (await f.request('GET','/board')).json()).cards.find(c=>c.id===id).lane,'completed');
   const publication={state:'published',receipt:{review:{id:'1'}},observation:{review:{state:'integrated'},integration:{state:'integrated',revision:''},deployment:{state:'succeeded',revision:''}}};
   f.sql.prepare('UPDATE standalone_tasks SET result_json=? WHERE id=?').run(JSON.stringify({repository:{publication}}),run);
   assert.equal((await f.get(id)).task.archived,false);
@@ -2166,7 +2199,7 @@ test('live credential wait reaches Operations, task detail and MCP while holding
   const call=async(name,args)=>(await (await chatgptMcp('tester@from-trees.com',{jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}},f.env)).json()).result.structuredContent;
   assert.equal((await call('get_execution_attempt',{task_id:id,attempt_id:attempt})).credentialObservation.phase,'credential_wait');
   assert.equal((await call('get_task',{task_id:id})).attempts[0].credentialObservation.phase,'credential_wait');
-  assert.equal((await call('get_operations_board',{})).lanes.in_progress[0].credential_observation.phase,'credential_wait');
+  assert.equal((await call('get_operations_board',{})).lanes.implementing[0].credential_observation.phase,'credential_wait');
   authorize();await pending;detail=await f.get(id);
   assert.equal(checkouts,1);assert.equal(executions,1);assert.equal(detail.task.state,'completed');
   assert.equal(detail.attempts[0].credential_observation.phase,'credential_granted');
@@ -2195,4 +2228,605 @@ test('a newly available broker session wakes an existing sign-in retry before it
   const detail=await f.get(id);
   assert.equal(detail.attempts.length,2);assert.equal(detail.attempts[0].retry_count,1);
   assert.equal(detail.attempts[1].error,'Cloud runtime: '+reason);
+});
+
+test('production release waits for the current slice, holds its continuation and resumes the same attempt',async t=>{
+  const f=fixture(t),taskId=crypto.randomUUID(),attemptId=crypto.randomUUID();
+  const query=sql=>f.sql.prepare(sql).all();
+  f.env.CODEX_RUNTIME.repositoryCapabilities=async()=>({configured:true});
+  await f.request('POST','',{id:taskId,title:'Drain integration',instructions:'Implement the change',data:{repositoryBinding:'example'}});
+  await f.action(taskId,'ready');
+  assert.equal((await f.action(taskId,'start',{attempt_id:attemptId})).status,202);
+  const slices=[],started=Promise.withResolvers(),finish=Promise.withResolvers();
+  f.env.CODEX_RUNTIME.execute=async task=>{
+    slices.push(task.executionSlice);
+    if(task.executionSlice===0){
+      started.resolve();await finish.promise;
+      return {state:'continuing',reason:'execution_timeout',result:{
+        containerStopped:true,credentialCheckin:'confirmed',artifactsCredentialRevocation:'confirmed'}};
+    }
+    return {state:'blocked',reason:'repository_agent_blocked',result:{containerStopped:true,credentialCheckin:'confirmed'}};
+  };
+  const first=executeNativeAttempt(f.env,attemptId,1,0);await started.promise;
+  await runtimeReleaseGuard('drain','123-1',query,{wait:async()=>{
+    assert.equal(query('SELECT COUNT(*) AS n FROM runtime_release_pending')[0].n,1);
+    finish.resolve();assert.equal(await first,true);
+    await executeNativeAttempt(f.env,attemptId,1,1);
+    assert.deepEqual(slices,[0]);
+    assert.equal((await f.get(taskId)).task.waiting_reason,'runtime_deployment');
+  }});
+  await runtimeReleaseGuard('release','122-1',query);
+  await assert.rejects(runtimeReleaseGuard('drain','124-1',query),/does not own/);
+  await runtimeReleaseGuard('release','123-1',query);
+  f.sql.prepare('UPDATE native_task_attempts SET rpc_retry_at=unixepoch(),sent_at=NULL WHERE id=?').run(attemptId);
+  await flushNativeOutbox(f.env);
+  assert.equal(f.env.DISPATCH_QUEUE.sent.at(-1).taskId,attemptId);
+  await deliver(f,attemptId);
+  assert.deepEqual(slices,[0,1]);
+  assert.equal(query('SELECT COUNT(*) AS n FROM runtime_release_pending')[0].n,0);
+});
+
+test('release hold gates new admissions and expires without a manual restart',async t=>{
+  const f=fixture(t),query=sql=>f.sql.prepare(sql).all();
+  await runtimeReleaseGuard('drain','123-1',query);
+  const id=await f.create();await f.action(id,'ready');
+  await reconcileNativeTasks(f.env);
+  assert.equal((await f.get(id)).task.waiting_reason,'runtime_deployment');
+  assert.equal((await f.action(id,'start',{attempt_id:crypto.randomUUID()})).status,409);
+  f.sql.exec('UPDATE runtime_release_hold SET expires_at=unixepoch()-1');
+  await reconcileNativeTasks(f.env);
+  const detail=await f.get(id);assert.equal(detail.attempts.length,1);
+  assert.equal(f.env.DISPATCH_QUEUE.sent.at(-1).taskId,detail.attempts[0].id);
+});
+
+test('an unconfirmed credential return during the drain stops deployment and preserves the original outcome',async t=>{
+  const f=fixture(t),id=await f.create(),run=crypto.randomUUID(),query=sql=>f.sql.prepare(sql).all();
+  await f.action(id,'ready');await f.action(id,'start',{attempt_id:run});
+  f.sql.prepare("UPDATE standalone_tasks SET state='running',execution_started_at=unixepoch() WHERE id=?").run(run);
+  await assert.rejects(runtimeReleaseGuard('drain','123-1',query,{wait:async()=>{
+    f.sql.prepare("UPDATE standalone_tasks SET state='blocked',result_json=? WHERE id=?").run(
+      JSON.stringify({containerStopped:true,credentialCheckin:'unconfirmed'}),run);
+  }}),/without confirmed credential cleanup/);
+  assert.equal(query("SELECT json_extract(result_json,'$.credentialCheckin') AS outcome FROM standalone_tasks")[0].outcome,'unconfirmed');
+  await runtimeReleaseGuard('release','123-1',query);
+  await runtimeReleaseGuard('drain','124-1',query);
+});
+
+test('first release adopts running work and drains a previously accepted standalone queue message',async t=>{
+  const f=fixture(t,{beforeReleaseGuardMigration(db){
+    const insert=db.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor,execution_started_at) VALUES(?,'task',?,'codex',?)");
+    insert.run('running','running',1);insert.run('queued','queued',null);
+  }});
+  const query=sql=>f.sql.prepare(sql).all();
+  assert.deepEqual(query('SELECT attempt_id FROM runtime_release_pending ORDER BY attempt_id').map(r=>r.attempt_id),['queued','running']);
+  await runtimeReleaseGuard('drain','123-1',query,{wait:async()=>{
+    assert.equal(f.sql.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor) VALUES('new','task','queued','codex')").run().changes,0);
+    assert.equal(f.sql.prepare("UPDATE standalone_tasks SET execution_started_at=unixepoch(),state='running' WHERE id='queued'").run().changes,1);
+    f.sql.prepare("UPDATE standalone_tasks SET state='completed',result_json=? WHERE id IN ('queued','running')").run(
+      JSON.stringify({containerStopped:true,credentialCheckin:'confirmed'}));
+  }});
+  assert.equal(query('SELECT COUNT(*) AS n FROM runtime_release_pending')[0].n,0);
+});
+
+test('a missing receipt keeps the release closed through timeout and an old owner cannot unlock a replacement',async t=>{
+  const f=fixture(t),query=sql=>f.sql.prepare(sql).all();
+  f.sql.exec("INSERT INTO standalone_tasks(id,instructions,state,executor) VALUES('lost','task','queued','codex')");
+  let now=0;
+  await assert.rejects(runtimeReleaseGuard('drain','123-1',query,{now:()=>now,wait:async()=>{
+    f.sql.exec("UPDATE standalone_tasks SET execution_started_at=unixepoch(),state='running' WHERE id='lost'");
+    f.sql.exec("UPDATE standalone_tasks SET state='blocked',error='receipt missing' WHERE id='lost'");
+    now+=47*60_000;
+  }}),/Timed out/);
+  assert.equal(query('SELECT COUNT(*) AS n FROM runtime_release_pending')[0].n,1);
+  f.sql.exec("UPDATE runtime_release_hold SET expires_at=unixepoch()-1");
+  f.env.CODEX_RUNTIME.reconcileStoppedRunner=async()=>null;
+  await reconcileStandaloneReleaseSlots(f.env);
+  assert.equal(query('SELECT COUNT(*) AS n FROM runtime_release_pending')[0].n,1);
+  f.env.CODEX_RUNTIME.reconcileStoppedRunner=async()=>({retrySafe:false});
+  await reconcileStandaloneReleaseSlots(f.env);
+  await runtimeReleaseGuard('drain','124-1',query);
+  await runtimeReleaseGuard('release','123-1',query);
+  assert.equal(query('SELECT owner FROM runtime_release_hold')[0].owner,'124-1');
+});
+
+test('only a completed prior release can hand its unexpired hold to another GitHub attempt',async t=>{
+  const f=fixture(t),query=sql=>f.sql.prepare(sql).all();
+  await runtimeReleaseGuard('drain','123-1',query);
+  await assert.rejects(runtimeReleaseGuard('drain','124-1',query,{previousJobFinished:()=>false}),/does not own/);
+  await runtimeReleaseGuard('drain','124-1',query,{previousJobFinished:prior=>prior==='123-1'});
+  await runtimeReleaseGuard('release','123-1',query);
+  assert.equal(query('SELECT owner FROM runtime_release_hold')[0].owner,'124-1');
+});
+
+for(const extra of [[],['help/article.md','src/shared.ts']])test('a recovered Cabinitron review with '+extra.length+' confirmed extra paths preserves the failed runner and releases dependencies only on exact deployment',async t=>{
+  const f=fixture(t),taskId=await f.create('Recover the plugin catalog'),dependent=await f.create('Follow-up');
+  await f.action(dependent,'dependencies',{dependencies:[taskId]});
+  const attemptId=crypto.randomUUID(),base='a'.repeat(40),head='b'.repeat(40),id='c'.repeat(32),batch='d'.repeat(40);
+  const source={adapter:'artifacts',repository:'from-trees/cabinitron',ref:'main'};
+  f.sql.prepare("UPDATE native_tasks SET phase='ready',data_json=? WHERE id=?").run(JSON.stringify({repositoryBinding:'cabinitron'}),taskId);
+  f.sql.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor,result_json) VALUES(?,'Work','blocked','codex',?)").run(attemptId,JSON.stringify({containerStopped:true,credentialCheckin:'unconfirmed'}));
+  f.sql.prepare('INSERT INTO native_task_attempts(id,task_id,requested_by) VALUES(?,?,?)').run(attemptId,taskId,'tester@from-trees.com');
+  f.sql.prepare('INSERT INTO repository_records(key,value) VALUES(?,?)').run('execution:'+attemptId,JSON.stringify({
+    snapshot:{revision:base,source},previousCheckpoint:{baseRevision:base,source,changes:[{path:'server/mcp.ts'}]}
+  }));
+  const {inspectRecoveredReview,refreshRecoveredReviews}=await import('../src/recovered-cabinitron-review.mjs');
+  const review={id,head,base,branch:'codex/manual',files:['unrelated'],status:'open',description:'https://metis.from-trees.com/tasks/'+taskId};
+  const proof={revision:review},state={main:batch,observedHeads:[head],included:{[batch]:[head]},release:{status:'deployed',version:'v2'},
+    workers:[{versions:[{id:'live',head:batch,percentage:100}]}],checkedAt:new Date().toISOString()};
+  const service={async fetch(request){
+    assert.equal(request.method,'GET');
+    const path=new URL(request.url).pathname;
+    assert.ok(['/reviews/'+id,'/reviews/state'].includes(path));
+    return Response.json(path.endsWith('/state')?state:proof);
+  }};
+  f.env.CODEX_RUNTIME.inspectRecoveredReview=input=>inspectRecoveredReview(service,input);
+  const body={attempt_id:attemptId,review_id:id,review_head:head};
+  assert.equal((await f.action(taskId,'attach-review',body)).status,409);
+  if(extra.length){
+    body.confirmed_extra_paths=extra;
+    review.files=[...extra];
+    assert.equal((await f.action(taskId,'attach-review',body)).status,409);
+    review.files=['server/mcp.ts',...extra];
+    assert.equal((await f.action(taskId,'attach-review',{...body,confirmed_extra_paths:[]})).status,409);
+    assert.equal((await f.action(taskId,'attach-review',{...body,confirmed_extra_paths:[...extra,'server/mcp.ts']})).status,400);
+    assert.equal((await f.action(taskId,'attach-review',{...body,confirmed_extra_paths:[...extra,extra[0]]})).status,400);
+    assert.equal((await f.action(taskId,'attach-review',{...body,confirmed_extra_paths:['../other']})).status,400);
+  }else review.files=['server/mcp.ts'];
+  let planner;
+  if(extra.length){
+    f.env.NATIVE_TASK_PLANNING='required';
+    assert.equal((await f.action(taskId,'unblock',{})).status,200);
+    planner=await import('../src/native-planning.mjs');
+    await planner.reconcilePlanning(f.env);
+    assert.equal((await f.get(taskId)).task.state,'planning');
+    f.sql.prepare("UPDATE native_task_history SET evidence_json=json_set(evidence_json,'$.instructions_revised',1) WHERE task_id=? AND kind='unblocked'").run(taskId);
+    assert.equal((await f.action(taskId,'attach-review',body)).status,409);
+    f.sql.prepare("UPDATE native_task_history SET evidence_json=json_set(evidence_json,'$.instructions_revised',0) WHERE task_id=? AND kind='unblocked'").run(taskId);
+  }
+  assert.equal((await f.action(taskId,'attach-review',{...body,review_head:'f'.repeat(40)})).status,409);
+  assert.equal((await f.action(taskId,'attach-review',body)).status,200);
+  assert.equal((await f.action(taskId,'attach-review',body)).status,200);
+  assert.equal((await f.get(taskId)).task.state,'in_review');
+  if(planner){
+    const run=f.sql.prepare('SELECT id FROM native_planning_runs WHERE task_id=?').get(taskId);
+    await planner.executePlanning(f.env,run.id);
+    await reconcileNativeTasks(f.env);
+    assert.equal((await f.get(taskId)).task.state,'in_review');
+    assert.equal((await f.get(taskId)).attempts.length,1);
+    const board=await (await f.request('GET','/board')).json();
+    assert.equal(board.cards.find(c=>c.id===taskId).lane,'implementing');
+  }
+
+  assert.equal((await f.get(dependent)).dependencies[0].satisfied,0);
+  assert.equal((await f.action(taskId,'unblock',{})).status,409);
+  proof.passed=true;proof.check={status:'complete',output:{status:'passed',base,commit:head,ref:'refs/heads/'+review.branch}};
+  review.status='landed';review.approvedBy='reviewer';
+  async function poll(){
+    f.sql.prepare('UPDATE native_tasks SET review_checked_at=0 WHERE id=?').run(taskId);
+    await refreshRecoveredReviews(f.env);
+  }
+  state.included[batch]=[];await poll();
+  assert.equal((await (await f.request('GET','/board')).json()).cards.some(card=>card.id===taskId),false);
+  assert.equal((await f.get(dependent)).dependencies[0].satisfied,0);
+  state.included[batch]=[head];state.workers[0].versions[0].percentage=50;await poll();
+  assert.equal((await f.get(dependent)).dependencies[0].satisfied,0);
+  state.workers[0].versions[0].percentage=100;await poll();
+  const detail=await f.get(taskId);
+  assert.equal(detail.task.state,'completed');
+  assert.deepEqual(detail.task.recovered_review.confirmedExtraPaths??[],extra);
+  assert.equal(detail.task.recovered_review.deployedRevision,batch);
+  assert.equal(detail.attempts[0].state,'blocked');
+  assert.equal(detail.attempts[0].result.credentialCheckin,'unconfirmed');
+  assert.equal(detail.history.filter(e=>e.kind==='recovered_review_attached').length,1);
+  assert.equal((await f.get(dependent)).dependencies[0].satisfied,1);
+  const {cards}=await (await f.request('GET','/board')).json();
+  assert.equal(cards.some(c=>c.id===taskId),false);
+});
+
+for(const recovered of [false,true])test('Cabinitron siblings pin one '+(recovered?'operator-recovered':'published')+' parent before deployment',async t=>{
+  const f=fixture(t),parent=await f.create('Parent'),run=crypto.randomUUID();
+  const authority={source:{adapter:'artifacts',repository:'from-trees/cabinitron',ref:'main'},remote:'https://example.test/cabinitron.git'};
+  f.env.CODEX_RUNTIME.repositoryCapabilities=async()=>({configured:true,repositoryAuthority:authority});
+  const setBinding=(id,binding)=>f.sql.prepare('UPDATE native_tasks SET data_json=? WHERE id=?').run(JSON.stringify({repositoryBinding:binding}),id);
+  setBinding(parent,'cabinitron');await f.action(parent,'ready');await f.action(parent,'start',{attempt_id:run});
+  const pin={id:'b'.repeat(32),head:'a'.repeat(40)};
+  const receipt={...authority.source,targetRef:'main',taskId:parent,attemptId:run,review:{id:pin.id,revision:pin.head}};
+  f.sql.prepare('UPDATE standalone_tasks SET state=?,result_json=? WHERE id=?').run(recovered?'blocked':'completed',JSON.stringify({
+    containerStopped:true,...(!recovered&&{repository:{publication:{state:'published',receipt}}})}),run);
+  if(recovered)f.sql.prepare('UPDATE native_tasks SET recovered_review_json=? WHERE id=?').run(JSON.stringify({...pin,state:'in_review',attemptId:run}),parent);
+  const other=await f.create('Another prerequisite'),ambiguous=await f.create('Two native prerequisites');
+  setBinding(other,'cabinitron');setBinding(ambiguous,'cabinitron');
+  await f.action(ambiguous,'dependencies',{dependencies:[parent,other]});
+  await f.action(ambiguous,'ready');
+  assert.equal((await f.get(ambiguous)).dependencies.find(d=>d.id===parent).parent_review_id,null);
+  assert.equal((await f.action(ambiguous,'start',{attempt_id:crypto.randomUUID()})).status,409);
+  for(const [name,binding] of [['Foreign','metis'],['First sibling','cabinitron'],['Second sibling','cabinitron']]){
+    const id=await f.create(name),attempt=crypto.randomUUID();
+    setBinding(id,binding);
+    await f.action(id,'dependencies',{dependencies:[parent]});await f.action(id,'ready');
+    const satisfied=(await f.get(id)).dependencies[0].satisfied;
+    const status=(await f.action(id,'start',{attempt_id:attempt})).status;
+    if(binding==='metis'){assert.equal(satisfied,0);assert.equal(status,409);continue;}
+    assert.equal(satisfied,1);assert.equal(status,202);
+    const stored=f.sql.prepare('SELECT repository_authority_json FROM native_task_attempts WHERE id=?').get(attempt);
+    assert.deepEqual(JSON.parse(stored.repository_authority_json),{...authority,parentReview:pin});
+    f.sql.prepare("UPDATE standalone_tasks SET state='completed',result_json=? WHERE id=?").run('{"containerStopped":true}',attempt);
+  }
+});
+
+test('intake finishes on the planning queue while a delivery on the implementation queue is still running',async t=>{
+  const {reconcilePlanning}=await import('../src/native-planning.mjs');
+  const f=fixture(t),implementation=await f.create('Implement cabinet changes'),planning=await f.create('Plan storefront heading');
+  await f.action(implementation,'ready');
+  assert.equal((await f.action(implementation,'start',{attempt_id:crypto.randomUUID()})).status,202);
+  f.env.NATIVE_TASK_PLANNING='required';
+  await f.action(planning,'ready');
+  const entered=Promise.withResolvers(),resume=Promise.withResolvers(),execute=f.env.CODEX_RUNTIME.execute;
+  f.env.CODEX_RUNTIME.execute=async task=>{
+    if(task.verification==='intake_plan_v1'){
+      const receipt=await execute(task);
+      Object.assign(receipt.result,{commandCount:0,credentialCheckin:'confirmed',intake:{decision:'ready',outcome:'Update the storefront heading.',steps:['Change the heading text in the storefront.'],checks:['Verify the heading on the storefront page.'],questions:[]}});
+      return receipt;
+    }
+    entered.resolve();await resume.promise;return execute(task);
+  };
+  const deliver=(queue,body)=>worker.queue({queue,messages:[{body,attempts:1,ack(){},retry(){assert.fail('unexpected retry');}}]},f.env);
+  const implementing=deliver('metis-dispatch',f.env.DISPATCH_QUEUE.sent[0]);
+  try{
+    await entered.promise;
+    await reconcilePlanning(f.env);
+    await deliver('metis-planning',f.env.PLANNING_QUEUE.sent[0]);
+    assert.equal((await f.get(planning)).task.state,'plan_ready');
+    assert.equal((await f.get(implementation)).attempts[0].state,'running');
+  }finally{resume.resolve();await implementing;}
+});
+
+test('intake posts one plan, permits concurrent implementation and planning, and replans clarified work',async t=>{
+  const {reconcilePlanning,executePlanning}=await import('../src/native-planning.mjs');
+  const f=fixture(t);f.env.NATIVE_TASK_PLANNING='required';f.env.REPOSITORY_EXECUTION={create:async()=>{}};
+  const [a,b]=await Promise.all(['Update storefront heading','Update ambiguous copy'].map(f.create));
+  for(const id of [a,b])await f.action(id,'ready');
+  await f.env.DB.prepare("INSERT INTO native_task_notes(task_id,author_id,author_type,request_id,body) VALUES (?,'runner','agent',?,'72 targeted checks passed on the saved edits')").bind(a,crypto.randomUUID()).run();
+  const decision={decision:'ready',outcome:'Storefront displays the specified heading.',steps:['Replace the homepage heading with the requested copy.'],checks:['Check the heading text in the rendered storefront.'],questions:[]};
+  const unclear={decision:'blocked',outcome:'Two headings match the request.',steps:[],checks:[],questions:['Which heading should change?']};
+  let answer=decision,implementationPlan;
+  f.env.CODEX_RUNTIME.execute=async task=>{
+    if(task.verification==='intake_plan_v1'){
+      // Match the owning task separately since fixture briefs may share text.
+      const owner=f.sql.prepare('SELECT task_id FROM native_planning_runs WHERE id=?').get(task.taskId);
+      assert.deepEqual(task.planningContext.recentImplementationNotes,owner.task_id===a?['72 targeted checks passed on the saved edits']:[]);
+    }
+    if(task.verification!=='intake_plan_v1')implementationPlan=task.executionPlan;
+    return {state:'completed',result:{operation:'codex_exec',taskId:task.taskId,billingMode:'included_subscription',exitCode:0,threadId:'fixture',turnCompleted:true,
+      commandCount:task.verification==='intake_plan_v1'?0:1,intake:answer,containerStopped:true,credentialCheckin:'confirmed'}};
+  };
+  await Promise.all([reconcilePlanning(f.env),reconcilePlanning(f.env)]);
+  const plans=()=>f.sql.prepare('SELECT id,task_id FROM native_planning_runs ORDER BY rowid').all();
+  assert.equal(plans().length,1);
+  const first=plans()[0],secondTask=first.task_id===a?b:a;
+  assert.equal((await f.get(first.task_id)).task.state,'planning');
+  assert.ok(f.env.PLANNING_QUEUE.sent.some(message=>message.taskId===first.id));
+  assert.equal(f.env.DISPATCH_QUEUE.sent.some(message=>message.type==='native_planning'),false);
+  // An in-flight message on the previous queue may race a redelivery on the new queue.
+  const delivery=()=>({body:{type:'native_planning',taskId:first.id},attempts:1,ack(){},retry(){assert.fail('unnecessary retry');}});
+  await Promise.all(['metis-dispatch','metis-planning'].map(queue=>worker.queue({queue,messages:[delivery()]},f.env)));
+
+  const notes=id=>f.sql.prepare("SELECT body FROM native_task_notes WHERE task_id=? AND author_id='intake-planner' ORDER BY sequence").all(id);
+  assert.equal(notes(first.task_id).length,1);assert.match(notes(first.task_id)[0].body,/Acceptance checks/);
+  await reconcilePlanning(f.env);
+  await reconcileNativeTasks(f.env);
+  const second=plans()[1],implementation=(await f.get(first.task_id)).attempts[0];
+  assert.equal(second.task_id,secondTask);
+  assert.equal((await f.get(secondTask)).task.state,'planning');
+  assert.equal(implementation.state,'queued');
+  answer=unclear;await executePlanning(f.env,second.id);
+  const detail=(await f.get(secondTask)).task;
+  assert.equal(detail.state,'blocked');assert.deepEqual(detail.tags,['blocked: planning']);assert.match(notes(secondTask)[0].body,/Which heading/);
+  assert.deepEqual((await f.get(secondTask)).attempts,[]);
+  await f.action(secondTask,'unblock',{instructions:'Update the headline on the contact page.'});
+  answer=decision;await reconcilePlanning(f.env);
+  await executePlanning(f.env,plans().at(-1).id);
+  assert.equal((await f.get(secondTask)).task.state,'plan_ready');
+  assert.equal((await f.action(secondTask,'force-run',{confirmed:true,attempt_id:crypto.randomUUID()})).status,409);
+  await executeNativeAttempt(f.env,implementation.id,1);
+  assert.equal(implementationPlan,notes(first.task_id)[0].body);
+  await reconcileNativeTasks(f.env);
+  const next=(await f.get(secondTask)).attempts[0];assert.equal(next.state,'queued');
+  const planner=f.env.CODEX_RUNTIME.execute;
+  f.env.CODEX_RUNTIME.execute=async()=>({state:'blocked',reason:'task_agent_blocked',result:{containerStopped:true,credentialCheckin:'confirmed'}});
+  await executeNativeAttempt(f.env,next.id,1);
+  f.env.CODEX_RUNTIME.execute=planner;
+  assert.deepEqual((await f.get(secondTask)).task.tags,['blocked: implementing']);
+  assert.equal(notes(secondTask).length,2);
+  await f.action(secondTask,'unblock');
+  assert.equal((await f.get(secondTask)).task.state,'ready');
+  answer={decision:'keep',outcome:'The implementation failure did not change the requested heading.',steps:[],checks:[],questions:[]};
+  const originalPlan=notes(secondTask)[1].body;
+  await reconcilePlanning(f.env);
+  await executePlanning(f.env,plans().at(-1).id);
+  assert.equal((await f.get(secondTask)).task.state,'plan_ready');
+  assert.equal((await f.get(secondTask)).task.execution_plan,originalPlan);
+  assert.match(notes(secondTask).at(-1).body,/Execution plan unchanged/);
+});
+
+test('an unusable plan blocks intake, while a transient broker wait frees the planning slot for another task',async t=>{
+  const {executePlanning,reconcilePlanning}=await import('../src/native-planning.mjs');
+  const f=fixture(t);f.env.NATIVE_TASK_PLANNING='required';
+  for(const title of ['One','Two']){const id=await f.create(title);await f.action(id,'ready');}
+  await reconcilePlanning(f.env);
+  const run=()=>f.sql.prepare('SELECT id,task_id FROM native_planning_runs ORDER BY rowid DESC LIMIT 1').get();
+  const first=run();
+  f.env.CODEX_RUNTIME.execute=async()=>({state:'blocked',reason:'credential_pool_busy',result:{containerStopped:true,credentialWait:{outcome:'credential_pool_busy'}}});
+  await executePlanning(f.env,first.id);
+  assert.equal((await f.get(first.task_id)).task.state,'ready');
+  await reconcilePlanning(f.env);
+  const second=run();assert.notEqual(second.task_id,first.task_id);
+  f.env.CODEX_RUNTIME.execute=async()=>({state:'completed',result:{operation:'codex_exec',taskId:second.id,billingMode:'included_subscription',
+    exitCode:0,turnCompleted:true,commandCount:0,threadId:'fixture',containerStopped:true,credentialCheckin:'confirmed',
+    intake:{decision:'ready',outcome:'Implement the task',steps:['Implement it'],checks:['Run tests'],questions:[]}}});
+  await executePlanning(f.env,second.id);
+  assert.deepEqual((await f.get(second.task_id)).task.tags,['blocked: planning']);
+  assert.equal((await f.get(second.task_id)).attempts.length,0);
+});
+
+test('an ordinary completed receipt on a planning run gets one fresh planner after verified cleanup',async t=>{
+  const {reconcilePlanning,executePlanning}=await import('../src/native-planning.mjs');
+  const f=fixture(t);f.env.NATIVE_TASK_PLANNING='required';
+  const id=await f.create('Change the heading');await f.action(id,'ready');
+  f.env.CODEX_RUNTIME.execute=async task=>({state:'completed',result:{operation:'codex_exec',taskId:task.taskId,
+    billingMode:'included_subscription',exitCode:0,threadId:'old-runner',turnCompleted:true,commandCount:1,
+    finalMessage:'A regular task receipt',containerStopped:true,credentialCheckin:'confirmed'}});
+  const deliver=async()=>{
+    await reconcilePlanning(f.env);
+    const run=f.sql.prepare('SELECT planning_run_id FROM native_tasks WHERE id=?').get(id).planning_run_id;
+    assert.ok(run);await executePlanning(f.env,run);return run;
+  };
+  const first=await deliver();
+  assert.equal((await f.get(id)).task.state,'ready');
+  assert.equal((await f.get(id)).task.execution_plan,null);
+  f.sql.prepare('UPDATE native_tasks SET planning_retry_at=0 WHERE id=?').run(id);
+  assert.notEqual(await deliver(),first);
+  const task=(await f.get(id)).task;
+  assert.equal(task.state,'blocked');
+  assert.match(task.blocker.reason,/without an intake decision/);
+});
+
+test('planning supplies a pinned dependency to implementation and blocks unavailable contracts at intake',async t=>{
+  const {reconcilePlanning,executePlanning}=await import('../src/native-planning.mjs');
+  const f=fixture(t);
+  f.env.NATIVE_TASK_PLANNING='required';
+  const url='https://github.com/from-trees/ctron-parametric-object/tree/main/proposals/parametric-folds';
+  const source={repository:'from-trees/ctron-parametric-object',url,commit:'a'.repeat(40),files:[{path:'proposals/parametric-folds/schema.json',content:'{"version":2}'}]};
+  let reads=0,plannerCalls=0,implementation;
+  f.env.CODEX_RUNTIME.readPlanningReferences=async links=>{
+    assert.deepEqual(links,[url]);reads++;
+    return reads===1?{references:[source]}:{error:url+' — GitHub returned HTTP 404.'};
+  };
+  f.env.CODEX_RUNTIME.execute=async task=>{
+    const planning=task.verification==='intake_plan_v1';
+    if(planning){assert.deepEqual(task.planningContext.githubReferences,[source]);plannerCalls++;}
+    else implementation=task;
+    return {state:'completed',result:{operation:'codex_exec',taskId:task.taskId,billingMode:'included_subscription',exitCode:0,threadId:'fixture',turnCompleted:true,
+      commandCount:planning?0:1,containerStopped:true,credentialCheckin:'confirmed',
+      intake:{decision:'ready',outcome:'Implement the v2 contract.',steps:['Validate the supplied schema.'],checks:['An invalid version is rejected.'],questions:[]}}};
+  };
+  for(const ok of [true,false]){
+    const task=await f.create();
+    f.sql.prepare('UPDATE native_tasks SET instructions=? WHERE id=?').run('Implement '+url,task);
+    await f.action(task,'ready');
+    await reconcilePlanning(f.env);
+    const run=f.sql.prepare('SELECT planning_run_id AS id FROM native_tasks WHERE id=?').get(task);
+    await executePlanning(f.env,run.id);
+    await executePlanning(f.env,run.id);
+    await reconcileNativeTasks(f.env);
+    const detail=await f.get(task);
+    if(ok){
+      const attempt=detail.attempts[0];
+      await executeNativeAttempt(f.env,attempt.id,1);
+      assert.deepEqual(implementation.githubReferences,[source]);
+      assert.match(implementation.executionPlan,new RegExp(source.commit));
+    }else{
+      assert.equal(detail.task.state,'blocked');
+      assert.equal(detail.attempts.length,0);
+      assert.match(detail.task.scheduling_blocker_json??JSON.stringify(detail.task),/HTTP 404/);
+    }
+  }
+  assert.equal(reads,2);assert.equal(plannerCalls,1);
+});
+
+const manualPlanDecision={decision:'ready',outcome:'Storefront displays the specified heading.',steps:['Replace the homepage heading with the requested copy.'],checks:['Check the heading text in the rendered storefront.'],questions:[]};
+function manualPlanner(f,{fail=false}={}){
+  f.env.NATIVE_TASK_PLANNING='required';
+  f.env.REPOSITORY_EXECUTION={create:async()=>{}};
+  f.env.CODEX_RUNTIME.execute=async task=>fail
+    ?{state:'blocked',reason:'task_agent_blocked',result:{containerStopped:true,credentialCheckin:'confirmed'}}
+    :{state:'completed',result:{operation:'codex_exec',taskId:task.taskId,billingMode:'included_subscription',exitCode:0,threadId:'fixture',turnCompleted:true,
+      commandCount:0,intake:manualPlanDecision,containerStopped:true,credentialCheckin:'confirmed'}};
+}
+test('Cabinitron #51: manual Ready without a plan immediately plans and continues once despite scheduler and delivery races',async t=>{
+  const {reconcilePlanning,executePlanning}=await import('../src/native-planning.mjs');
+  const f=fixture(t);manualPlanner(f);
+  const id=await f.create('Cabinitron task #51');await f.action(id,'ready');
+  const request=crypto.randomUUID(),version=(await f.get(id)).task.version;
+  const responses=await Promise.all([
+    f.request('POST',`/${id}/force-run`,{version,confirmed:true,attempt_id:request}),
+    reconcilePlanning(f.env),reconcileNativeTasks(f.env),
+    f.request('POST',`/${id}/force-run`,{version,confirmed:true,attempt_id:request})
+  ]);
+  assert.equal(responses[0].status,202);assert.equal(responses[3].status,202);
+  const started=await responses[0].json();assert.equal(started.stage,'planning');assert.equal(started.status,'queued');assert.ok(started.planning_run_id);assert.equal(started.attempt_id,undefined);
+  assert.ok(f.env.PLANNING_QUEUE.sent.some(m=>m.type==='native_planning'));
+  assert.equal(f.env.DISPATCH_QUEUE.sent.some(m=>m.type==='native_planning'),false);
+  assert.equal(f.sql.prepare('SELECT count(*) AS n FROM native_planning_runs').get().n,1);
+  const planning=started.planning_run_id;
+  await Promise.all([executePlanning(f.env,planning),executePlanning(f.env,planning)]);
+  // No scheduler tick is needed for immediate implementation.
+  assert.equal((await f.get(id)).attempts.length,1);assert.equal((await f.get(id)).attempts[0].state,'running');
+  await Promise.all([reconcileNativeTasks(f.env),executePlanning(f.env,planning),reconcilePlanning(f.env)]);
+  assert.equal((await f.get(id)).attempts.length,1);
+  const replay=await (await f.request('POST',`/${id}/force-run`,{version,confirmed:true,attempt_id:request})).json();
+  assert.equal(replay.stage,'implementation');assert.equal(replay.status,'running');assert.equal(replay.attempt_id,request);
+});
+
+test('manual Ready with plan dispatches implementation directly and reports its actual stage',async t=>{
+  const f=fixture(t);manualPlanner(f);const id=await f.create();await f.action(id,'ready');
+  f.sql.prepare('UPDATE native_tasks SET execution_plan=? WHERE id=?').run('Published plan',id);
+  const response=await f.action(id,'force-run',{confirmed:true,attempt_id:crypto.randomUUID()});
+  assert.equal(response.status,202);const body=await response.json();assert.equal(body.stage,'implementation');assert.equal(body.status,'running');
+  assert.equal(f.sql.prepare('SELECT count(*) AS n FROM native_planning_runs').get().n,0);
+});
+
+test('manual start adopts scheduler intake already in flight and continues it immediately',async t=>{
+  const {reconcilePlanning,executePlanning}=await import('../src/native-planning.mjs');
+  const f=fixture(t);manualPlanner(f);const id=await f.create();await f.action(id,'ready');
+  await reconcilePlanning(f.env);
+  const scheduled=(await f.get(id)).task.planning_run_id;
+  const request=crypto.randomUUID();
+  const admitted=await (await f.action(id,'start',{attempt_id:request})).json();
+  assert.equal(admitted.stage,'planning');assert.equal(admitted.planning_run_id,scheduled);
+  assert.equal(f.sql.prepare('SELECT count(*) AS n FROM native_planning_runs').get().n,1);
+  await Promise.all([executePlanning(f.env,scheduled),executePlanning(f.env,scheduled),reconcileNativeTasks(f.env)]);
+  const attempts=(await f.get(id)).attempts;
+  assert.equal(attempts.length,1);assert.equal(attempts[0].id,request);assert.equal(attempts[0].state,'queued');
+  await Promise.all([executePlanning(f.env,scheduled),reconcilePlanning(f.env),reconcileNativeTasks(f.env)]);
+  assert.equal((await f.get(id)).attempts.length,1);
+});
+
+test('manual planner failure stops continuation, preserves actionable blocker, and retries only after Unblock',async t=>{
+  const {executePlanning}=await import('../src/native-planning.mjs');
+  const f=fixture(t);manualPlanner(f,{fail:true});const id=await f.create();await f.action(id,'ready');
+  const request=crypto.randomUUID();const started=await (await f.action(id,'start',{attempt_id:request})).json();
+  await executePlanning(f.env,started.planning_run_id);
+  const failed=await (await f.action(id,'start',{attempt_id:request})).json();
+  assert.equal(failed.status,'blocked');assert.equal(failed.stage,'planning');assert.match(failed.blocker.required_intervention,/unblock/i);
+  assert.equal((await f.get(id)).attempts.length,0);
+  await f.action(id,'unblock');manualPlanner(f);
+  assert.equal((await (await f.action(id,'start',{attempt_id:request})).json()).status,'stopped');
+  const retry=await (await f.action(id,'start',{attempt_id:crypto.randomUUID()})).json();
+  await executePlanning(f.env,retry.planning_run_id);
+  assert.equal((await f.get(id)).attempts.length,1);assert.equal((await f.get(id)).attempts[0].state,'queued');
+  await executePlanning(f.env,started.planning_run_id);
+  assert.equal((await f.get(id)).attempts.length,1);
+});
+
+test('manual planning reports blocked dependencies, and continuation rechecks dependencies and capacity',async t=>{
+  const {executePlanning}=await import('../src/native-planning.mjs');
+  const f=fixture(t);manualPlanner(f);const parent=await f.create(),id=await f.create();
+  await f.action(id,'dependencies',{dependencies:[parent]});await f.action(id,'ready');
+  let response=await f.action(id,'start',{attempt_id:crypto.randomUUID()});assert.equal(response.status,409);
+  assert.equal((await response.json()).blocker.reason,'dependencies');assert.equal((await f.get(id)).task.waiting_reason,'dependencies');
+  assert.equal(f.sql.prepare('SELECT count(*) AS n FROM native_planning_runs').get().n,0);
+  // Satisfy then regress a dependency while planning is in flight.
+  const run=crypto.randomUUID();f.sql.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor,result_json) VALUES (?,'parent','completed','codex','{}')").run(run);
+  f.sql.prepare("INSERT INTO native_task_attempts(id,task_id,requested_by) VALUES (?,?,'fixture')").run(run,parent);
+  const request=crypto.randomUUID(),started=await (await f.action(id,'start',{attempt_id:request})).json();
+  f.sql.prepare("UPDATE standalone_tasks SET state='blocked' WHERE id=?").run(run);
+  await executePlanning(f.env,started.planning_run_id);
+  assert.equal((await f.get(id)).attempts.length,0);
+  response=await f.action(id,'start',{attempt_id:request});assert.equal((await response.json()).blocker.reason,'dependencies');
+  f.sql.prepare("UPDATE standalone_tasks SET state='completed' WHERE id=?").run(run);
+  await reconcileNativeTasks(f.env);assert.equal((await f.get(id)).attempts.length,1);
+});
+
+test('MCP start reports planning and continuation stages and actionable dependency blockers',async t=>{
+  const {executePlanning}=await import('../src/native-planning.mjs');
+  const f=fixture(t);manualPlanner(f);const id=await f.create();await f.action(id,'ready');
+  const args={task_id:id,version:(await f.get(id)).task.version,request_id:crypto.randomUUID()};
+  const call=async arguments_=>(await (await chatgptMcp('tester@from-trees.com',{jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'start_task_execution',arguments:arguments_}},f.env)).json()).result;
+  const planning=await call(args);assert.equal(planning.isError,undefined);assert.equal(planning.structuredContent.stage,'planning');assert.equal(planning.structuredContent.attemptUrl,undefined);
+  await executePlanning(f.env,planning.structuredContent.planning_run_id);
+  const implementation=await call(args);assert.equal(implementation.structuredContent.stage,'implementation');assert.equal(implementation.structuredContent.status,'queued');assert.match(implementation.structuredContent.attemptUrl,new RegExp(args.request_id));
+  const child=await f.create();await f.action(child,'dependencies',{dependencies:[id]});await f.action(child,'ready');
+  const blocked=await call({task_id:child,version:(await f.get(child)).task.version,request_id:crypto.randomUUID()});
+  assert.equal(blocked.isError,true);assert.equal(blocked.structuredContent.stage,'planning');assert.equal(blocked.structuredContent.blocker.reason,'dependencies');assert.match(blocked.structuredContent.error.message,/dependencies/);
+});
+
+test('manual continuation waits for implementation capacity and runtime deployment without losing intent',async t=>{
+  const {executePlanning,reconcilePlanning}=await import('../src/native-planning.mjs');
+  const f=fixture(t);manualPlanner(f);const id=await f.create();await f.action(id,'ready');
+  const request=crypto.randomUUID(),started=await (await f.action(id,'force-run',{confirmed:true,attempt_id:request})).json();
+  const busy=crypto.randomUUID();f.sql.prepare("INSERT INTO standalone_tasks(id,instructions,state,executor) VALUES (?,'busy','running','codex')").run(busy);
+  await executePlanning(f.env,started.planning_run_id);
+  assert.equal((await f.get(id)).attempts.length,0);assert.equal((await f.get(id)).task.waiting_reason,'capacity');
+  const replay=await (await f.action(id,'force-run',{confirmed:true,attempt_id:request})).json();assert.equal(replay.stage,'implementation');assert.equal(replay.status,'waiting');assert.equal(replay.blocker.reason,'capacity');
+  f.sql.prepare("UPDATE standalone_tasks SET state='completed' WHERE id=?").run(busy);
+  f.sql.prepare("INSERT INTO runtime_release_hold(singleton,owner,expires_at) VALUES(1,'fixture',unixepoch()+600)").run();
+  await reconcilePlanning(f.env);assert.equal((await f.get(id)).attempts.length,0);assert.equal((await f.get(id)).task.waiting_reason,'runtime_deployment');
+  f.sql.prepare('DELETE FROM runtime_release_hold').run();
+  await Promise.all([reconcilePlanning(f.env),reconcileNativeTasks(f.env)]);
+  assert.equal((await f.get(id)).attempts.length,1);assert.equal((await f.get(id)).attempts[0].force_immediate,1);
+});
+
+test('published plan manual and scheduler admission races create one implementation and no planner',async t=>{
+  const f=fixture(t);manualPlanner(f);const id=await f.create();await f.action(id,'ready');
+  f.sql.prepare('UPDATE native_tasks SET execution_plan=? WHERE id=?').run('Published plan',id);
+  const version=(await f.get(id)).task.version;
+  await Promise.all([reconcileNativeTasks(f.env),
+    f.request('POST',`/${id}/force-run`,{version,confirmed:true,attempt_id:crypto.randomUUID()}),
+    f.request('POST',`/${id}/start`,{version,attempt_id:crypto.randomUUID()})]);
+  assert.equal((await f.get(id)).attempts.length,1);
+  assert.equal(f.sql.prepare('SELECT count(*) AS n FROM native_planning_runs').get().n,0);
+});
+
+test('scheduled intake waits for an upstream implementation and admits other Ready work',async t=>{
+  const {reconcilePlanning}=await import('../src/native-planning.mjs');
+  const f=fixture(t);manualPlanner(f);
+  const parent=await f.create('Design shared warning controls');
+  const child=await f.create('Use the published warning controls');
+  const other=await f.create('Unrelated eligible work');
+  await f.action(child,'dependencies',{dependencies:[parent]});
+  await f.action(child,'ready');await f.action(other,'ready');await reconcilePlanning(f.env);
+  assert.equal((await f.get(child)).task.state,'ready');
+  assert.equal((await f.get(child)).task.planning_run_id,null);
+  assert.ok((await f.get(other)).task.planning_run_id);
+});
+test('manual transient planning retry retains continuation and queue send failures recover through the outbox',async t=>{
+  const {executePlanning,reconcilePlanning}=await import('../src/native-planning.mjs');
+  const f=fixture(t);manualPlanner(f);const id=await f.create();await f.action(id,'ready');
+  const send=f.env.PLANNING_QUEUE.send;
+  f.env.PLANNING_QUEUE.send=async()=>{throw Error('queue unavailable');};
+  const request=crypto.randomUUID(),started=await (await f.action(id,'start',{attempt_id:request})).json();
+  assert.ok(started.planning_run_id);assert.equal((await f.get(id)).attempts.length,0);
+  f.env.PLANNING_QUEUE.send=send;await reconcilePlanning(f.env);
+  assert.ok(f.env.PLANNING_QUEUE.sent.some(m=>m.taskId===started.planning_run_id));
+  f.env.CODEX_RUNTIME.execute=async()=>({state:'blocked',reason:'credential_pool_busy',result:{containerStopped:true,credentialWait:{outcome:'credential_pool_busy'}}});
+  await executePlanning(f.env,started.planning_run_id);
+  const wait=await (await f.action(id,'start',{attempt_id:request})).json();assert.equal(wait.status,'waiting');assert.equal(wait.blocker.reason,'service_retry');
+  assert.equal((await f.get(id)).attempts.length,0);
+  f.sql.prepare('UPDATE native_tasks SET planning_retry_at=unixepoch()-1 WHERE id=?').run(id);
+  manualPlanner(f);await Promise.all([reconcilePlanning(f.env),reconcilePlanning(f.env)]);
+  const retry=(await f.get(id)).task.planning_run_id;assert.notEqual(retry,started.planning_run_id);
+  await executePlanning(f.env,retry);
+  assert.equal((await f.get(id)).attempts.length,1);assert.equal((await f.get(id)).attempts[0].id,request);
+});
+
+test('a retired ambiguous GitHub run adopts only its verified publisher review and tracks its exact deployment',async t=>{
+  const {observeRetiredGithubReviews}=await import('../src/retired-github-reviews.mjs');
+  const f=fixture(t),id=await f.create(),run=crypto.randomUUID();
+  await f.action(id,'ready');await f.action(id,'start',{attempt_id:run});
+  const original=JSON.stringify({runnerRetired:true,credentialCheckin:'unconfirmed'});
+  f.sql.prepare("UPDATE standalone_tasks SET state='blocked',error='Cloud runtime: execution_acceptance_ambiguous',result_json=? WHERE id=?").run(original,run);
+  const head='1'.repeat(40),merge='2'.repeat(40),base='3'.repeat(40);
+  const source={adapter:'github',repository:'example/project',ref:'main'};
+  const common={taskId:id,attemptId:run,changeId:id,operation:'create',idempotencyKey:'metis-review-'+'a'.repeat(64),changeSetDigest:'b'.repeat(64)};
+  const intent={...common,snapshot:{source,revision:base}};
+  const receipt={version:1,...common,adapter:'github',repository:source.repository,targetRef:'main',baseRevision:base,parentIdempotencyKey:null,
+    review:{id:'12',url:'https://github.com/example/project/pull/12',revision:head}};
+  const save=f.sql.prepare('INSERT OR REPLACE INTO repository_records(key,value) VALUES (?,?)');
+  save.run('execution:'+run,JSON.stringify({state:'completed',intent}));
+  const publish=r=>save.run('publication:'+common.idempotencyKey,JSON.stringify({receipt:r}));
+  const poll=async()=>{f.sql.prepare('UPDATE native_tasks SET review_checked_at=NULL WHERE id=?').run(id);await observeRetiredGithubReviews(f.env);return (await f.get(id)).task;};
+  let calls=0,integrated=false,wrong=false;
+  f.env.CODEX_RUNTIME.observeRecordedGithubReview=async(binding,input)=>{
+    calls++;assert.deepEqual(input.publication,receipt);
+    return {version:1,review:{id:'12',revision:head,state:integrated?'integrated':'open',approval:'unknown'},
+      checks:{state:'passed',revision:head},integration:{state:integrated?'integrated':'not_integrated',revision:integrated?merge:null},
+      deployment:{state:integrated?'succeeded':'not_started',revision:integrated?(wrong?head:merge):null}};
+  };
+  publish({...receipt,attemptId:crypto.randomUUID()});
+  assert.equal((await poll()).state,'blocked');assert.equal(calls,0);
+  publish(receipt);assert.equal((await poll()).state,'in_review');assert.equal(calls,1);
+  integrated=true;wrong=true;assert.equal((await poll()).state,'in_review');
+  wrong=false;const done=await poll();assert.equal(done.state,'completed');assert.equal(done.recovered_review.deployedRevision,merge);
+  assert.equal(f.sql.prepare('SELECT result_json FROM standalone_tasks WHERE id=?').get(run).result_json,original);
 });

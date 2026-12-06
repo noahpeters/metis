@@ -20,7 +20,7 @@ async function fixture(t,kind='github',repository='example/project'){
   const fetchImpl=async(url,options={})=>{
     const u=new URL(url),body=options.body?JSON.parse(options.body):null;let data;
     if(kind==='github'){
-      if(u.pathname==='/repos/example/project')data={private:false,full_name:source.repository};
+      if(u.pathname==='/repos/'+source.repository)data={private:false,full_name:source.repository};
       else if(u.pathname.endsWith('/pulls')&&options.method==='POST') {createCalls++;const head=git(root,'--git-dir='+origin,'rev-parse','refs/heads/'+body.head);const row={number:1,head:{sha:head,ref:body.head,repo:{full_name:source.repository}},base:{ref:body.base},state:'open',merged:false,html_url:'https://github.com/example/project/pull/1',body:body.body};reviews.push(row);if(loseCreate){loseCreate=false;throw Error('lost response');}data=row;}
       else if(/\/pulls$/.test(u.pathname))data=reviews.map(r=>({...r,head:{...r.head,sha:git(root,'--git-dir='+origin,'rev-parse','refs/heads/'+r.head.ref)}}));
       else if(/\/pulls\/1$/.test(u.pathname)){const row=reviews[0];data={...row,head:{...row.head,sha:git(root,'--git-dir='+origin,'rev-parse','refs/heads/'+row.head.ref)}};}
@@ -29,9 +29,9 @@ async function fixture(t,kind='github',repository='example/project'){
       else if(u.pathname.endsWith('/check-runs'))data={total_count:1,check_runs:[{status:'completed',conclusion:'success'}]};
       else throw Error('unexpected '+u.pathname);
     } else {
-      if(u.pathname==='/api/operator/reviews'&&options.method==='POST'){createCalls++;data={id:'a'.repeat(32),head:body.head,base:body.base,branch:body.branch,status:'open',description:body.description,approvedBy:null};reviews.push(data);}
+      if(u.pathname==='/api/operator/reviews'&&options.method==='POST'){createCalls++;data={id:'a'.repeat(32),head:body.head,base:body.base,parentId:body.parentId,branch:body.branch,status:'open',description:body.description,approvedBy:null};reviews.push(data);}
       else if(u.pathname==='/api/operator/reviews')data=reviews;
-      else if(u.pathname==='/api/operator/reviews/'+'a'.repeat(32))data={revision:reviews[0],check:{status:'running'},passed:false};
+      else if(u.pathname.startsWith('/api/operator/reviews/'))data={revision:reviews.find(r=>r.id===u.pathname.split('/').at(-1)),check:{status:'running'},passed:false};
       else throw Error('unexpected '+u.pathname);
     }
     return new Response(JSON.stringify(data),{headers:{'content-type':'application/json'}});
@@ -85,6 +85,24 @@ test('affected-test Git baseline has the pinned revision and no remote or captur
   assert.equal(git(f.workspace,'diff','--name-only','HEAD'),'app.txt');
   const {changeSet}=await adapter.collect({snapshot,workspaceHandle:f.workspace});
   assert.deepEqual(changeSet.changes.map(change=>change.path),['app.txt','ui.css']);
+});
+test('FTOPS migration checks distinguish edits and new migrations on the pinned local baseline',async t=>{
+  const f=await fixture(t,'github','noahpeters/ftops');
+  const migrations='apps/api/migrations';
+  await mkdir(join(f.seed,migrations),{recursive:true});
+  await writeFile(join(f.seed,migrations,'001.sql'),'select 1;');
+  git(f.seed,'add',migrations);git(f.seed,'commit','-m','seed migration');git(f.seed,'push','origin','main');
+  const adapter=createGitHubAdapter({...f.config,localBaseline:true});
+  const snapshot=await adapter.resolve({source:f.source});
+  await adapter.prepare({snapshot,workspaceHandle:f.workspace});
+  assert.equal(git(f.workspace,'rev-parse','HEAD'),snapshot.revision);
+  assert.equal(git(f.workspace,'remote'),'');
+  assert.equal(git(f.workspace,'status','--porcelain=1',migrations),'');
+  await writeFile(join(f.workspace,migrations,'001.sql'),'select 2;');
+  await writeFile(join(f.workspace,migrations,'002.sql'),'select 3;');
+  assert.equal(git(f.workspace,'status','--porcelain=1',migrations),'M '+migrations+'/001.sql\n?? '+migrations+'/002.sql');
+  const {changeSet}=await adapter.collect({snapshot,workspaceHandle:f.workspace});
+  assert.deepEqual(changeSet.changes.map(change=>change.path),[migrations+'/001.sql',migrations+'/002.sql']);
 });
 test('lost GitHub create response reconciles the existing PR without rerunning or duplicate creation',async t=>{
   const f=await fixture(t),snapshot=await f.adapter.resolve({source:f.source});await f.adapter.prepare({snapshot,workspaceHandle:f.workspace});await writeFile(join(f.workspace,'app.txt'),'new\n');const {changeSet}=await f.adapter.collect({snapshot,workspaceHandle:f.workspace});const intent=await publicationIntent({taskId:'t',attemptId:'a',changeId:'c',snapshot,changeSet,title:'Title',description:'Description'});f.loseNextCreate();await assert.rejects(f.adapter.publish({intent}));const receipt=await f.adapter.publish({intent});assert.equal(receipt.review.id,'1');assert.equal(f.createCalls,1);
@@ -366,7 +384,16 @@ test('the resumed repository turn receives the npm policy and the edited depende
  const packageJson=JSON.stringify({name:'fixture',version:'1.0.0',dependencies:{'is-number':'7.0.0'}});
  const lockfile=JSON.stringify({name:'fixture',version:'1.0.0',lockfileVersion:3,
    packages:{'':{dependencies:{'is-number':'7.0.0'}},'node_modules/is-number':{version:'7.0.0'}}});
- const base={store:f.store,adapter:f.adapter};
+ let setups=0,setupStore;
+ const base={store:f.store,adapter:f.adapter,async installDependencies(workspace,{pnpmStore}){
+   assert.ok(pnpmStore);
+   setupStore=pnpmStore;
+   if(++setups===1)return null; // No package in the original source.
+   assert.equal(await readFile(join(workspace,'package-lock.json'),'utf8'),lockfile);
+   await mkdir(join(workspace,'node_modules'));
+   await writeFile(join(workspace,'node_modules','dependency.js'),'module.exports = 7');
+   return {command:'npm ci',ok:true};
+ }};
  const checkpoint=await runRepositoryTask(task,'{}',config,{...base,async execute(task,auth,options){
    assert.equal(options.packageRegistry,'npm');
    await writeFile(join(options.workspacePath,'package.json'),packageJson);
@@ -377,7 +404,8 @@ test('the resumed repository turn receives the npm policy and the edited depende
  assert.equal(f.createCalls,0);
  const resumed=await runRepositoryTask({...task,executionSlice:1},'{}',config,{...base,async execute(task,auth,options){
    assert.equal(options.packageRegistry,'npm');
-   assert.match(task.instructions,/reinstall workspace dependencies from the restored lockfile/);
+   assert.match(task.instructions,/workspace setup ran npm ci successfully/);
+   assert.equal(options.pnpmStore,setupStore);
    assert.equal(await readFile(join(options.workspacePath,'package.json'),'utf8'),packageJson);
    assert.equal(await readFile(join(options.workspacePath,'package-lock.json'),'utf8'),lockfile);
    return {state:'completed',result:{taskId:task.taskId,threadId:'dependency-continuation',commandCount:1}};
@@ -557,4 +585,33 @@ test('an already merged GitHub review must have the exact saved tree before it c
   assert.equal(observation.review.state,'integrated');
   assert.equal(observation.deployment.state,'unknown');
   assert.equal(f.createCalls,0);
+});
+
+test('Cabinitron child uses its parent tree and declares the native parent independently of main',async t=>{
+  const f=await fixture(t,'artifacts',cabinitronRepository);
+  git(f.seed,'switch','-c','codex/parent');
+  await writeFile(join(f.seed,'parent.txt'),'reviewed parent content');
+  git(f.seed,'add','.');git(f.seed,'commit','-m','parent');git(f.seed,'push','origin','codex/parent');
+  const parentReview={id:'b'.repeat(32),head:git(f.seed,'rev-parse','HEAD')};
+  f.reviews.push({...parentReview,branch:'codex/parent',status:'open'});
+  const child=createArtifactsAdapter({...f.config,parentReview});
+  const snapshot=await child.resolve({source:f.source});
+  assert.equal(snapshot.revision,parentReview.head);
+  await child.prepare({snapshot,workspaceHandle:f.workspace});
+  assert.equal(await readFile(join(f.workspace,'parent.txt'),'utf8'),'reviewed parent content');
+  await writeFile(join(f.workspace,'child.txt'),'child edit');
+  const {changeSet}=await child.collect({snapshot,workspaceHandle:f.workspace});
+  assert.deepEqual(changeSet.changes.map(c=>c.path),['child.txt']);
+  const intent=await publicationIntent({taskId:'child',attemptId:'attempt',changeId:'child',snapshot,changeSet,title:'Child edit',description:'Implement and verify the change requested on top of the reviewed parent.'});
+  for(const invalid of [{status:'stale'},{head:'e'.repeat(40)}]){
+    Object.assign(f.reviews[0],invalid);
+    await assert.rejects(child.publish({intent}),/cabinitron_parent_changed/);
+    assert.equal(f.createCalls,0);
+    Object.assign(f.reviews[0],parentReview,{status:'open'});
+  }
+  const publication=await child.publish({intent});
+  const row=f.reviews.find(r=>r.id===publication.review.id);
+  assert.equal(row.parentId,parentReview.id);assert.equal(row.base,parentReview.head);
+  assert.equal(git(f.seed,'ls-remote','origin','refs/heads/main').split(/\s/)[0],git(f.seed,'rev-parse','main'));
+  assert.equal(git(f.root,'--git-dir='+f.origin,'rev-parse',row.head+'^'),parentReview.head);
 });

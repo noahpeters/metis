@@ -1,13 +1,18 @@
+import {observeRetiredGithubReviews} from './retired-github-reviews.mjs';
+import {attachmentRoute,taskAttachments,workerAttachmentIdentity} from './task-attachments.mjs';
+import {executePlanning,reconcilePlanning} from './native-planning.mjs';
 import {authenticateNoteWorker,taskNotes} from './task-notes.mjs';
 import {chatgptMcp} from './chatgpt-mcp.mjs';
+import {refreshRecoveredReviews} from './recovered-cabinitron-review.mjs';
 import { scheduleBoardObservations } from './native-task-board.mjs';
-import { executeNativeAttempt, flushNativeOutbox, reconcileNativeRunnerStops, expireUnstartedForceRuns, reconcileNativeTasks } from './native-tasks.mjs';
+import { executeNativeAttempt, flushNativeOutbox, reconcileNativeRunnerStops, reconcileStandaloneReleaseSlots, expireUnstartedForceRuns, reconcileNativeTasks } from './native-tasks.mjs';
 import { executeRepositoryPublication, flushRepositoryPublications } from './repository-publication.mjs';
 import { repositoryStore } from './repository-store.mjs';
 import { executeStandaloneCodex } from './standalone-codex.mjs';
 import { executeStandaloneProof, standaloneStatus, submitStandalone } from './standalone-dispatch.mjs';
 
 const queueHandlers = new Map([
+  ['native_planning',executePlanning],
   ['native_codex', executeNativeAttempt],
   ['native_repository_publish', executeRepositoryPublication],
   ['standalone_proof', executeStandaloneProof],
@@ -18,6 +23,10 @@ const retiredMessageTypes = new Set(['intake', 'dispatch', 'revision']);
 export default {
   async fetch(request, env) {
     const { pathname } = new URL(request.url);
+    if(pathname.startsWith('/v1/')&&attachmentRoute.test(pathname)){
+      const identity=await workerAttachmentIdentity(request,env);
+      return identity?taskAttachments(identity,request,env):new Response(null,{status:401});
+    }
     const notePath=/^\/v1\/tasks\/([0-9a-f-]+)\/notes$/.exec(pathname);
     if(notePath) {
       const identity=await authenticateNoteWorker(request,env);
@@ -50,28 +59,18 @@ export default {
     return Response.json({ error: 'not found' }, { status: 404 });
   },
   async queue(batch, env) {
-    for (const message of batch.messages) {
-      const { type, taskId } = message.body ?? {};
-      // Messages admitted before cutover may remain in the shared queue.
-      if (retiredMessageTypes.has(type)) {
-        message.ack();
-        continue;
-      }
-      try {
-        const handler = queueHandlers.get(type);
-        if (!handler) throw Error('Unknown queue message type');
-        await handler(env, taskId, message.attempts);
-        message.ack();
-      } catch (error) {
-        console.error('Queue operation failed', { messageId: message.id, error: String(error) });
-        message.retry();
-      }
-    }
+    const planning=batch.messages.filter(message=>message.body?.type==='native_planning');
+    const ordinary=batch.messages.filter(message=>message.body?.type!=='native_planning');
+    await Promise.all([consumeMessages(planning,env),consumeMessages(ordinary,env)]);
   },
   async scheduled(_controller, env) {
     const outboxes = [
       ['Unstarted force runs', expireUnstartedForceRuns],
       ['Native runner reconciliation', reconcileNativeRunnerStops],
+      ['Standalone runner reconciliation', reconcileStandaloneReleaseSlots],
+      ['Recovered review observation', refreshRecoveredReviews],
+      ['Retired GitHub review observation',observeRetiredGithubReviews],
+      ['Task intake',reconcilePlanning],
       ['Native scheduler', reconcileNativeTasks],
       ['Native task', flushNativeOutbox],
       ['Repository observation scheduling', scheduleBoardObservations],
@@ -83,3 +82,23 @@ export default {
     }
   },
 };
+
+async function consumeMessages(messages,env){
+  for (const message of messages) {
+    const { type, taskId } = message.body ?? {};
+    // Messages admitted before cutover may remain in the shared queue.
+    if (retiredMessageTypes.has(type)) {
+      message.ack();
+      continue;
+    }
+    try {
+      const handler = queueHandlers.get(type);
+      if (!handler) throw Error('Unknown queue message type');
+      await handler(env, taskId, message.attempts);
+      message.ack();
+    } catch (error) {
+      console.error('Queue operation failed', { messageId: message.id, error: String(error) });
+      message.retry();
+    }
+  }
+}

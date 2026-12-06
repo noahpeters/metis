@@ -2,11 +2,11 @@
 !runtime/
 !runtime/container/
 !runtime/container/Dockerfile
-!runtime/container/execute.mjs
-!runtime/container/server.mjs
-!runtime/container/verify-solution.mjs
+!runtime/container/*.mjs
+!runtime/container/sequential-checks.py
 !runtime/repositories/
 !runtime/repositories/*.mjs
 !src/
+!src/intake-plan.mjs
 !src/repository-adapters/
 !src/repository-adapters/*.mjs

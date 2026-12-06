@@ -18,7 +18,24 @@ export function cabinitronReviewTransport({origin,token},fetchImpl=fetch){
   };
 }
 
-export async function cabinitronReviewRequest(service,branch,{path,method,body}={}){
+export function matchesParentReview(row,parent){
+  return row?.id===parent.id&&row.head===parent.head&&['open','approved','landing','landed'].includes(row.status);
+}
+
+export async function checkedParentReview(service,parent){
+  check(/^[a-f0-9]{32}$/.test(parent?.id)&&revision.test(parent.head),'invalid_cabinitron_parent');
+  let response;
+  try{response=await service.fetch(new Request('https://review.internal/reviews/'+parent.id,{
+    headers:{'X-Review-Actor':'service:metis'},signal:AbortSignal.timeout(12000),
+  }));}catch{throw Error('cabinitron_parent_lookup_failed');}
+  check(response.status!==404,'cabinitron_parent_changed');
+  check(response.ok,'cabinitron_parent_lookup_failed');
+  const {revision:row}=await response.json();
+  check(matchesParentReview(row,parent),'cabinitron_parent_changed');
+  return {id:row.id,head:row.head,status:row.status};
+}
+
+export async function cabinitronReviewRequest(service,branch,{path,method,body}={},parent){
   check(/^codex\/metis-[a-f0-9]{40}$/.test(branch),'invalid_cabinitron_review_branch');
   const callback=(suffix,init)=>service.fetch(new Request('https://review.internal'+suffix,{
     ...init,headers:{'X-Review-Actor':'service:metis','content-type':'application/json'},
@@ -42,10 +59,14 @@ export async function cabinitronReviewRequest(service,branch,{path,method,body}=
     const detail=await read(matches[0].id);
     return detail.ok?Response.json([(await detail.json()).revision]):detail;
   }
+  if(parent&&method==='GET'&&path===reviewPath+'/'+parent.id)return Response.json({revision:await checkedParentReview(service,parent)});
   if(method==='GET'&&path?.startsWith(reviewPath+'/'))return read(path.slice(reviewPath.length+1));
   check(method==='POST'&&path===reviewPath&&body?.branch===branch&&revision.test(body.head)&&revision.test(body.base),'cabinitron_review_operation_rejected');
-  // Only the normal submit fields cross the binding. Approval, parent chains,
-  // replacement and auto-land are unavailable to the service identity.
+  // Only the dependency pinned by admission can be attached.
+  if(parent){
+    check(body.parentId===parent.id&&body.base===parent.head,'cabinitron_parent_mismatch');
+    await checkedParentReview(service,parent);
+  }
   const {head,base,title,description,uiChange,beforeMedia,afterMedia}=body;
-  return callback('/reviews',{method:'POST',body:JSON.stringify({branch,head,base,title,description,uiChange,beforeMedia,afterMedia})});
+  return callback('/reviews',{method:'POST',body:JSON.stringify({branch,head,base,title,description,uiChange,beforeMedia,afterMedia,...(parent&&{parentId:parent.id})})});
 }

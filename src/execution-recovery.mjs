@@ -5,6 +5,10 @@ import {validateChangeSet} from './repository-adapters/contract.mjs';
 export function checkpointSelectionSQL({current='current',inclusive=false,projection='prior.id'}={}) {
   const boundary=inclusive?'<=':'<';
   const record="CASE WHEN json_valid(record.value) THEN record.value ELSE '{}' END";
+  // A running continuation carries the previous completed slice's immutable manifest.
+  const slice="json_extract("+record+",'$.slice')";
+  const savedSlice=`CASE json_extract(${record},'$.state') WHEN 'checkpointed' THEN ${slice}
+    WHEN 'running' THEN CASE WHEN ${slice}>0 THEN ${slice}-1 END END`;
   const safeProjection=projection.replaceAll('record.value',record);
   return `SELECT ${safeProjection} FROM native_task_attempts prior
     JOIN standalone_tasks run ON run.id=prior.id
@@ -15,12 +19,12 @@ export function checkpointSelectionSQL({current='current',inclusive=false,projec
         run.error='Cloud runtime: execution_acceptance_ambiguous'
         AND json_extract(run.result_json,'$.runnerRetired')=1
         AND json_extract(run.result_json,'$.containerStopVerifiedBy')='runtime_reconciliation'
-        AND json_extract(${record},'$.state')='checkpointed'
+        AND json_type(${record},'$.slice')='integer' AND ${slice}>=0
         AND NOT EXISTS (SELECT 1 FROM repository_publication_jobs j WHERE j.attempt_id=prior.id)
         AND EXISTS (SELECT 1 FROM repository_records marker
-          WHERE marker.key='checkpoint:'||prior.id||':'||json_extract(${record},'$.slice')
+          WHERE marker.key='checkpoint:'||prior.id||':'||(${savedSlice})
             AND CASE WHEN json_valid(marker.value) THEN json_extract(marker.value,'$.status')='saved'
-              AND json_extract(marker.value,'$.executionSlice')=json_extract(${record},'$.slice') END)))
+              AND json_extract(marker.value,'$.executionSlice')=(${savedSlice}) END)))
       AND ((json_extract(${record},'$.state') IN ('blocked','failed','checkpointed') AND json_type(${record},'$.changeSet')='object')
         OR (json_extract(${record},'$.state')='running' AND json_type(${record},'$.previousCheckpoint')='object'))
       AND NOT EXISTS (
