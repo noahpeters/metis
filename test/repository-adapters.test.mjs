@@ -362,6 +362,20 @@ test('repository timeout checkpoints binary files, modes and deletions before co
   assert.equal(f.createCalls,1);
 });
 
+test('new verification categories extend an unchanged checkpoint once, without publication',async t=>{
+  const f=await fixture(t),task={taskId:'verifying',logicalTaskId:'task',repositoryBinding:'example',instructions:'Implement and verify',review:{title:'Task',description:'Change'}};
+  const hints=['pnpm_lint','pnpm_lint','pnpm_test','pnpm_test'];
+  for(const [slice,hint] of hints.entries()){
+    const receipt=await runRepositoryTask({...task,executionSlice:slice},'{}',f.config,{store:f.store,adapter:f.adapter,
+      execute:async(_task,_auth,{workspacePath})=>{
+        if(slice===0)await writeFile(join(workspacePath,'app.txt'),'verified source');
+        return {state:'failed',reason:'execution_timeout',result:{executionProgress:{commands:[{hint,status:'completed'}]}}};
+      }});
+    assert.equal(receipt.state,slice===3?'failed':'continuing');
+    assert.equal(f.createCalls,0);
+  }
+});
+
 test('repeated timeout without source progress ends as a failed execution with retained evidence',async t=>{
   const f=await fixture(t);
   const task={taskId:'stalled-attempt',logicalTaskId:'stalled-task',repositoryBinding:'example',

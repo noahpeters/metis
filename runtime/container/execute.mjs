@@ -78,11 +78,11 @@ export function createExecutionProgress(credentials=[],clock=Date.now,{captureCo
   };
   const hint=command=>{
     if(typeof command!=='string')return 'other';
-    const matches=[...command.matchAll(/(?:^|[\s/'"])pnpm(?:\s+run)?\s+(lint|typecheck|test|build:worker|build)(?=$|[\s;|&'"])/g)];
-    const scripts=[...new Set(matches.map(m=>m[1]))];
+    const matches=[...command.matchAll(/(?:^|[\s/'"])(pnpm|npm)(?:\s+run)?\s+(lint|typecheck|test(?::[a-zA-Z0-9_-]+)?|build:worker|build|verify)(?=$|[\s;|&'"])/g)];
+    const scripts=[...new Set(matches.map(m=>m[1]+'_'+(m[2].startsWith('test:')?'test':m[2].replace(':','_'))))];
     // These are command-text hints, not proof that a check ran or passed.
     if(scripts.length>1)return 'verification_batch';
-    if(scripts.length===1)return 'pnpm_'+scripts[0].replace(':','_');
+    if(scripts.length===1)return scripts[0];
     if(/(?:^|[\s/'"])python3?(?:\s|$)/.test(command))return 'python';
     if(/(?:^|[\s/'"])node(?:\s|$)/.test(command))return 'node';
     return 'other';
