@@ -172,9 +172,9 @@ export function Tasks({ page = 'tasks' }) {
       navigate('/tasks/' + dialog.task.id);
     })} />}
     {dialog?.kind === 'revise-blocked' && <UnblockWithInstructionsDialog task={dialog.task}
-      onClose={() => setDialog(null)} onSave={instructions => mutate(async () => {
+      onClose={() => setDialog(null)} onSave={(instructions,plan) => mutate(async () => {
         await request('/' + dialog.task.id + (dialog.task.archived_at?'/revise-held':'/unblock'), { body: {
-          version: dialog.task.version, request_id: dialog.requestId, instructions,
+          version: dialog.task.version, request_id: dialog.requestId, instructions, ...(plan&&{plan}),
         } });
         setDialog(null);
       })} />}
@@ -214,7 +214,7 @@ function TaskOverview({ detail, busy, archiveAction, onEdit, onRevise, onForceRu
           <Button onPress={onEdit} isDisabled={busy}>Edit task</Button>
           <Button onPress={() => act('ready')} isDisabled={busy}>Mark ready</Button>
         </>}
-        {!!task.archived_at && task.state==='plan_ready' && !task.recovered_review &&
+        {!!task.archived_at && !task.recovered_review && (task.state==='plan_ready'||detail.history?.some(event=>event.kind==='held_brief_revised')) &&
           <Button onPress={onRevise} isDisabled={busy}>Revise held instructions</Button>}
         {!task.archived_at && ['blocked','failed'].includes(task.state) && <>
           <Button onPress={() => act('unblock', {request_id:crypto.randomUUID()})} isDisabled={busy}>Unblock</Button>
