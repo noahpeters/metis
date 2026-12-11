@@ -12,6 +12,7 @@ import {captureImage,comparisonsFor} from './media.mjs';
 import {requiresUiEvidence,uiEvidenceRequired} from '../../src/repository-adapters/ui-evidence.mjs';
 import {createExecutionAdapter} from './execution-adapter.mjs';
 import {runCodex} from '../container/execute.mjs';
+import {initializeCabinitronCache,isCabinitron,readCabinitronTelemetry} from './cabinitron-cache.mjs';
 import {installRepositoryDependencies} from './dependencies.mjs';
 import {repositoryExecutionTimeoutMs,repositorySliceTimeoutMs} from './deadline.mjs';
 import {safeExecutionProgress,publicRepositoryResult,completedVerificationHints} from '../../src/repository-adapters/progress.mjs';
@@ -124,7 +125,7 @@ async function captureWorkspace({config,adapter,snapshot,changeSet,store,closeCr
     return image;
   }finally{await rm(workspace,{recursive:true,force:true});}
 }
-export async function runRepositoryTask(task,auth,config,{store:providedStore,execute=runCodex,installDependencies=installRepositoryDependencies,adapter:providedAdapter,artifactsInbox,fetchImpl}={}) {
+export async function runRepositoryTask(task,auth,config,{store:providedStore,execute=runCodex,installDependencies=installRepositoryDependencies,adapter:providedAdapter,artifactsInbox,fetchImpl,testCache}={}) {
   let store,adapter,completedExecution,interruptedExecution,retainedRoot;const executionId=task.executionId??task.taskId;
   const slice=task.executionSlice??0;
   const resumable=task.executionSlice!=null&&!task.executionId&&config?.readOnlyDiagnostic!==true;
@@ -156,11 +157,12 @@ export async function runRepositoryTask(task,auth,config,{store:providedStore,ex
       check(slice>0?resumable&&previous?.state==='checkpointed'&&previous.slice===slice-1:!existing,'execution_outcome_unknown');
       const snapshot=previous?.snapshot??await adapter.resolve({source:config.source});
       const root=await mkdtemp(join(tmpdir(),'metis-repository-'));
-      const workspace=join(root,'source'),pnpmStore=config.packageRegistry==='npm'?join(root,'pnpm-store'):undefined;
+      const cache=await initializeCabinitronCache(isCabinitron(config.source),testCache,root);
+      const workspace=cache?.workspace??join(root,'source'),pnpmStore=config.packageRegistry==='npm'?join(root,'pnpm-store'):undefined;
       let checkpointRecovery=previous?.checkpointRecovery;
       let restoredChangeSet=previous?.changeSet??null;
       try {
-        await mkdir(workspace);
+        if(!cache?.workspace)await mkdir(workspace);
         let rework=previous?.rework??null;
         let conflictPaths=previous?.conflictPaths??[];
         if(previous){
@@ -213,8 +215,13 @@ export async function runRepositoryTask(task,auth,config,{store:providedStore,ex
         let receipt=await execute({...task,taskId:executionId,instructions},auth,{workspacePath:workspace,
           timeoutMs:turnBudget,
           ...(resumable?{idleTimeoutMs:configuredTimeout}:{}),
-          packageRegistry:config.packageRegistry,pnpmStore,
+          packageRegistry:config.packageRegistry,pnpmStore,testCacheEnv:cache?.env,
           captureCommandOutput:config.captureCommandOutput===true,onProgress:async value=>{const progress=safeExecutionProgress(value);if(progress)await store.save('progress:'+executionId,progress);}});
+        if(cache) {
+          const cabinitronTestCache=await readCabinitronTelemetry(cache);
+          console.info(JSON.stringify({event:'cabinitron_test_cache',attemptId:executionId,slice,...cabinitronTestCache}));
+          receipt={...receipt,result:{...receipt.result,cabinitronTestCache}};
+        }
         if(checkpointRecovery)receipt={...receipt,result:{...receipt.result,checkpointRecovery}};
         check(!containsSecret(JSON.stringify(receipt)),'credential_output_rejected');
         const excludePaths=config.capture?[config.capture.output]:[];
@@ -293,7 +300,10 @@ export async function runRepositoryTask(task,auth,config,{store:providedStore,ex
         let intent=null;
         if(changeSet)intent=await publicationIntent({taskId:task.logicalTaskId,attemptId:executionId,changeId:task.logicalTaskId,snapshot,changeSet,title:task.review.title,description,evidence,rework,comparisons:[]},reviewOrigins);
         const completed={identity,state:'completed',result:receipt.result,intent};await store.save(key,completed);return completed;
-      }finally{await rm(root,{recursive:true,force:true});}
+      }finally{
+        if(cache?.workspace)await rm(cache.workspace,{recursive:true,force:true});
+        await rm(root,{recursive:true,force:true});
+      }
     });
     if(execution.receipt)return execution.receipt;
     let publication=execution.captureFailure?unavailablePackage(executionId,execution.captureFailure,execution.snapshot,!!execution.changeSet):{state:'no_changes'};

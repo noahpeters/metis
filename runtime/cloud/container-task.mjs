@@ -1,3 +1,4 @@
+import {retrieveCabinitronCache} from './cabinitron-cache.mjs';
 import {intakeRequestMs} from '../../src/intake-plan.mjs';
 import {artifactsDeliveryHeader,startArtifactsDelivery} from './artifacts-delivery.mjs';
 import {recoverableStoppedPoll} from '../../src/stopped-repository-poll.mjs';
@@ -215,7 +216,7 @@ export async function reconnectContainerTask(container,task,handle,{broker,artif
   finally{await delivery?.pause();}
 }
 
-export async function executeContainerTask(container,task,auth,repositoryConfig,{broker,grant,artifacts,recovery}={}) {
+export async function executeContainerTask(container,task,auth,repositoryConfig,{broker,grant,artifacts,recovery,testCacheService}={}) {
   let phase='startup';let receipt;let finalCredential;let lastSequence=0;let credentialReturned=false;
   let pollTimer,pendingUpdate,delivery,artifactsRevocation,pollEvidence;
   const poll=repositoryConfig&&typeof container.fetchRunning==='function';
@@ -243,6 +244,10 @@ export async function executeContainerTask(container,task,auth,repositoryConfig,
     }
   };
   try {
+    // Use repository authority already resolved by the service, never the task payload.
+    const {cabinitronTestCache: _,...launchTask}=task;
+    const cache=await retrieveCabinitronCache(testCacheService,repositoryConfig,task);
+    if(cache)launchTask.cabinitronTestCache=cache;
     // Instance acquisition has a separate SDK default of only eight seconds.
     // Give cold placement time to finish before the port-readiness window.
     await container.startAndWaitForPorts({ports:8080,startOptions:{envVars:{METIS_CREDENTIAL_JSON:auth,METIS_RUNNER_KEY:runnerKey,...(repositoryConfig?{METIS_REPOSITORY_CONFIG:JSON.stringify(repositoryConfig)}:{})}},cancellationOptions:{instanceGetTimeoutMS:60000,portReadyTimeoutMS:30000}});
@@ -260,10 +265,10 @@ export async function executeContainerTask(container,task,auth,repositoryConfig,
           deliveryKey:delivery?.headers[artifactsDeliveryHeader]??null});
       }
       pollEvidence={};
-      value=await pollRepositoryExecution(fetch,task,delivery?.headers,timeoutMs,{evidence:pollEvidence});
+      value=await pollRepositoryExecution(fetch,launchTask,delivery?.headers,timeoutMs,{evidence:pollEvidence});
       phase='response';
     }else {
-      const response=await fetch(new Request('http://container/execute',{method:'POST',headers:{'content-type':'application/json',...delivery?.headers},body:JSON.stringify(task),signal:AbortSignal.timeout(timeoutMs)}));
+      const response=await fetch(new Request('http://container/execute',{method:'POST',headers:{'content-type':'application/json',...delivery?.headers},body:JSON.stringify(launchTask),signal:AbortSignal.timeout(timeoutMs)}));
       phase='response';
       if(response.ok)value=await response.json();
       else receipt={state:'blocked',reason:await containerHttpFailure(response)};
