@@ -1,3 +1,4 @@
+import {isCabinitron} from '../repositories/cabinitron-cache-contract.mjs';
 import {createServer} from 'node:http';
 import {runRepositoryTask} from '../repositories/run.mjs';
 import {runPublisherCommand} from '../repositories/publisher.mjs';
@@ -31,10 +32,10 @@ const execute=(task,auth,options)=>{
   invokedCodex=true;
   return runCodex(task,auth,{...options,onCredentialSnapshot:observeCredential});
 };
-async function executeTask(task) {
+async function executeTask(task,testCache) {
   let receipt;
   try {
-    receipt=task.repositoryBinding?await runRepositoryTask(task,auth,repositoryConfig,{execute,artifactsInbox}):await execute(task,auth);
+    receipt=task.repositoryBinding?await runRepositoryTask(task,auth,repositoryConfig,{execute,artifactsInbox,testCache}):await execute(task,auth);
   }catch {
     receipt={state:'blocked',reason:'runtime_request_error'};
   }finally {
@@ -105,9 +106,14 @@ const server=createServer(async(req,res)=>{
   if(req.method!=='POST'||req.url!==(publisherConfig?'/publish':'/execute'))return send({error:'not found'},404);
   if(used)return send({state:'blocked',reason:'container_already_used'},409);
   let buffer='';
+  const acceptsCache=!publisherConfig&&isCabinitron(repositoryConfig?.source);
+  const taskLimit=1048576;
   try {
-    for await (const chunk of req){buffer+=chunk;if(Buffer.byteLength(buffer)>1048576)return send({error:'request too large'},413);}
-    const task=JSON.parse(buffer);
+    for await (const chunk of req){buffer+=chunk;if(Buffer.byteLength(buffer)>taskLimit+(acceptsCache?768*1024:0))return send({error:'request too large'},413);}
+    const {cabinitronTestCache,...task}=JSON.parse(buffer);
+    if(acceptsCache&&Buffer.byteLength(JSON.stringify(task))>taskLimit)
+      return send({error:'request too large'},413);
+    const testCache=acceptsCache?cabinitronTestCache:undefined;
     if(used)return send({state:'blocked',reason:'container_already_used'},409);
     const config=publisherConfig??repositoryConfig;
     const delivery=req.headers['x-metis-artifacts-delivery'];
@@ -123,10 +129,10 @@ const server=createServer(async(req,res)=>{
     res.setHeader('cache-control','no-store');
     if(task.repositoryBinding&&req.headers['x-metis-execution-mode']==='poll') {
       asyncAttempt=task.taskId;
-      void executeTask(task).then(result=>{executionResult=result;});
+      void executeTask(task,testCache).then(result=>{executionResult=result;});
       return send({state:'running'},202);
     }
-    sendReceipt(await executeTask(task));
+    sendReceipt(await executeTask(task,testCache));
   }catch {send({state:'blocked',reason:'runtime_request_error'},500);}
   finally{if(!asyncAttempt)artifactsInbox=undefined;}
 });

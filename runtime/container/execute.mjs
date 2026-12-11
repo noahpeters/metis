@@ -169,7 +169,7 @@ export const npmRegistrySandboxOverrides=Object.freeze([
   'permissions.metis-npm={ extends = ":workspace", network = { enabled = true, mode = "full", allow_local_binding = false, allow_upstream_proxy = false, enable_socks5 = false, domains = { "registry.npmjs.org" = "allow" } } }',
 ]);
 
-export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=task.verification==='intake_plan_v1'?intakeTurnMs:90000,idleTimeoutMs,workspacePath,onProgress,onCredentialSnapshot,captureCommandOutput=false,packageRegistry,pnpmStore,notesFetch=fetch}={}) {
+export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=task.verification==='intake_plan_v1'?intakeTurnMs:90000,idleTimeoutMs,workspacePath,onProgress,onCredentialSnapshot,captureCommandOutput=false,packageRegistry,pnpmStore,testCacheEnv,notesFetch=fetch}={}) {
   let auth;
   try {auth=validateSubscriptionAuth(rawAuth);} catch {return {state:'blocked',reason:'subscription_auth_required'};}
   const root=await mkdtemp('/tmp/metis-codex-');
@@ -236,6 +236,10 @@ export async function runCodex(task,rawAuth,{spawnProcess=spawn,timeoutMs=task.v
     }
     const args=['exec','--json','--ephemeral','--ignore-user-config','--skip-git-repo-check','-c','approval_policy="never"','-c','forced_login_method="chatgpt"','-C',workspace];
     const environment=cliEnvironment(authDir);
+    for(const [name,value] of Object.entries(testCacheEnv??{})){
+      environment[name]=value;
+      args.push('-c','shell_environment_policy.set.'+name+'='+JSON.stringify(value));
+    }
     if(planning)args.push('-c','web_search="live"');
     if(planning&&files){
       const tool=fileURLToPath(new URL('./planner-file-tools.mjs',import.meta.url));

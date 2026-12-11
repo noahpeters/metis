@@ -5,7 +5,8 @@
   "compatibility_date": "2026-08-30",
   "keep_vars": true,
   "workers_dev": false,
-  "services": [{"binding":"REPOSITORY_SERVICE","service":"metis-repository-service"}, {"binding":"CREDENTIAL_BROKER","service":"credential-broker","entrypoint":"NativeCodexRunner"}, {"binding":"ARTIFACTS_BROKER","service":"credential-broker","entrypoint":"MetisArtifactsExecution"}],
+  "services": [{"binding":"CABINITRON_TEST_CACHE","service":"cabinitron-ci","entrypoint":"CabinitronTestCache"}, {"binding":"REPOSITORY_SERVICE","service":"metis-repository-service"}, {"binding":"CREDENTIAL_BROKER","service":"credential-broker","entrypoint":"NativeCodexRunner"}, {"binding":"ARTIFACTS_BROKER","service":"credential-broker","entrypoint":"MetisArtifactsExecution"}],
+  "observability": {"enabled":true,"logs":{"enabled":true}},
   "containers": [{
     "class_name": "CodexContainer",
     "image": "./runtime/container/Dockerfile",

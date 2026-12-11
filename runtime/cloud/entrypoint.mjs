@@ -45,7 +45,7 @@ export class CodexContainer extends Container {
       }
       return {state:'blocked',reason:'execution_retired'};
     }
-    try {return await executeContainerTask(this,task,auth,repositoryConfig,checkout);}
+    try {return await executeContainerTask(this,task,auth,repositoryConfig,{...checkout,testCacheService:this.env.CABINITRON_TEST_CACHE});}
     finally {this.runnerActive=false;}
   }
   async forgetExpiredRunner(payload){
